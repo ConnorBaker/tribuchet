@@ -125,8 +125,9 @@ impl Downstream {
     }
 
     /// `key`'s run made `outputs`: its oldest run's are forgotten past
-    /// WINDOW, but for those a later run made again. An output path names
-    /// its derivation, so one key alone makes it.
+    /// WINDOW, but for those a later run made again. A path that is some
+    /// build's input names its derivation, so one key alone makes it; the
+    /// scratch path a floating build is told is no build's input.
     fn made_by(&mut self, key: &Arc<str>, outputs: Vec<String>) {
         for p in &outputs {
             self.made.insert(p.clone(), key.clone());

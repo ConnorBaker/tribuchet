@@ -184,7 +184,16 @@ deploys. Upgrade workers before or with the hub: a hub sends a
 fixed-output build only to a worker advertising `tribuchet-network`,
 which older workers never do, even with `/dev/net/tun`, so until an
 upgraded worker with `/dev/net/tun` registers every fixed-output build
-waits. The build agents and their builds run in
+waits. A hub also sends a build whose outputs land elsewhere than its
+scratch paths (a floating content-addressed derivation under build.json
+version 2) only to a worker advertising `tribuchet-root`, which older
+workers never do, nor any macOS worker. Move the hub's Nix to one that
+writes version 2 last, once every worker is upgraded and `/workers`
+lists the feature on every worker for each system it serves that is not
+a Darwin one: until a worker lists it, such a build is declined to the
+client's Nix, which builds it on the hub's host without a word, up to
+its `max-jobs` at once, or refused where that Nix cannot build it. The
+build agents and their builds run in
 `system-tribuchet\x2dagent.slice`, and no agent is ever an OOM victim:
 cap the slice (`systemd.slices."system-tribuchet\\x2dagent"`) to keep
 memory for the rest of the host.
@@ -367,9 +376,11 @@ DNS lookups to the host resolver independently of these rules, so a
 4. The worker runs the builder in its sandbox. Logs stream live back
    to `nix build`.
 5. The worker announces each output's chunk list. The hub fetches the
-   chunks it lacks, assembles and verifies the NAR, and unpacks it at
-   the scratch path Nix provided. Nix finishes hashing and
-   registration as if the build had run locally.
+   chunks it lacks, assembles and verifies the NAR, and the shim unpacks
+   it where Nix reads the output: at the scratch path Nix provided or,
+   under build.json version 2, at the place it names for that output.
+   Nix finishes hashing and registration as if the build had run
+   locally.
 
 [`DESIGN.md`](DESIGN.md) describes the architecture, sandbox, security
 model and failure handling in detail. [`spec/`](spec/) holds Quint

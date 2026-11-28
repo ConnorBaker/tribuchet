@@ -359,8 +359,8 @@ impl attach_hub_server::AttachHub for AttachSvc {
             if relayed {
                 replay.relay_started();
             }
-            // A different request claiming an in-flight scratch path
-            // would race the other client's unpack at the same dest, so
+            // A different submission claiming a place an in-flight build's
+            // outputs land at would race the other client's unpack there, so
             // wait for it to finish (e.g. an abandoned earlier attempt).
             let Some(listing) = Inflight::list(&self.state.inflight, &key, paths.clone(), &replay)
             else {

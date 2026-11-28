@@ -4,7 +4,8 @@
 //! - DD9: a producer's request carries its attach's `attach_id`, which is
 //!   in the dedupe key, so another client's goal never joins its run. A
 //!   request without one is refused: its attach relays nothing.
-//! - DD6: a producer returns no scratch outputs and claims no scratch path.
+//! - DD6: a producer returns no scratch outputs and claims no place; a
+//!   landing on its request is refused.
 //! - DD8: RelayStarted counts, and is acknowledged, only with a token of
 //!   the run current now (`RelayRun::tokens`). A run lost is current no
 //!   more: every loss and requeue ends it (`Replay::run_lost`).
