@@ -272,3 +272,6 @@ fn dedupe_key_separates_sections() {
     b.env = [("K".to_string(), "V".to_string())].into();
     assert_ne!(dedupe_key(&a, b""), dedupe_key(&b, b""));
 }
+
+#[path = "landing_tests.rs"]
+mod landing;

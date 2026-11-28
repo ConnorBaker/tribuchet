@@ -68,7 +68,7 @@ fn worker(state: &Arc<HubState>, name: &str, holding: &[String]) -> CapsGuard {
 
 /// A client of the attach service of `state` on a connection of its own
 /// (as hub::tests::try_submit's).
-async fn connect_attach(state: &Arc<HubState>) -> AttachHubClient<Channel> {
+pub(in crate::hub) async fn connect_attach(state: &Arc<HubState>) -> AttachHubClient<Channel> {
     let svc = attach_hub_server::AttachHubServer::new(AttachSvc {
         state: state.clone(),
     });

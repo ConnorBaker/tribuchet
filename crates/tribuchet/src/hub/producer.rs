@@ -222,4 +222,4 @@ pub(super) fn drv_path_row(job: &Job) -> Option<Row> {
 
 #[cfg(test)]
 #[path = "producer/tests.rs"]
-mod tests;
+pub(super) mod tests;
