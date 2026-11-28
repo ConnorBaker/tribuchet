@@ -14,12 +14,13 @@ impl HubState {
     /// runs one, and its journal is not read: tests behave the same in
     /// and out of the build sandbox, and each says what is read.
     pub(in crate::hub) fn for_test(worker_grace: Duration) -> Self {
-        let dir = Box::leak(Box::new(tempfile::tempdir().unwrap()));
+        let dir = tempfile::tempdir().unwrap();
         let cache = ChunkCache::open(dir.path().join("chunks"), 1 << 20).unwrap();
         let mut state = Self::new(worker_grace, None, Arc::new(cache));
         let socket = dir.path().join("no-daemon.sock");
         state.daemon_pool = ConnectionPool::new(&socket, PoolConfig::default());
         state.daemon_evidence = DaemonEvidence::Unread;
+        state.scratch = Some(dir);
         state
     }
 }

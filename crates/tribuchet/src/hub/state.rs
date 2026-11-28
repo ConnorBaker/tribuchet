@@ -189,6 +189,9 @@ pub(super) struct HubState {
     pub(super) known: Known,
     /// Keys whose run ended with no known cause, across restarts (D4, L10).
     pub(super) lost: Lost,
+    /// `for_test`'s directory, removed with the state.
+    #[cfg(test)]
+    scratch: Option<tempfile::TempDir>,
 }
 
 #[derive(Clone)]
@@ -302,6 +305,8 @@ impl HubState {
             shadow: Arc::default(),
             known: Known::default(),
             lost: Lost::default(),
+            #[cfg(test)]
+            scratch: None,
         }
     }
 
@@ -433,6 +438,9 @@ impl HubState {
 #[cfg(test)]
 #[path = "state/tests.rs"]
 mod queue_tests;
+
+#[cfg(test)]
+mod scratch_tests;
 
 #[cfg(test)]
 mod tests {
