@@ -24,6 +24,13 @@ pub const DECLINE_EXIT_CODE: i32 = 222;
 /// prefix keeps it apart from those a derivation names for itself.
 pub const NETWORK: &str = "tribuchet-network";
 
+/// The feature of a worker each of whose builds writes under a root of
+/// its own, which a build whose outputs land elsewhere than its scratch
+/// paths requires: several derivations are told one such path. Not a Nix
+/// system feature: the hub adds it to the required features of a build
+/// that says where its outputs land, as it adds NETWORK.
+pub const ROOT: &str = "tribuchet-root";
+
 /// Nix's system feature of a dynamic-derivation producer: its builder
 /// gets a socket to the client's store (NIX_REMOTE), through which it adds
 /// objects and submits its outputs. Advertised only by a worker that hands

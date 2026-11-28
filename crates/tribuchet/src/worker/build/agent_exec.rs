@@ -20,6 +20,7 @@ use crate::errors::{Result, chain, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::WorkerMessage;
 use crate::tmpdir::pack_zstd_dir;
+use crate::worker::caps::lacks_root;
 #[cfg(target_os = "linux")]
 use crate::worker::caps::requires_uid_range;
 #[cfg(target_os = "macos")]
@@ -54,6 +55,14 @@ impl ActiveBuild {
         if requires_uid_range(&self.assignment) {
             return Err(err_msg(
                 "the uid-range feature is only supported on Linux workers",
+            ));
+        }
+        // Whoever handed it out, and before an output there is reused:
+        // at a path other derivations are told too, it is not this build's.
+        if lacks_root(sandbox::OWN_ROOT, &self.assignment) {
+            return Err(err_msg(
+                "refusing a build whose outputs land elsewhere than its scratch paths \
+                 (tribuchet-root): this worker's builds have no root of their own",
             ));
         }
         if self.reuse_outputs {

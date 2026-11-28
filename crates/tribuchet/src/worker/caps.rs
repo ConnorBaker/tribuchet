@@ -6,10 +6,10 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use super::WorkerCtx;
+use super::{WorkerCtx, sandbox};
 use crate::config::WorkerConfig;
 use crate::fsutil::stat_field;
-use crate::proto::{BUILDER_RPC, BuildAssignment, NETWORK, SystemCaps};
+use crate::proto::{BUILDER_RPC, BuildAssignment, NETWORK, ROOT, SystemCaps};
 
 /// Nix's `uid-range` system feature: a full 65536-uid range with the
 /// builder as in-namespace root (containers, systemd-nspawn).
@@ -17,14 +17,26 @@ pub(super) fn requires_uid_range(a: &BuildAssignment) -> bool {
     a.required_features.iter().any(|f| f == "uid-range")
 }
 
+/// Whether `a` requires a root of its own (ROOT) where a build has none
+/// (`own_root`, sandbox::OWN_ROOT): its scratch paths are told to other
+/// derivations too, and here it would write them at the real store.
+pub(super) fn lacks_root(own_root: bool, a: &BuildAssignment) -> bool {
+    !own_root && a.required_features.iter().any(|f| f == ROOT)
+}
+
 /// System features this worker can honor, advertised to the hub for
 /// scheduling. Mirrors Nix's defaults. Emulated systems get only the
 /// baseline: kvm is an x86 device to an emulated guest, and uid-range
 /// under emulation is untested. uid-range needs the delegated cgroup
-/// that spawned agents lack. The builder opens /dev/kvm as a groupless
-/// block uid, so the node must be 0666. NETWORK where a build with
-/// network is not refused (`fod_isolation`), whatever its system.
-fn local_features(native: bool, opts: &WorkerConfig, ctx: &WorkerCtx) -> Vec<String> {
+/// that spawned agents lack; /dev/kvm must be 0666, for a groupless
+/// build uid. Whatever the system: NETWORK where a build with network is
+/// not refused (`fod_isolation`); ROOT by `own_root`, and nothing else.
+fn local_features(
+    native: bool,
+    own_root: bool,
+    opts: &WorkerConfig,
+    ctx: &WorkerCtx,
+) -> Vec<String> {
     let mut features = vec![
         "nixos-test".to_owned(),
         "benchmark".to_owned(),
@@ -32,6 +44,9 @@ fn local_features(native: bool, opts: &WorkerConfig, ctx: &WorkerCtx) -> Vec<Str
     ];
     if ctx.fod_isolation {
         features.push(NETWORK.to_owned());
+    }
+    if own_root {
+        features.push(ROOT.to_owned());
     }
     if cfg!(target_os = "linux") && native {
         if kvm_usable(Path::new("/dev/kvm")) {
@@ -56,8 +71,8 @@ fn kvm_usable(dev: &Path) -> bool {
 /// Per-system capability list for Register; native systems get the
 /// full feature set, emulated ones only the baseline.
 pub(super) fn system_caps(opts: &WorkerConfig, ctx: &WorkerCtx) -> Vec<SystemCaps> {
-    let native = local_features(true, opts, ctx);
-    let emulated = local_features(false, opts, ctx);
+    let native = local_features(true, sandbox::OWN_ROOT, opts, ctx);
+    let emulated = local_features(false, sandbox::OWN_ROOT, opts, ctx);
     opts.systems
         .iter()
         .map(|s| SystemCaps {
@@ -182,6 +197,55 @@ mod tests {
         };
         assert_eq!(advertised(true), [true, true]);
         assert_eq!(advertised(false), [false, false]);
+    }
+
+    /// ROOT is advertised for every system, emulated or not, just where a
+    /// build has a root of its own: local_features' input, a fact of the
+    /// platform. Nothing of the configuration changes it: not fod_isolation,
+    /// the handoff socket or spawned agents. And system_caps, the worker's
+    /// entry, passes that fact: on Linux every system has it, elsewhere none.
+    #[test]
+    fn root_is_advertised_by_the_platform_fact_alone() {
+        let has = |features: &[String]| features.iter().any(|f| f == ROOT);
+        for config in 0..8u8 {
+            let [fod_isolation, handoff, spawned] = [1, 2, 4].map(|bit| config & bit != 0);
+            let opts: WorkerConfig = toml::from_str(&format!(
+                "hub = \"x\"\nsystems = [\"x86_64-linux\", \"aarch64-linux\"]\nspawn-agents = {}",
+                u8::from(spawned)
+            ))
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let mut ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+            let c = Arc::get_mut(&mut ctx).unwrap();
+            c.fod_isolation = fod_isolation;
+            c.handoffs = handoff.then(Arc::default);
+            c.emulators.insert("aarch64-linux".into(), "/qemu".into());
+            for own_root in [false, true] {
+                let advertised =
+                    [true, false].map(|n| has(&local_features(n, own_root, &opts, &ctx)));
+                assert_eq!(
+                    advertised, [own_root; 2],
+                    "fact {own_root}, config {config}"
+                );
+            }
+            let entry = system_caps(&opts, &ctx);
+            let entry: Vec<_> = entry.iter().map(|c| has(&c.features)).collect();
+            assert_eq!(entry, [cfg!(target_os = "linux"); 2], "config {config}");
+        }
+    }
+
+    /// A build that requires a root of its own (ROOT) is refused just
+    /// where a build has none, whatever else it requires; no other is.
+    #[test]
+    fn a_build_requiring_a_root_is_refused_only_where_there_is_none() {
+        let requiring = |features: &[&str]| BuildAssignment {
+            required_features: features.iter().map(|f| (*f).to_owned()).collect(),
+            ..Default::default()
+        };
+        let builds: [&[&str]; 4] = [&[ROOT], &["kvm", ROOT, "x"], &["kvm", NETWORK], &[]];
+        let refused = |own_root| builds.map(|f| lacks_root(own_root, &requiring(f)));
+        assert_eq!(refused(false), [true, true, false, false]);
+        assert_eq!(refused(true), [false; 4]);
     }
 
     /// DT12 (DD12): builder-rpc-v0 is advertised where, and only where, the
