@@ -77,6 +77,7 @@ Base `main` commit: `1a1002096f3c1f6d7b32b3ef9822e542b095a948`
 | 65 | `agent-wait` | `03fd20c8813de756332276a7d3dd8108bd42875e` | 2026-11-22 | this branch at `fd0880fb00` | worker, hub: say what a build waits for in its build agents (unreachable or busy) on the wait and build-not-started lines, and export tribuchet_workers_without_agents; every 10 s the worker sets aside free agents whose socket nothing listens on in /proc/net/unix, so it declares no slot; the worker must share its agents' network namespace (README) |  |
 | 66 | `worker-speed-shortest` | `4f61f126d5314d8efec8530e5cc9503456015bc1` | 2026-11-27 | this branch at `8798ce9df0`, `worker-speed-history` | hub: compare two runs' speed only if their mean reaches a second |  |
 | 67 | `worker-speed-finish` | `254f4b18c93fdda7a63de6dcf4e3b59ea88bbcab` | 2026-11-27 | this branch at `8798ce9df0`, `worker-speed-shortest` | hub: leave a build where it would finish first, a short one to the slowest |  |
+| 68 | `hub-test-tempdir` | `0d41a5b89b5309ba99bc187e7a0cfe59c9915603` | 2026-11-28 |  | hub: a test's state removes its chunk directory when dropped |  |
 
 Every merge's topic exists in this fork as the branch `fork/<topic>`, at the head merged, unless a line below names another branch for it. Such a line reads exactly ``Fork branch of `<topic>`: `<branch>` ``, one per topic, and `integration-status.sh` compares that branch's tips instead.
 
