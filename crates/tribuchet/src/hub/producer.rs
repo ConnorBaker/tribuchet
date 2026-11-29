@@ -32,7 +32,9 @@ use tonic::Streaming;
 use super::losses;
 use super::record::{Row, now_ms, val};
 use super::state::{HubState, Job, Replay};
-use crate::proto::{BuildMessage, BuildRequest, RelayReady, attach_event, build_message, producer};
+use crate::proto::{
+    BuildMessage, BuildRequest, HostOutputs, RelayReady, attach_event, build_message, producer,
+};
 
 /// `hub_cannot`'s point for a relayed producer whose run is lost.
 pub(super) const RELAYED: &str = "producer relayed";
@@ -74,14 +76,16 @@ pub(super) fn outputs(job: &Job) -> BTreeMap<String, String> {
     }
 }
 
-/// The scratch paths a submission claims while in flight: a producer's
-/// none, as it writes none (DD6), so no other goal ever waits on it.
-pub(super) fn claims(req: &BuildRequest) -> Vec<String> {
+/// The places a submission claims while in flight, where its attach
+/// leaves its outputs: those of its landing if it sent one, else its
+/// scratch paths. A producer's none, as it writes none (DD6), so no other
+/// goal ever waits on it.
+pub(super) fn claims(req: &BuildRequest, landing: Option<&HostOutputs>) -> Vec<String> {
     if is_request(req) {
-        Vec::new()
-    } else {
-        req.outputs.values().cloned().collect()
+        return Vec::new();
     }
+    let places = landing.map_or(&req.outputs, |l| &l.paths);
+    places.values().cloned().collect()
 }
 
 impl Replay {

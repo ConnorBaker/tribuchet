@@ -355,8 +355,8 @@ message DecommissionRequest {
 
 message DecommissionReply {}
 
-// Client-streamed submission: the BuildRequest, then TmpDirFile
-// chunks terminated by an eof chunk.
+// Client-streamed submission: the BuildRequest, then at most one
+// HostOutputs, then TmpDirFile chunks terminated by an eof chunk.
 message BuildMessage {
   oneof msg {
     BuildRequest request = 1;
@@ -364,7 +364,17 @@ message BuildMessage {
     // A producer's attach, before it writes the first byte of the run to
     // its client's socket; the hub acknowledges it (relay_started_ack).
     RelayStarted relay_started = 3;
+    HostOutputs host_outputs = 4;
   }
+}
+
+// Where attach leaves each output on its host, by output name, for a build
+// some output of which lands elsewhere than the scratch path its builder is
+// told (build.json version 2). It names exactly the request's outputs. Sent
+// right after the request, by such a build only and never by a producer: a
+// hub from before it refuses the submission.
+message HostOutputs {
+  map<string, string> paths = 1;
 }
 
 // Names the run whose bytes are about to reach the client: a token the

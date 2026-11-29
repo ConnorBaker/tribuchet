@@ -20,8 +20,8 @@ use super::producer;
 use super::sources;
 use super::state::{HubState, Inflight, Job, Replay, Servability, unserved};
 use crate::proto::{
-    AttachEvent, BuildMessage, BuildRequest, DECLINE_EXIT_CODE, NETWORK, attach_event,
-    attach_hub_server, build_message,
+    AttachEvent, BuildMessage, BuildRequest, DECLINE_EXIT_CODE, HostOutputs, NETWORK, ROOT,
+    attach_event, attach_hub_server, build_message,
 };
 use crate::store::{STORE_DIR, valid_store_path};
 
@@ -84,19 +84,25 @@ fn validate_request(req: &BuildRequest) -> Result<(), Status> {
 /// memory for the lifetime of the job (redispatch resends it).
 const MAX_TMP_DIR_BYTES: usize = 64 * 1024 * 1024;
 
-/// Read the client submission stream: the request first, then the
-/// zstd-packed build tmp dir up to its eof chunk.
+/// Read the client submission stream: the request first, then its
+/// landing (HostOutputs) if it has one, then the zstd-packed build tmp
+/// dir up to its eof chunk.
 async fn read_submission(
     stream: &mut Streaming<BuildMessage>,
-) -> Result<(BuildRequest, Vec<u8>), Status> {
+) -> Result<(BuildRequest, Option<HostOutputs>, Vec<u8>), Status> {
     let bad = |what: &str| Status::invalid_argument(format!("malformed submission stream: {what}"));
     let Some(build_message::Msg::Request(req)) = stream.message().await?.and_then(|m| m.msg) else {
         return Err(bad("expected the build request first"));
     };
+    let mut next = stream.message().await?.and_then(|m| m.msg);
+    let mut landing = None;
+    if let Some(build_message::Msg::HostOutputs(places)) = next {
+        landing = Some(places);
+        next = stream.message().await?.and_then(|m| m.msg);
+    }
     let mut pack = Vec::new();
     loop {
-        let Some(build_message::Msg::TmpDir(chunk)) = stream.message().await?.and_then(|m| m.msg)
-        else {
+        let Some(build_message::Msg::TmpDir(chunk)) = next else {
             return Err(bad("expected tmp dir archive chunks"));
         };
         if pack.len() + chunk.zstd_chunk.len() > MAX_TMP_DIR_BYTES {
@@ -104,9 +110,28 @@ async fn read_submission(
         }
         pack.extend(chunk.zstd_chunk);
         if chunk.eof {
-            return Ok((req, pack));
+            return Ok((req, landing, pack));
         }
+        next = stream.message().await?.and_then(|m| m.msg);
     }
+}
+
+/// A landing names exactly the request's outputs, so that none of them
+/// is claimed at its scratch path beside it; an empty one names none. A
+/// producer's request has none: it returns no output and claims no place
+/// (DD6). The places themselves the hub never opens.
+fn validate_landing(req: &BuildRequest, landing: &HostOutputs) -> Result<(), Status> {
+    if !landing.paths.keys().eq(req.outputs.keys()) {
+        return Err(Status::invalid_argument(
+            "the landing (HostOutputs) does not name exactly the request's outputs",
+        ));
+    }
+    if producer::is_request(req) {
+        return Err(Status::invalid_argument(
+            "a landing (HostOutputs) on a producer's request, which returns no output",
+        ));
+    }
+    Ok(())
 }
 
 /// Hash of the whole request but its client's limits and name, canLocal, a
@@ -135,6 +160,27 @@ pub(super) fn dedupe_key(req: &BuildRequest, tmp_dir_pack: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
+/// The key a submission is deduplicated by. Without a landing, its
+/// request's and tmp dir's (dedupe_key), as before there was one. With
+/// one, the hash of that key and the landing, so that a submission joins
+/// only a build that claims the places it will write. No key of the one
+/// kind is one of the other: this preimage begins with 64 hex characters,
+/// dedupe_key's with a request's length, far below those as a number.
+pub(super) fn submission_key(
+    req: &BuildRequest,
+    landing: Option<&HostOutputs>,
+    tmp_dir_pack: &[u8],
+) -> String {
+    let key = dedupe_key(req, tmp_dir_pack);
+    let Some(landing) = landing else {
+        return key;
+    };
+    let mut h = Sha256::new();
+    h.update(&key);
+    h.update(landing.encode_to_vec());
+    hex::encode(h.finalize())
+}
+
 fn new_id() -> String {
     let mut buf = [0u8; 16];
     getrandom::fill(&mut buf).expect("read system randomness");
@@ -160,7 +206,12 @@ impl AttachSvc {
         can_local: bool,
     ) -> Option<Result<Response<BuildStream>, Status>> {
         let decline = || {
-            tracing::info!(system, can_local, "no capable worker; declining");
+            tracing::info!(
+                system,
+                features = features.join(","),
+                can_local,
+                "no capable worker; declining"
+            );
             self.state
                 .shadow
                 .declined(key, (system, features), can_local);
@@ -208,11 +259,14 @@ impl attach_hub_server::AttachHub for AttachSvc {
         request: Request<Streaming<BuildMessage>>,
     ) -> Result<Response<Self::BuildStream>, Status> {
         let mut inbound = request.into_inner();
-        let (req, tmp_dir_pack) = read_submission(&mut inbound).await?;
+        let (req, landing, tmp_dir_pack) = read_submission(&mut inbound).await?;
         if req.outputs.is_empty() {
             return Err(Status::invalid_argument("build request without outputs"));
         }
         validate_request(&req)?;
+        if let Some(landing) = &landing {
+            validate_landing(&req, landing)?;
+        }
         if producer::is_request(&req) && req.attach_id.is_empty() {
             return Err(Status::failed_precondition(producer::NO_ATTACH_ID));
         }
@@ -228,7 +282,7 @@ impl attach_hub_server::AttachHub for AttachSvc {
             ));
         }
         let tmp_dir_pack = Arc::new(tmp_dir_pack);
-        let key = dedupe_key(&req, &tmp_dir_pack);
+        let key = submission_key(&req, landing.as_ref(), &tmp_dir_pack);
         let key_for_reader = key.clone();
         // Unsaid (a Nix or attach predating canLocal): today's rule, a
         // build without network. Never one with: declined, it would run on
@@ -244,13 +298,19 @@ impl attach_hub_server::AttachHub for AttachSvc {
         if req.fixed_output {
             features.push(NETWORK.to_owned());
         }
+        // A build that says where its outputs land, whatever it says, is
+        // told scratch paths other derivations are told too: it goes only
+        // to a worker each of whose builds has a root of its own.
+        if landing.is_some() {
+            features.push(ROOT.to_owned());
+        }
         if let Some(answer) =
             (self.await_capable_worker((&key, &req.system), &features, can_local)).await
         {
             return answer;
         }
 
-        let paths = producer::claims(&req);
+        let paths = producer::claims(&req, landing.as_ref());
         let owner: Option<Arc<str>> = req.client.as_deref().map(Arc::from);
         let once_relayed = producer::can_local(&req, true);
         let asks = |sys| {
