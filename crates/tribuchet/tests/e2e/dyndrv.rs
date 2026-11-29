@@ -194,10 +194,12 @@ fn placed_alike(case: &str, on: &str) {
     if on == "hub" {
         ended(&with, 300);
     }
-    succeed(Node::Hub, "rm -f /run/tt-drvpath");
+    // Empty: the wrapper removes the field, whichever Nix wrote it.
+    succeed(Node::Hub, ": > /run/tt-drvpath");
     let without = format!("p8-{case}-without");
     produce(&without, "");
     let placed = [placed_with, worker_of(&first_dispatch(&without))];
+    succeed(Node::Hub, "rm -f /run/tt-drvpath");
     println!("[dyndrv] step 8 {case}: placed {placed:?}");
     if on != "hub" {
         let more = format!(

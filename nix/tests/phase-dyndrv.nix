@@ -10,9 +10,10 @@
 #   advertise builder-rpc-v0: test-only, for VM step 8's placement. A
 #   producer placed there reaches no attach.
 # - /etc/tt/producer.nix: producer.nix with this Nix; /etc/tt/load.nix:
-#   step 8's load, a build that sleeps; /run/tt-drvpath, if
-#   present, is written into each build.json as drvPath (this Nix writes
-#   none), the client "whose Nix carries drvPath" of step 8.
+#   step 8's load, a build that sleeps; /run/tt-drvpath, while it exists,
+#   says each build.json's drvPath, whatever this Nix wrote: its content,
+#   the client "whose Nix carries drvPath" of step 8, or none if it is
+#   empty, the client whose Nix does not. Absent, it changes no document.
 {
   pkgs,
   lib,
@@ -68,7 +69,8 @@ in
         patchNix = false;
       };
       # test.nix's attach (keeps each build.json), with the handoff socket
-      # and, while /run/tt-drvpath exists, its drvPath.
+      # and, while /run/tt-drvpath exists, the drvPath it says: its content,
+      # or none if it is empty.
       nix.settings.external-builders = lib.mkOverride 40 (
         builtins.toJSON [
           {
@@ -78,7 +80,11 @@ in
               json="$1"
               if [ -e /run/tt-drvpath ]; then
                 json=$(mktemp)
-                ${lib.getExe pkgs.jq} --arg d "$(cat /run/tt-drvpath)" '. + {drvPath: $d}' "$1" > "$json"
+                if [ -s /run/tt-drvpath ]; then
+                  ${lib.getExe pkgs.jq} --arg d "$(cat /run/tt-drvpath)" '. + {drvPath: $d}' "$1" > "$json"
+                else
+                  ${lib.getExe pkgs.jq} 'del(.drvPath)' "$1" > "$json"
+                fi
               fi
               cp "$json" "$(mktemp /var/lib/tt-buildjson/XXXXXX)"
               exec ${lib.getExe' tribuchet "tribuchet"} attach "$json" \
