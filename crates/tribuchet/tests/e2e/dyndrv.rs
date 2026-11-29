@@ -184,26 +184,19 @@ const EXPIRED: &str = "requeueing build: no attach fetched the producer";
 /// with that worker stopped, each runs on the hub's once its load ended.
 fn placed_alike(case: &str, on: &str) {
     let with = format!("p8-{case}-with");
-    let path = succeed(
-        Node::Hub,
-        &format!("nix-instantiate /etc/tt/producer.nix --argstr name {with}"),
-    );
-    succeed(
-        Node::Hub,
-        &format!("echo -n '{}' > /run/tt-drvpath", path.trim()),
-    );
     let expired = count(Node::Hub, HUB, EXPIRED);
     produce(&with, "");
     let placed_with = worker_of(&first_dispatch(&with));
     if on == "hub" {
         ended(&with, 300);
     }
-    // Empty: the wrapper removes the field, whichever Nix wrote it.
-    succeed(Node::Hub, ": > /run/tt-drvpath");
+    // While the file is there the wrapper takes the field out of the
+    // document Nix wrote.
+    succeed(Node::Hub, "touch /run/tt-no-drvpath");
     let without = format!("p8-{case}-without");
     produce(&without, "");
     let placed = [placed_with, worker_of(&first_dispatch(&without))];
-    succeed(Node::Hub, "rm -f /run/tt-drvpath");
+    succeed(Node::Hub, "rm -f /run/tt-no-drvpath");
     println!("[dyndrv] step 8 {case}: placed {placed:?}");
     if on != "hub" {
         let more = format!(

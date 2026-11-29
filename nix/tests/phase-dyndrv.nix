@@ -10,10 +10,9 @@
 #   advertise builder-rpc-v0: test-only, for VM step 8's placement. A
 #   producer placed there reaches no attach.
 # - /etc/tt/producer.nix: producer.nix with this Nix; /etc/tt/load.nix:
-#   step 8's load, a build that sleeps; /run/tt-drvpath, while it exists,
-#   says each build.json's drvPath, whatever this Nix wrote: its content,
-#   the client "whose Nix carries drvPath" of step 8, or none if it is
-#   empty, the client whose Nix does not. Absent, it changes no document.
+#   step 8's load, a build that sleeps; /run/tt-no-drvpath, while it
+#   exists, takes drvPath out of each build.json this Nix writes: step
+#   8's client whose Nix does not carry it. Absent, it changes no document.
 # - /etc/tt/same.nix: a floating content-addressed derivation, for the
 #   step that builds two of one name at once. It passes only on a Nix
 #   that writes build.json version 2 for such a derivation.
@@ -91,8 +90,7 @@ in
         patchNix = false;
       };
       # test.nix's attach (keeps each build.json), with the handoff socket
-      # and, while /run/tt-drvpath exists, the drvPath it says: its content,
-      # or none if it is empty.
+      # and, while /run/tt-no-drvpath exists, without the document's drvPath.
       nix.settings.external-builders = lib.mkOverride 40 (
         builtins.toJSON [
           {
@@ -100,13 +98,9 @@ in
             program = pkgs.writeShellScript "tt-attach" ''
               set -e
               json="$1"
-              if [ -e /run/tt-drvpath ]; then
+              if [ -e /run/tt-no-drvpath ]; then
                 json=$(mktemp)
-                if [ -s /run/tt-drvpath ]; then
-                  ${lib.getExe pkgs.jq} --arg d "$(cat /run/tt-drvpath)" '. + {drvPath: $d}' "$1" > "$json"
-                else
-                  ${lib.getExe pkgs.jq} 'del(.drvPath)' "$1" > "$json"
-                fi
+                ${lib.getExe pkgs.jq} 'del(.drvPath)' "$1" > "$json"
               fi
               cp "$json" "$(mktemp /var/lib/tt-buildjson/XXXXXX)"
               exec ${lib.getExe' tribuchet "tribuchet"} attach "$json" \
