@@ -22,9 +22,13 @@
 //! - DD1b: a fixed-output producer. The probe first: the hub's own Nix,
 //!   stock, builds one itself, sandboxed (no external builder); then the
 //!   same through Tribuchet, which must answer as stock Nix did.
+//! - Same name: two floating derivations of one name, built at once. Their
+//!   builders are told one scratch path (build.json version 2); each
+//!   output lands at its build's own place, and neither build waits.
 
 use crate::harness::{
-    Node, count, ended, journal, run, submit, succeed, wait_journal, wait_until_succeeds,
+    Node, count, ended, journal, more_than, run, submit, succeed, succeeds, wait_journal,
+    wait_until_succeeds,
 };
 
 const HUB: &str = "tribuchet-hub";
@@ -443,6 +447,108 @@ fn d1b() {
     }
 }
 
+/// A shell word: how many lines of the hub's journal after its first
+/// `from` match `pattern`.
+fn since(from: i64, pattern: &str) -> String {
+    let lines = format!("{} | tail -n +{}", journal(HUB), from + 1);
+    format!("$({lines} | grep -c '{pattern}' || true)")
+}
+
+/// Two floating derivations of one name, built at once by two clients:
+/// under build.json version 2 their builders are told one scratch path,
+/// and each output lands at a place of its build's own. Neither build
+/// waits for the other, their builders run at once, each output holds
+/// its own value, and no root is left. On a Nix that writes version 1
+/// the documents fail first.
+fn same_name() {
+    const WAITING: &str = "output path held by a different in-flight build; waiting";
+    const DECLINING: &str = "no capable worker; declining";
+    let build = |value: &str, secs: u32| {
+        format!(
+            "nix-build /etc/tt/same.nix --argstr name same --argstr value {value} \
+             --argstr seconds {secs} --no-out-link"
+        )
+    };
+    // Alone first: builds of a key no run of which succeeded go one at a
+    // time (Placement::held_for_key), and the two would run in turn.
+    succeed(Node::Hub, &build("warm", 0));
+    let lines = succeed(Node::Hub, &format!("{} | wc -l", journal(HUB)));
+    let from: i64 = lines.trim().parse().unwrap();
+    let started = count(Node::Hub, "tribuchet-worker", "builder started on agent");
+    for value in ["a", "b"] {
+        submit(&format!("same-{value}"), &build(value, 300));
+    }
+    // The builders are held until both have started, or the hub made one
+    // build wait or declined one. The look ends well before the builders'
+    // own bound: a hub or worker that runs them in turn ends it, not them.
+    let both = more_than("tribuchet-worker", "builder started on agent", started + 1);
+    let other = since(from, &format!("{WAITING}\\|{DECLINING}"));
+    let look = format!(
+        "end=$((SECONDS + 120)); until {both} || [ {other} -gt 0 ] || [ $SECONDS -ge $end ]; \
+         do sleep 0.5; done; {both}"
+    );
+    let at_once = succeeds(Node::Hub, &look);
+    // Each builder goes on once ./go is in its build directory, whenever
+    // it starts.
+    let go = format!(
+        "for d in $({} | grep 'builder started on agent' | tail -n +{} \
+           | grep -o 'scratch=[^ ]*' | cut -d= -f2 | tr -d '\"'); do touch \"$d/go\" || true; done",
+        journal("tribuchet-worker"),
+        started + 1
+    );
+    let ended_both = "test -s /tmp/same-a.rc && test -s /tmp/same-b.rc";
+    wait_until_succeeds(Node::Hub, &format!("{go}; {ended_both}"), 600);
+    let docs = ["a", "b"].map(|value| {
+        let rc = ended(&format!("same-{value}"), 60);
+        let log = succeed(Node::Hub, &format!("cat /tmp/same-{value}.out"));
+        assert_eq!(rc, "0", "same-{value}: {log}");
+        let out = succeed(Node::Hub, &format!("cat $(tail -n 1 /tmp/same-{value}.out)"));
+        assert_eq!(out.trim(), value, "same-{value}'s output holds another value");
+        let doc = format!(
+            r#"jq -r 'select(.env.name == "same" and .env.value == "{value}")
+                 | "\(.version) \(.outputs.out) \(.hostOutputs.out)"' /var/lib/tt-buildjson/* | sort -u"#
+        );
+        let doc = succeed(Node::Hub, &doc);
+        let fields: Vec<String> = doc.split_whitespace().map(str::to_owned).collect();
+        assert_eq!(fields.len(), 3, "same-{value}'s build.json: {doc}");
+        fields
+    });
+    println!("[dyndrv] same name: build.json {docs:?}");
+    let [a, b] = &docs;
+    assert_eq!([&a[0], &b[0]], ["2", "2"], "build.json version");
+    assert_eq!(a[1], b[1], "the builders are told different scratch paths");
+    assert_ne!(a[2], b[2], "both outputs land at one place");
+    let said = |pattern: &str| succeed(Node::Hub, &format!("echo {}", since(from, pattern)));
+    assert_eq!(
+        said(WAITING).trim(),
+        "0",
+        "a build waited for the other's path"
+    );
+    assert_eq!(said(DECLINING).trim(), "0", "a build was declined");
+    assert!(at_once, "the two builders did not run at once");
+    // Both were queued before either ended: the first usage line of the
+    // name comes after both queueing lines.
+    let usage = since(from, "build usage.*drv=\"same\"");
+    wait_until_succeeds(Node::Hub, &format!("[ {usage} -ge 2 ]"), 60);
+    let order = format!(
+        "{} | tail -n +{} | awk -v p='drv=\"same\"' \
+           'index($0, p) && /queueing build/ {{ q++; last = NR }} \
+            index($0, p) && /build usage/ && !first {{ first = NR }} \
+            END {{ exit !(q == 2 && last < first) }}'",
+        journal(HUB),
+        from + 1
+    );
+    assert!(
+        succeeds(Node::Hub, &order),
+        "a build was queued after the other ended"
+    );
+    let roots = succeed(
+        Node::Hub,
+        "find /nix/store -maxdepth 1 -name '*-same.drv.chroot' | wc -l",
+    );
+    assert_eq!(roots.trim(), "0", "a build's root is left in the store");
+}
+
 /// What the hub's Nix decides canBuildLocally from (OQ1), as the daemon
 /// sees it.
 fn hub_nix_settings() {
@@ -464,4 +570,5 @@ fn producers_through_tribuchet() {
     step9();
     step9b();
     d1b();
+    same_name();
 }

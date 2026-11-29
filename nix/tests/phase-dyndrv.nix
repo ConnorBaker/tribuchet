@@ -14,6 +14,9 @@
 #   says each build.json's drvPath, whatever this Nix wrote: its content,
 #   the client "whose Nix carries drvPath" of step 8, or none if it is
 #   empty, the client whose Nix does not. Absent, it changes no document.
+# - /etc/tt/same.nix: a floating content-addressed derivation, for the
+#   step that builds two of one name at once. It passes only on a Nix
+#   that writes build.json version 2 for such a derivation.
 {
   pkgs,
   lib,
@@ -34,8 +37,12 @@ in
     { config, ... }:
     {
       virtualisation.cores = 2;
-      # the build record's drv_path table, for step 8
-      environment.systemPackages = [ pkgs.sqlite ];
+      # the build record's drv_path table, for step 8; the kept build.json
+      # documents, for the same-name step
+      environment.systemPackages = [
+        pkgs.sqlite
+        pkgs.jq
+      ];
       # Formals, not `args:`: nix-build's --arg/--argstr reach only a
       # function with formals.
       environment.etc."tt/producer.nix".text = ''
@@ -61,6 +68,21 @@ in
           system = "x86_64-linux";
           builder = builtins.storePath "${pkgs.bash}" + "/bin/bash";
           args = [ "-c" "''${builtins.storePath "${pkgs.coreutils}"}/bin/sleep ''${seconds}; echo > $out" ];
+        }
+      '';
+      # The same-name step's build: floating, so every derivation of one
+      # `name` is told one scratch path; it writes `value` once ./go is in
+      # its build directory (dyndrv.rs makes it) or `seconds` passed.
+      environment.etc."tt/same.nix".text = ''
+        { name, value, seconds ? "0" }:
+        derivation {
+          inherit name value;
+          system = "x86_64-linux";
+          __contentAddressed = true;
+          outputHashMode = "recursive";
+          outputHashAlgo = "sha256";
+          builder = builtins.storePath "${pkgs.bash}" + "/bin/bash";
+          args = [ "-c" "while [ ! -e go ] && [ $SECONDS -lt ''${seconds} ]; do ''${builtins.storePath "${pkgs.coreutils}"}/bin/sleep 0.2; done; echo $value > $out" ];
         }
       '';
       nix.settings.experimental-features = experimental;
