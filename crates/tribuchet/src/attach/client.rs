@@ -5,7 +5,7 @@ use std::os::unix::process::parent_id;
 
 /// The nix-daemon connection that runs this attach, as a client: Nix runs
 /// an external builder from the process serving the connection that asked
-/// for the build (external-derivation-builder.cc, startProcess), so its
+/// for the build (external-derivation-builder.cc, startChild), so its
 /// parent, by boot, pid and start time (a pid is reused), names that
 /// client. None where /proc does not say.
 pub(super) fn daemon_connection() -> Option<String> {

@@ -851,7 +851,8 @@ Nix writing it says, else the nix-daemon connection that runs attach (Nix
 starts an external builder from the process serving the connection that
 asked for the build), named by boot, pid and start time. A client of the
 hub's daemon is then a client here; the hub logs it as `owner` on the
-build's queueing line. No Nix writes build.json's field yet. It is not
+build's queueing line. A Nix with the `build-client` setting (flake.nix
+`nix-dyndrv`) writes build.json's field where it is set. It is not
 part of the build: a second client joins the first's build, and a
 worker's assignment does not carry it (it is built field by field from
 the request, this left out). The clients not named are one client,

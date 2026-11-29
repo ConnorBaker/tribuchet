@@ -3,9 +3,9 @@
 # (builder-rpc-v0) built through Tribuchet.
 #
 # - The hub VM runs the farm's Nix (flake.nix `nix-dyndrv`, which carries
-#   builder-rpc-v0 for external builders, the 222 decline and
-#   canBuildLocally), a worker of its own serving the handoff socket, and
-#   attach with it.
+#   builder-rpc-v0 for external builders, the 222 decline, canBuildLocally,
+#   and build.json version 2 with hostOutputs and drvPath), a worker of
+#   its own serving the handoff socket, and attach with it.
 # - The worker VM's worker serves a handoff socket too, so both workers
 #   advertise builder-rpc-v0: test-only, for VM step 8's placement. A
 #   producer placed there reaches no attach.

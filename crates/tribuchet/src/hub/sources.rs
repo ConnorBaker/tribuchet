@@ -11,7 +11,7 @@
 //! seconds from 5.09 to 0.64 (placement/history.rs).
 //!
 //! A request's drv_path (build.json's drvPath, where Nix writes it) may
-//! be empty, as the VM tests' Nix leaves it, and build.json's inputPaths
+//! be empty, as a Nix that writes none leaves it, and build.json's inputPaths
 //! are the inputs' closure, not the inputs; the hub's daemon knows both: the derivation
 //! whose output the build writes (QueryValidDerivers), its references
 //! (its sources and input derivations), each input derivation's outputs

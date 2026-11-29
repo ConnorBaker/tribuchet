@@ -7,10 +7,11 @@
     url = "github:numtide/treefmt-nix";
     inputs.nixpkgs.follows = "nixpkgs";
   };
-  # Only the dyndrv VM phase's Nix: the farm's (602cd88e21), which carries
-  # builder-rpc-v0 for external builders, the 222 decline and
-  # canBuildLocally; nix/patches do not apply to nixVersions.git.
-  inputs.nix-dyndrv.url = "github:ConnorBaker/nix/602cd88e213913f64ce1183db959f55630db971d";
+  # Only the dyndrv VM phase's Nix: the farm's fork at its integration
+  # branch (f6dd2170be), which carries builder-rpc-v0 for external
+  # builders, the 222 decline, canBuildLocally, and build.json version 2
+  # (hostOutputs) with drvPath; nix/patches do not apply to nixVersions.git.
+  inputs.nix-dyndrv.url = "github:ConnorBaker/nix/f6dd2170bef77d489dbe921d72561699d3ca4acc";
   inputs.nix-dyndrv.inputs.nixpkgs.follows = "nixpkgs";
   # only used to evaluate the darwin module in checks
   inputs.nix-darwin = {
