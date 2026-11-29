@@ -1,5 +1,6 @@
 //! Parser for the build.json document written by Nix's external-builders
-//! feature (version 1). See
+//! feature (versions 1 and 2, which differ in where an output lands:
+//! `BuildJson::landing`). See
 //! `nix/src/libstore/unix/build/external-derivation-builder.cc`.
 
 use std::collections::BTreeMap;
@@ -27,6 +28,10 @@ pub enum Error {
     Parse(#[from] serde_json::Error),
     #[error("unsupported build.json version {0}")]
     UnsupportedVersion(u32),
+    #[error(
+        "build.json version 2: hostOutputs must be a map of strings naming exactly the outputs"
+    )]
+    HostOutputs,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,9 +48,15 @@ pub struct BuildJson {
     pub real_store_dir: Option<String>,
     pub system: String,
     pub input_paths: Vec<String>,
-    /// Output name -> scratch store path. The same scratch paths must be
-    /// populated on the client; Nix rewrites and registers them afterwards.
+    /// Output name -> scratch store path, which the builder is told. Where
+    /// attach leaves each output for Nix to rewrite and register is
+    /// `landing`.
     pub outputs: BTreeMap<String, String>,
+    /// Version 2: output name -> where attach leaves that output on its
+    /// host. Kept as written, and decoded by `landing` for that version
+    /// only: a version 1 document is read as before this existed.
+    #[serde(default)]
+    pub host_outputs: Option<serde_json::Value>,
     /// Nix's timeout and max-silent-time, 0 for none, which Nix leaves to
     /// the external builder (nix/patches/external-builders-timeouts.patch);
     /// absent, Nix enforces them itself.
@@ -75,10 +86,25 @@ impl BuildJson {
             source,
         })?;
         let parsed: Self = serde_json::from_str(&data)?;
-        if parsed.version != 1 {
-            return Err(Error::UnsupportedVersion(parsed.version));
-        }
+        parsed.landing()?;
         Ok(parsed)
+    }
+
+    /// Output name -> where attach leaves that output, for Nix to read:
+    /// its landing place. Version 1: its scratch path, whatever
+    /// hostOutputs holds. Version 2: what hostOutputs says, which names
+    /// exactly the outputs. The only reader of the version.
+    pub fn landing(&self) -> Result<BTreeMap<String, String>, Error> {
+        match self.version {
+            1 => Ok(self.outputs.clone()),
+            2 => {
+                let places = self.host_outputs.clone().map(serde_json::from_value);
+                let places: Option<BTreeMap<String, String>> = places.and_then(Result::ok);
+                let named = places.filter(|p| p.keys().eq(self.outputs.keys()));
+                named.ok_or(Error::HostOutputs)
+            }
+            version => Err(Error::UnsupportedVersion(version)),
+        }
     }
 
     pub fn attrs(&self) -> Option<serde_json::Value> {
@@ -182,6 +208,8 @@ pub fn required_system_features(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
 
     #[test]
@@ -224,6 +252,63 @@ pub(crate) mod tests {
             "inputPaths": [],
             "outputs": {},
         })
+    }
+
+    /// What `load` makes of a document of `version` with outputs `out`
+    /// and `dev`, and `host_outputs` if any: its landing, or its error.
+    fn landing_loaded(version: u32, host_outputs: Option<&Value>) -> Result<Value, String> {
+        let mut doc = written(&json!({}));
+        doc["version"] = version.into();
+        doc["outputs"] = json!({"out": "/s/a-x", "dev": "/s/b-x-dev"});
+        if let Some(held) = host_outputs {
+            doc["hostOutputs"] = held.clone();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("build.json");
+        fs::write(&path, doc.to_string()).unwrap();
+        let build = BuildJson::load(&path).map_err(|e| e.to_string())?;
+        Ok(json!(build.landing().unwrap()))
+    }
+
+    /// Where a document's outputs land: at their scratch paths under
+    /// version 1, whatever hostOutputs holds, which is not decoded; under
+    /// version 2 where hostOutputs says, a map of strings naming exactly
+    /// the outputs. Any other document does not load.
+    #[test]
+    fn outputs_land_at_scratch_paths_under_version_1_and_by_host_outputs_under_2() {
+        let told = json!({"out": "/s/a-x", "dev": "/s/b-x-dev"});
+        let places = json!({"out": "/h/a-x", "dev": "/h/b-x-dev"});
+        let no_maps = [
+            json!(7),
+            Value::Null,
+            json!(["/h"]),
+            json!({"out": "/h", "dev": 7}),
+        ];
+        assert_eq!(landing_loaded(1, None), Ok(told.clone()));
+        for held in no_maps.iter().chain([&places]) {
+            let landing = landing_loaded(1, Some(held));
+            assert_eq!(landing, Ok(told.clone()), "version 1, hostOutputs {held}");
+        }
+        assert_eq!(landing_loaded(2, Some(&places)), Ok(places.clone()));
+        let refused = Err(Error::HostOutputs.to_string());
+        assert!(refused.as_ref().is_err_and(|e| e.contains("hostOutputs")));
+        let other_names = [
+            json!({"out": "/h"}),
+            json!({"out": "/h", "dev": "/i", "doc": "/j"}),
+        ];
+        assert_eq!(
+            landing_loaded(2, None),
+            refused,
+            "version 2 without hostOutputs"
+        );
+        for held in no_maps.iter().chain(&other_names) {
+            let landing = landing_loaded(2, Some(held));
+            assert_eq!(landing, refused, "version 2, hostOutputs {held}");
+        }
+        for version in [0, 3] {
+            let unsupported = Err(format!("unsupported build.json version {version}"));
+            assert_eq!(landing_loaded(version, Some(&places)), unsupported);
+        }
     }
 
     /// Nix's own output paths (`nix eval` of each derivation's outPath):
