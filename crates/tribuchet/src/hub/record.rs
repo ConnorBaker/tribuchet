@@ -55,6 +55,102 @@ const WIDE_COLUMNS: &str =
     ", build TEXT, key TEXT, declared INTEGER, out_path TEXT, frozen_ms INTEGER";
 const VERSION: i64 = 4;
 
+/// The one table of a record of `user_version` 1 that an earlier hub
+/// wrote without row ids. Another hub wrote 1 with `result` and
+/// `dispatch` tables of its own (and `taught`: by result rowid, whether
+/// its run teaches speed). Either is carried over to 4 as a hub takes
+/// it (carry).
+const PLAIN_1: &str = "CREATE TABLE result (at_ms INTEGER NOT NULL, system TEXT NOT NULL, \
+    name TEXT NOT NULL, exit_code INTEGER NOT NULL, wall_ms INTEGER NOT NULL, \
+    cpu_usec INTEGER NOT NULL, peak_memory_bytes INTEGER NOT NULL, \
+    oom_killed INTEGER NOT NULL)";
+/// Each of the second's results quiet as that hub's own rule had it
+/// where it has no `taught` row: the dispatch the result answered, its
+/// build's last by at_ms at or before it, was not resumed and the
+/// worker's other builds took at most a quarter of its cores.
+const QUIET_1: &str = "WITH m AS (SELECT rowid AS rrow, id, at_ms FROM result_v1), \
+    h AS (SELECT rrow, max(drow) OVER (PARTITION BY id ORDER BY at_ms, kind \
+    ROWS UNBOUNDED PRECEDING) AS drow FROM (SELECT id, at_ms, 0 AS kind, rowid AS drow, \
+    NULL AS rrow FROM dispatch_v1 WHERE id IN (SELECT id FROM m) \
+    UNION ALL SELECT id, at_ms, 1, NULL, rrow FROM m)), \
+    q AS (SELECT h.rrow, coalesce(d.resumed = 0 AND \
+    d.load_cores - d.expect_cores <= 0.25 * d.cores, 0) AS quiet \
+    FROM h LEFT JOIN dispatch_v1 d ON d.rowid = h.drow WHERE h.rrow IS NOT NULL)";
+
+/// `conn`, counting SQLite's work on it in `progress`, every 1,000 steps.
+fn counted(conn: Connection, progress: &Arc<AtomicU64>) -> rusqlite::Result<Connection> {
+    let progress = progress.clone();
+    conn.progress_handler(
+        1000,
+        Some(move || {
+            progress.fetch_add(1, Ordering::Relaxed);
+            false
+        }),
+    )?;
+    Ok(conn)
+}
+
+/// Carry the record at `path` over from `user_version` 1 to 4, where it
+/// is of 1 (PLAIN_1): in one transaction its tables are renamed aside
+/// with `_v1`, kept, and their rows copied into 4's in rowid order, the
+/// order its hub folded them in; a result with no system or name (it
+/// taught nothing there either) is not copied. The result rows copied,
+/// or None where the file is not of 1.
+fn carry(path: &Path, progress: &Arc<AtomicU64>) -> rusqlite::Result<Option<i64>> {
+    let conn = counted(Connection::open(path)?, progress)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version != 1 {
+        return Ok(None);
+    }
+    let count = |sql: &str, name: &str| -> rusqlite::Result<i64> {
+        conn.query_row(sql, [name], |r| r.get(0))
+    };
+    let table = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
+    let entries: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+    let plain = count("SELECT count(*) FROM sqlite_master WHERE sql = ?1", PLAIN_1)?;
+    let columns = "at_ms, system, name, exit_code, wall_ms, cpu_usec, peak_memory_bytes, \
+                   oom_killed";
+    let (aside, copy) = if count(table, "result")? == 1 && count(table, "dispatch")? == 1 {
+        let (taught, quiet) = if count(table, "taught")? == 1 {
+            (
+                "LEFT JOIN taught t ON t.result = r.rowid",
+                "coalesce(t.quiet, q.quiet)",
+            )
+        } else {
+            ("", "q.quiet")
+        };
+        let more = "build, key, declared, out_path, frozen_ms, worker, quiet";
+        let dispatch = "resumed, capacity, assignments, free, sent, features, idle_elsewhere, \
+                        learned, expect_mem, expect_cores, expect_secs, oom_runs, load_mem, \
+                        load_cores, memory, cores";
+        let copy = format!(
+            "{QUIET_1} INSERT INTO result ({columns}, {more}) SELECT r.at_ms, r.system, r.drv, \
+             r.exit_code, r.wall_ms, r.cpu_usec, r.peak_memory_bytes, r.oom_killed, r.id, \
+             r.key, r.declared, r.out_path, r.frozen_ms, r.worker, {quiet} FROM result_v1 r \
+             JOIN q ON q.rrow = r.rowid {taught} \
+             WHERE r.system IS NOT NULL AND r.drv IS NOT NULL ORDER BY r.rowid; \
+             INSERT INTO dispatch (at_ms, build, key, worker, name, {dispatch}) \
+             SELECT at_ms, id, key, worker, drv, {dispatch} FROM dispatch_v1 ORDER BY rowid;"
+        );
+        ("ALTER TABLE dispatch RENAME TO dispatch_v1;", copy)
+    } else if (entries, plain) == (1, 1) {
+        let copy = format!(
+            "INSERT INTO result ({columns}) SELECT {columns} FROM result_v1 ORDER BY rowid;"
+        );
+        ("", copy)
+    } else {
+        return Ok(None);
+    };
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(&format!(
+        "ALTER TABLE result RENAME TO result_v1; {aside} {TABLE}; {WORKERS} {WIDEN} \
+         {DISPATCH_TABLE}; {copy} PRAGMA user_version = {VERSION};"
+    ))?;
+    let rows = tx.query_row("SELECT count(*) FROM result", [], |r| r.get(0))?;
+    tx.commit()?;
+    Ok(Some(rows))
+}
+
 /// The result table as SQLite names it with `more` columns added.
 fn result_table(more: &[&str]) -> String {
     let table = TABLE.strip_suffix(')').unwrap_or(TABLE);
@@ -170,15 +266,8 @@ fn release(conn: Connection, lock: File) {
 /// read as it is and told what it lacks. Reads only. `progress` counts
 /// its reading, every 1,000 of SQLite's steps.
 fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>> {
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let progress = progress.clone();
-    conn.progress_handler(
-        1000,
-        Some(move || {
-            progress.fetch_add(1, Ordering::Relaxed);
-            false
-        }),
-    )?;
+    let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let conn = counted(Connection::open_with_flags(path, read_only)?, progress)?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let entries: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
     let named = |name: &str, sql: &str| -> rusqlite::Result<bool> {
@@ -266,6 +355,9 @@ fn take(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<(Connection, Fi
         return Ok(None);
     };
     let folded = if path.exists() {
+        if let Some(rows) = carry(path, progress)? {
+            tracing::info!(path = %path.display(), rows, "build record carried over from user_version 1");
+        }
         fold(path, progress)?
     } else {
         None
