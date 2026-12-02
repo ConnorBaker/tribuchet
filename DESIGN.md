@@ -182,6 +182,13 @@ misses the log lines the buffer no longer holds, told so, and gets the
 outputs in full: what the buffer let go of is read from the chunk cache,
 which keeps them until ten minutes after the build ends.
 
+Each worker reports, when it registers (`worker/caps.rs`), the CPUs its
+own affinity and CPU quota allow, and the memory its builds may use:
+MemTotal, or the `memory.max` in `/sys/fs/cgroup` where that is lower
+(a container's limit). A worker that cannot tell leaves either unset,
+as one older than these fields does. The hub logs both; hub.toml holds
+no table of workers.
+
 ### Chunked staging
 
 A manifest is a path's FastCDC chunk boundaries and BLAKE3 hashes; the
