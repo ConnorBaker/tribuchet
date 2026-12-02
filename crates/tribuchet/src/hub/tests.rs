@@ -108,7 +108,7 @@ async fn lose_session(state: &Arc<HubState>, job: Job, worker: CapsGuard) {
 /// requeued as one whose session died.
 async fn requeue_lost(state: &Arc<HubState>, job: Job, session: (u64, String)) {
     let router = Router::default();
-    let in_rx = router.register(&job.id);
+    let in_rx = router.register(&job.id, 0, None);
     let (out_tx, _out_rx) = mpsc::channel(64);
     router.close_all();
     let sess = Arc::new(WorkerSession::new());
@@ -222,7 +222,7 @@ async fn an_assignment_whose_send_fails_is_kept_for_no_worker() {
     drop(w1);
     let job = job(1, replay);
     let router = Router::default();
-    let in_rx = router.register(&job.id);
+    let in_rx = router.register(&job.id, 0, None);
     let (out_tx, out_rx) = mpsc::channel(64);
     drop(out_rx);
     router.close_all();

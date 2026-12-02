@@ -103,7 +103,7 @@ async fn an_assignment_that_has_room_is_sent_though_its_session_ended() {
         let (in_tx, in_rx) = mpsc::channel(1);
         drop(in_tx);
         let sess = Arc::new(WorkerSession::new());
-        let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut false).await;
+        let res = run_job(&state, &job, &out_tx, in_rx, sess, false, &mut false).await;
         assert!(res.is_err(), "round {round}: the session had ended");
         let sent = out_rx.try_recv().ok().and_then(Result::ok);
         assert!(

@@ -39,7 +39,7 @@ async fn a_build_whose_clients_left_is_cancelled_once_the_grace_has_run() {
     let (_in_tx, in_rx) = mpsc::channel(1);
     let sess = Arc::new(WorkerSession::new());
     tokio::spawn(async move {
-        let _ = run_job(&state, &job, &out_tx, in_rx, sess, &mut false).await;
+        let _ = run_job(&state, &job, &out_tx, in_rx, sess, false, &mut false).await;
     });
     let first_cancel = async {
         loop {

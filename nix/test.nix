@@ -91,6 +91,8 @@ in
         environment.systemPackages = [
           tribuchet
           pkgs.socat
+          # the lifecycle test reads the hub's build record
+          pkgs.sqlite
         ];
         networking.firewall.allowedTCPPorts = [
           7437

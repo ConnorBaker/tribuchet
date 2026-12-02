@@ -176,7 +176,21 @@ build (`hub/placement.rs`).
 ## Scale & state
 
 MVP targets 2–10 workers and a few clients: all scheduler state is in
-memory (no database). The hub's replay buffer is capped at 256 MiB per
+memory. The one thing the hub keeps on disk is the build record, a
+SQLite file (`[placement] record`, by default
+`$XDG_STATE_HOME/tribuchet/record.sqlite`) with a row for every build
+result that carries usage: the time, the system, the derivation's
+name, the exit code, the usage, the worker that ran it and whether
+its dispatch was quiet. It is appended to and never changed, and
+what the hub learned of builds' cores and workers' speeds is its
+fold, taken at start. It is not a source of truth for scheduling: a
+hub whose record is unreadable, of another schema or written by another
+process starts from nothing learned, as a hub without one, and does
+not write that file. One thread commits the rows (WAL, every commit
+synced); a batch whose commit fails is dropped and counted in
+`tribuchet_hub_record_dropped_rows_total`.
+
+The hub's replay buffer is capped at 256 MiB per
 build; slow dedupe subscribers are left behind rather than buffered. A
 client that joins a build past that cap, or that the cap overtakes,
 misses the log lines the buffer no longer holds, told so, and gets the
@@ -221,8 +235,11 @@ daemon's NAR-hash check backstops correctness, so the whole directory
 can be deleted at rest. A chunk evicted before use is requested again.
 
 Hub restarts cancel nothing, without any state handoff: on SIGTERM the
-hub exits immediately and the replacement reconstructs its state from
-the edges. Workers re-register and announce the dedupe keys of builds
+hub exits once the build record's writer has committed the rows queued
+to it, or after 5 seconds if that commit has not ended (its rows are
+then lost), and the replacement reconstructs its state from
+the edges and what it learned from the record. Workers re-register
+and announce the dedupe keys of builds
 they still hold (running, or finished but undelivered); attach clients
 reconnect and resubmit the identical request, whose deterministic
 dedupe key routes it back to the worker holding the build, which

@@ -41,6 +41,7 @@ mod link;
 mod metrics;
 mod naming;
 mod placement;
+mod record;
 mod relay;
 #[cfg(test)]
 mod result_gone;
@@ -63,7 +64,7 @@ pub use serve::run;
 use crate::errors::{Error, Result, chain};
 use link::{Half, Pending, beat, route_bulk};
 use metrics::Metrics;
-use placement::{Room, hand_over, wake_all};
+use placement::{Room, hand_over, quiet, wake_all};
 use relay::{Inbox, WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
 
@@ -188,19 +189,30 @@ type Inlet = (
 /// which it observes as the worker going away.
 #[derive(Default, Clone)]
 struct Router {
-    builds: Arc<Mutex<HashMap<String, Inlet>>>,
+    builds: Arc<Mutex<HashMap<String, Routed>>>,
     closed: Arc<AtomicBool>,
 }
 
+/// A build a session routes: its channel, and the milli-cores it was
+/// taken to use when the session took it.
+struct Routed {
+    inlet: Inlet,
+    weight: u64,
+    /// It was not resumed, and the session's other builds then
+    /// weighed little on the worker: its run teaches the worker's speed.
+    quiet: bool,
+}
+
 impl Router {
-    fn register(&self, build_id: &str) -> Inbox {
+    /// `cores`: the worker's, unless it held the build before.
+    fn register(&self, build_id: &str, weight: u64, cores: Option<u32>) -> Inbox {
         let (ctl_tx, ctl) = mpsc::unbounded_channel();
         let (bulk_tx, bulk) = mpsc::channel(64);
         let inlet = (ctl_tx, bulk_tx);
-        self.builds
-            .lock()
-            .unwrap()
-            .insert(build_id.to_string(), inlet);
+        let mut builds = self.builds.lock().unwrap();
+        let load: u64 = builds.values().map(|b| b.weight).sum();
+        let quiet = quiet(load, cores);
+        builds.insert(build_id.to_string(), Routed { inlet, weight, quiet });
         Inbox { ctl, bulk }
     }
 
@@ -212,7 +224,7 @@ impl Router {
             return true;
         };
         // clone outside the lock: a send must not block other routing
-        let inlet = self.builds.lock().unwrap().get(&id).cloned();
+        let inlet = self.builds.lock().unwrap().get(&id).map(|b| b.inlet.clone());
         // send error = job already ended; drop the message
         match inlet {
             Some((_, bulk)) if matches!(m, worker_message::Msg::Chunk(_)) => {
@@ -230,6 +242,11 @@ impl Router {
             None => tracing::warn!(id, "dropping worker message for unknown build"),
         }
         true
+    }
+
+    fn runs_quiet(&self, build_id: &str) -> bool {
+        let builds = self.builds.lock().unwrap();
+        builds.get(build_id).is_some_and(|b| b.quiet)
     }
 
     fn unregister(&self, build_id: &str) {
@@ -503,9 +520,10 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
     let sess = Arc::new(sess);
 
     'outer: loop {
-        // With the build: whether the worker holds it already, and the
-        // session's admission as this build was counted.
-        let (job, resumed, admitted) = loop {
+        // With the build: whether the worker holds it already, the
+        // session's admission as this build was counted, and the cores
+        // its quiet is judged by (none for a build the worker held).
+        let (job, resumed, admitted, cores) = loop {
             if out_tx.is_closed() || route.is_finished() || bulk.is_finished() {
                 break 'outer;
             }
@@ -513,7 +531,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             if let Some(job) = state.take_job_by_key(&caps, worker_id).await {
                 let mut a = admission.lock().unwrap();
                 a.sent += 1;
-                break (job, true, *a);
+                break (job, true, *a, None);
             }
             let free = admission.lock().unwrap().free;
             if free > 0
@@ -522,7 +540,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
                 let mut a = admission.lock().unwrap();
                 a.free = a.free.saturating_sub(1);
                 a.sent += 1;
-                break (job, false, *a);
+                break (job, false, *a, register.cores);
             }
             // notify_waiters() wakes only current waiters; the timeout
             // closes the race between checking the queue and awaiting.
@@ -534,6 +552,10 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
                 _ = &mut bulk => break 'outer,
             }
         };
+        // Its worker's factor, 1 if never compared, and its seconds there.
+        let speed = state.used.speed(&register.worker_name).unwrap_or(1.0);
+        let secs_on = state.used.secs(&job.req).map(|unit| unit / speed);
+        let round3 = |x: f64| (x * 1000.0).round() / 1000.0;
         tracing::info!(
             id = job.id,
             worker = register.worker_name,
@@ -543,6 +565,8 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             assignments = admitted.assignments,
             free = admitted.free,
             sent = admitted.sent,
+            speed = round3(speed),
+            expect_secs_on = secs_on.map(round3),
             "dispatching build"
         );
         // Tell the attach client where its build runs.
@@ -553,7 +577,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
         state.ran(&register.worker_name, &job);
-        let in_rx = router.register(&job.id);
+        let in_rx = router.register(&job.id, state.used.expect(&job.req), cores);
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),
@@ -627,7 +651,8 @@ async fn supervise_job(
     let _running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
     let bulk = sess.bulk.0.clone();
-    let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
+    let quiet = router.runs_quiet(&job.id);
+    let res = run_job(&state, &job, &out_tx, in_rx, sess, quiet, &mut dispatched).await;
     router.unregister(&job.id);
     if !dispatched {
         // The worker will never count an assignment that was not sent.
