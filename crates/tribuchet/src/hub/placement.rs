@@ -241,6 +241,21 @@ impl Seat {
         !self.limited || self.room.memory.is_none_or(|m| fits(m) || alone(m))
     }
 
+    /// The seat with the builds the clientless decider may give up given
+    /// up (integration's Room::freed): their milli-cores and bytes off.
+    fn without_clientless(&self) -> Self {
+        Self {
+            room: self.room.clone(),
+            builds: self.builds.saturating_sub(self.clientless),
+            bytes: self.bytes.saturating_sub(self.clientless_bytes),
+            clientless: 0,
+            clientless_bytes: 0,
+            ends: Vec::new(),
+            ids: Vec::new(),
+            ..*self
+        }
+    }
+
     /// The seat with its routed builds in `open` given up (the clientless
     /// rule's): their bytes off, and empty if they were all it routed.
     fn freed(&self, open: &HashSet<String>) -> Self {
@@ -471,16 +486,7 @@ impl<'a> Scan<'a> {
         // up (as integration's Rooms::passes, rank.rs lost_only_to_them).
         if let Some((won, win)) = least {
             for (i, s) in self.seats.iter().enumerate().filter(|(_, s)| free(s)) {
-                let freed = Seat {
-                    room: s.room.clone(),
-                    builds: s.builds.saturating_sub(s.clientless),
-                    bytes: s.bytes.saturating_sub(s.clientless_bytes),
-                    clientless: 0,
-                    clientless_bytes: 0,
-                    ends: Vec::new(),
-                    ids: Vec::new(),
-                    ..*s
-                };
+                let freed = s.without_clientless();
                 if i != won && order(&freed, win).is_lt() && !order(s, win).is_lt() {
                     let mut wants = s.room.wants.lock().unwrap();
                     wants.insert(job.id.clone(), job.replay.clone());
@@ -491,19 +497,7 @@ impl<'a> Scan<'a> {
             if asker.is_none_or(|i| self.seats[i].admits(bytes, largest)) {
                 return true;
             }
-            let aged = self.now.saturating_duration_since(job.queued_at) >= AGE;
-            if aged {
-                let fit = |m: u64| bytes <= m || Some(m) == largest;
-                let fits = |s: &Seat| s.limited && serves(s) && s.room.memory.is_some_and(fit);
-                let soonest = (self.seats.iter().enumerate())
-                    .filter(|(i, s)| fits(s) && !self.kept.contains_key(i))
-                    .map(|(i, s)| (s.frees(bytes, self.now), i))
-                    .min_by_key(|(start, i)| (start.is_none(), start.map(|s| s.0), *i));
-                if let Some((start, i)) = soonest {
-                    let (shadow, beside) = start.map_or((None, 0), |(s, b)| (Some(s), b));
-                    self.kept.insert(i, Kept { shadow, beside });
-                }
-            }
+            self.keep_aged(job, bytes, largest);
             return false;
         };
         // What of the order put it before the asker's own seat.
@@ -536,6 +530,26 @@ impl<'a> Scan<'a> {
         seat.holds = true;
         seat.room.wake.notify_one();
         false
+    }
+
+    /// Past AGE, `job` of `bytes`, which no seat admits, keeps the
+    /// limited seat serving it with room for it soonest (Seat::frees; a
+    /// tie, the first) that keeps no build yet, as integration's waits.
+    fn keep_aged(&mut self, job: &Job, bytes: u64, largest: Option<u64>) {
+        let serves = |s: &Seat| s.room.caps.serves(&job.req.system, &job.features);
+        let aged = self.now.saturating_duration_since(job.queued_at) >= AGE;
+        if aged {
+            let fit = |m: u64| bytes <= m || Some(m) == largest;
+            let fits = |s: &Seat| s.limited && serves(s) && s.room.memory.is_some_and(fit);
+            let soonest = (self.seats.iter().enumerate())
+                .filter(|(i, s)| fits(s) && !self.kept.contains_key(i))
+                .map(|(i, s)| (s.frees(bytes, self.now), i))
+                .min_by_key(|(start, i)| (start.is_none(), start.map(|s| s.0), *i));
+            if let Some((start, i)) = soonest {
+                let (shadow, beside) = start.map_or((None, 0), |(s, b)| (Some(s), b));
+                self.kept.insert(i, Kept { shadow, beside });
+            }
+        }
     }
 
     /// A key with no measured success goes one build at a time: whether
