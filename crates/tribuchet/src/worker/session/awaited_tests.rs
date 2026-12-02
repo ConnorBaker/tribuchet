@@ -6,6 +6,8 @@ use std::sync::mpsc as plain;
 use std::thread;
 use std::time::Instant;
 
+use sandbox_proto::agent::{ExitNotice, StartReply, reply};
+use sandbox_proto::framing;
 use tokio::net::UnixListener;
 use tokio::runtime;
 use tokio::sync::Notify;
@@ -15,6 +17,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use super::*;
 use crate::proto::ChunkFrame;
+use crate::sockpath;
 use crate::proto::worker_hub_server::{WorkerHub, WorkerHubServer};
 use crate::worker::resume::{FinishedBuild, Usage, spawn_resumable_reaper};
 
@@ -248,14 +251,32 @@ fn a_result_is_kept_for_its_open_session() {
 }
 
 /// A build's first assignment holds its result as a later one does.
-/// The build here ends at once: its agent is down and its key is
-/// cancelled. The result in its place is then one that finished six
-/// minutes ago.
+/// The build here ends at once: the stand-in agent takes one call,
+/// answers it started and ends the build; with the agent gone the
+/// build, flagged cancelled, waits for none. The result in its place
+/// is then one that finished six minutes ago.
 #[test]
 fn a_launched_build_is_kept_for_its_open_session() {
     let state = tempfile::tempdir().unwrap();
-    let down = state.path().join("agent.sock");
-    let ctx = WorkerCtx::for_test(state.path(), 1, vec![down]).unwrap();
+    let socket = state.path().join("agent.sock");
+    let listener = sockpath::bind(&socket).unwrap();
+    thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        drop(listener);
+        framing::recv_call(&conn).unwrap();
+        let started = reply::Reply::Start(StartReply {
+            pid: 1,
+            scratch_dir: String::new(),
+            rpc_listener: false,
+        });
+        framing::send_reply(&conn, started, &[]).unwrap();
+        let exit = reply::Reply::Exit(ExitNotice {
+            exit_code: 1,
+            ..ExitNotice::default()
+        });
+        framing::send_reply(&conn, exit, &[]).unwrap();
+    });
+    let ctx = WorkerCtx::for_test(state.path(), 1, vec![socket]).unwrap();
     ctx.cancelled.lock().unwrap().insert("k".into());
     let (tx, mut rx) = mpsc::channel(8);
     let rt = runtime::Builder::new_current_thread()
@@ -267,8 +288,17 @@ fn a_launched_build_is_kept_for_its_open_session() {
         let build = ActiveBuild::new(assignment("b"), ctx.clone(), wake);
         let lease = ctx.agents.lease().expect("a free slot");
         launch_build(&ctx, build.unwrap(), lease, &tx, None);
+        // Its result follows the run's Started (start_run).
+        let result = async {
+            while let Some(m) = rx.recv().await {
+                if let Some(worker_message::Msg::Result(_)) = m.msg {
+                    return Some(m);
+                }
+            }
+            None
+        };
         // The bound ends a form whose build never sends its result.
-        tokio::time::timeout(Duration::from_mins(1), rx.recv()).await
+        tokio::time::timeout(Duration::from_mins(1), result).await
     });
     // No join of the build's thread: that would have no bound.
     rt.shutdown_background();
