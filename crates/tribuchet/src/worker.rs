@@ -163,16 +163,17 @@ impl WorkerCtx {
     }
 
     /// Re-point an already-held build (same dedupe key) at the
-    /// assignment's new build_id and session; true if one existed.
+    /// assignment's new build_id and session; if one existed, whether
+    /// its run has finished.
     /// A tailer streams the log to the new session from the persisted
     /// offset and keeps following it. A cancel belongs to the job it
     /// was sent for: its kept result is no other job's (the build is
-    /// dropped: false), and one not yet acted on ends with the adoption.
+    /// dropped: None), and one not yet acted on ends with the adoption.
     fn adopt_assignment(
         self: &Arc<Self>,
         a: &BuildAssignment,
         out_tx: &mpsc::Sender<WorkerMessage>,
-    ) -> bool {
+    ) -> Option<bool> {
         let mut map = self.resumable.lock().unwrap();
         match map.get_mut(&a.dedupe_key) {
             Some(e) => {
@@ -183,7 +184,7 @@ impl WorkerCtx {
                     map.remove(&a.dedupe_key);
                     drop(map);
                     remove_build_dir(&dir);
-                    return false;
+                    return None;
                 }
                 // A Cancel its loop has not taken is void: the run goes on
                 // for this assignment. One it took is a kill on its way: the
@@ -193,7 +194,7 @@ impl WorkerCtx {
                 let voided = self.cancelled.lock().unwrap().remove(&a.dedupe_key);
                 if e.cancelled && !voided && !e.adopting {
                     map.remove(&a.dedupe_key);
-                    return false;
+                    return None;
                 }
                 e.cancelled = false;
                 e.build_id.clone_from(&a.build_id);
@@ -212,9 +213,9 @@ impl WorkerCtx {
                     e.dir.clone(),
                     out_tx.clone(),
                 ));
-                true
+                Some(e.finished.is_some())
             }
-            None => false,
+            None => None,
         }
     }
 
@@ -556,6 +557,7 @@ mod tests {
                 build_memory_max_bytes: None,
                 recursive_nix: false,
                 agents: agents::AgentPool::new(agents),
+                arbiter: arbiter::Arbiter::off(),
                 cancelled: Mutex::new(HashSet::new()),
                 claims: build::Claims::default(),
                 import_jobs: 1,

@@ -61,11 +61,25 @@ struct Shared {
     grew: Notify,
 }
 
-/// A subscriber whose reader runs.
+/// A subscriber whose reader runs, and whether its own Nix can build the
+/// key (canLocal): a client's, not the build's, since clients sharing a
+/// key may differ.
 struct Sub {
     tx: EventTx,
     /// The number of the event its reader takes next.
     next: usize,
+    can_local: bool,
+    /// Declined (`decide`): the number of the first event after its
+    /// decline, and the events of its decline. It is sent the log before
+    /// that, then those, and its stream ends.
+    declined: Option<(usize, Arc<Vec<AttachEvent>>)>,
+}
+
+impl Sub {
+    /// Still listening, and not declined.
+    fn waits(&self) -> bool {
+        !self.tx.is_closed() && self.declined.is_none()
+    }
 }
 
 /// What a build can wait for, told to its clients once per dispatch.
@@ -97,6 +111,8 @@ struct ReplayInner {
     fresh: usize,
     /// The outputs a requeue restarted.
     restarted: Vec<String>,
+    /// Its answer was decided (`decide`): no client joins.
+    closed: bool,
 }
 
 /// What a reader does next.
@@ -113,6 +129,9 @@ enum Next {
     Wait,
     /// The log ended and the subscriber has all of it, or it left.
     End,
+    /// Declined, it was sent the log before its decline: these events
+    /// follow, and its stream ends.
+    Declined(Arc<Vec<AttachEvent>>),
 }
 
 fn event_size(ev: &attach_event::Event) -> usize {
@@ -154,6 +173,11 @@ impl ReplayInner {
         let Some(sub) = self.subs.iter_mut().find(|s| s.tx.same_channel(tx)) else {
             return Next::End;
         };
+        if let Some((at, events)) = &sub.declined
+            && sub.next >= *at
+        {
+            return Next::Declined(events.clone());
+        }
         if sub.next < self.base {
             if let Some(delivery) = &self.delivery
                 && delivery.start <= sub.next
@@ -225,8 +249,30 @@ impl Replay {
         inner.delivery = Some(Arc::new(delivery));
     }
 
+    #[cfg(test)]
     pub(in crate::hub) async fn subscribe(&self) -> mpsc::Receiver<Result<AttachEvent, Status>> {
+        self.subscribe_as(true).await
+    }
+
+    /// A client subscribes, whose own Nix can build the key or not.
+    pub(in crate::hub) async fn subscribe_as(
+        &self,
+        can_local: bool,
+    ) -> mpsc::Receiver<Result<AttachEvent, Status>> {
+        (self.join(can_local).await).expect("a build answered before it was listed")
+    }
+
+    /// A client joins the build, whose own Nix can build the key or not,
+    /// unless its answer was decided (`decide`): then None, and the build
+    /// is being unlisted.
+    pub(in crate::hub) async fn join(
+        &self,
+        can_local: bool,
+    ) -> Option<mpsc::Receiver<Result<AttachEvent, Status>>> {
         let mut inner = self.shared.inner.lock().await;
+        if inner.closed {
+            return None;
+        }
         let late = inner.base > 0;
         if late {
             let (tx, rx) = mpsc::channel(SUB_CHANNEL_SLACK);
@@ -235,8 +281,13 @@ impl Replay {
             }));
             let next = inner.start();
             tokio::spawn(read(self.shared.clone(), tx.clone(), late));
-            inner.subs.push(Sub { tx, next });
-            return rx;
+            inner.subs.push(Sub {
+                tx,
+                next,
+                can_local,
+                declined: None,
+            });
+            return Some(rx);
         }
         // Enough capacity for the whole backlog plus live slack (and
         // one error slot), so the snapshot below cannot drop events.
@@ -258,9 +309,55 @@ impl Replay {
         } else {
             let next = inner.events.len();
             tokio::spawn(read(self.shared.clone(), tx.clone(), late));
-            inner.subs.push(Sub { tx, next });
+            inner.subs.push(Sub {
+                tx,
+                next,
+                can_local,
+                declined: None,
+            });
         }
-        rx
+        Some(rx)
+    }
+
+    /// Decide the build's answer at this instant: each client still
+    /// listening whose own Nix can build the key, if `local`, is declined:
+    /// its reader sends it the log so far, then `events`, and ends its
+    /// stream; the others listen on. No client joins after it (`join`),
+    /// unless `keep` and others listen: one that comes later starts a build
+    /// of its own. When no other is left, `events` are published as the
+    /// build's own, as a decline of every client was. How many were
+    /// declined, and how many others still listen.
+    pub(in crate::hub) async fn decide(
+        &self,
+        events: Vec<attach_event::Event>,
+        local: bool,
+        keep: bool,
+    ) -> (usize, usize) {
+        let mut inner = self.shared.inner.lock().await;
+        let builds_it = |s: &&Sub| local && s.can_local;
+        let waiting = inner.subs.iter().filter(|s| s.waits()).filter(|s| !builds_it(s));
+        let waiting = waiting.count();
+        let declined = inner.subs.iter().filter(|s| s.waits()).count() - waiting;
+        inner.closed = !(keep && waiting > 0);
+        if waiting == 0 {
+            drop(inner);
+            for ev in events {
+                self.publish(ev).await;
+            }
+            return (declined, 0);
+        }
+        let events: Vec<_> = (events.into_iter())
+            .map(|e| AttachEvent { event: Some(e) })
+            .collect();
+        let (at, events) = (inner.base + inner.events.len(), Arc::new(events));
+        for sub in &mut inner.subs {
+            if sub.waits() && local && sub.can_local {
+                sub.declined = Some((at, events.clone()));
+            }
+        }
+        drop(inner);
+        self.shared.grew.notify_waiters();
+        (declined, waiting)
     }
 
     /// Tell the clients the build waits for `wait`, once until it is
@@ -287,10 +384,11 @@ impl Replay {
     }
 
     /// Any attach client still listening? Subscribers whose stream was
-    /// dropped count as gone even before their reader leaves.
+    /// dropped, or that were declined, count as gone even before their
+    /// reader leaves.
     pub(in crate::hub) async fn has_subscribers(&self) -> bool {
         let inner = self.shared.inner.lock().await;
-        inner.subs.iter().any(|s| !s.tx.is_closed())
+        inner.subs.iter().any(Sub::waits)
     }
 }
 
@@ -502,5 +600,22 @@ mod tests {
             assert_eq!(recv(&mut stuck).await, None);
         };
         bounded(test).await;
+    }
+
+    /// A client that comes after the build's answer was decided does not
+    /// join it; one that comes while some wait on past a loss cap does.
+    #[tokio::test]
+    async fn a_client_joining_after_the_decision_is_turned_away() {
+        let kept = Replay::default();
+        let _waiting = kept.subscribe_as(false).await;
+        assert_eq!(kept.decide(Vec::new(), true, true).await, (0, 1));
+        assert!(kept.join(true).await.is_some(), "turned away while kept");
+        let decided = Replay::default();
+        let _waiting = decided.subscribe_as(false).await;
+        assert_eq!(decided.decide(Vec::new(), true, false).await, (0, 1));
+        assert!(
+            decided.join(true).await.is_none(),
+            "joined after its answer"
+        );
     }
 }

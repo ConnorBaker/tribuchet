@@ -40,6 +40,7 @@ mod departure;
 mod link;
 #[cfg(test)]
 mod loss_tests;
+mod losses;
 mod metrics;
 mod naming;
 mod placement;
@@ -70,6 +71,7 @@ mod known;
 use crate::errors::{Error, Result, chain};
 use crate::proto::DECLINE_EXIT_CODE;
 use link::{Half, Pending, beat, route_bulk};
+use losses::Dispatch;
 use metrics::Metrics;
 use placement::{Room, hand_over, quiet, wake_all};
 use record::{Dispatched, Of};
@@ -83,12 +85,11 @@ use state::{HubState, Job, WorkerCaps};
 /// than its assignment, in a send not raced with its channel's read,
 /// is still pinned until the worker makes room or the connection ends.
 pub(crate) const WORKER_SILENCE_TIMEOUT: Duration = chunkio::SILENCE_TIMEOUT;
-/// A job is requeued at most this many times, not counting a session
-/// that died before the job's assignment was sent.
+/// Losses of a started run (hub/losses.rs) that a build survives; a
+/// session that died before the job's assignment was sent is not one.
 const MAX_JOB_ATTEMPTS: u32 = 3;
-/// A session lost before the worker said a run of the job started, while
-/// it resumed a run, or while a run's result was delivered says nothing
-/// about the build: such losses are counted apart, to this cap.
+/// A loss in transport (hub/losses.rs) says nothing about the build:
+/// such losses are counted apart, to this cap.
 const MAX_TRANSPORT_LOSSES: u32 = 12;
 
 /// `testlog` for a test outside `hub`: the first line containing
@@ -542,8 +543,12 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             if out_tx.is_closed() || route.is_finished() || bulk.is_finished() {
                 break 'outer;
             }
+            let name = &register.worker_name;
             // resumed builds already occupy their slot on the worker
             if let Some(job) = state.take_job_by_key(&caps, worker_id).await {
+                let Some(job) = losses::settle(&state, job, name, true).await else {
+                    continue;
+                };
                 let mut a = admission.lock().unwrap();
                 a.sent += 1;
                 break (job, true, *a, None);
@@ -552,6 +557,9 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             if free > 0
                 && let Some(job) = state.take_job(&caps, worker_id).await
             {
+                let Some(job) = losses::settle(&state, job, name, false).await else {
+                    continue;
+                };
                 let mut a = admission.lock().unwrap();
                 a.free = a.free.saturating_sub(1);
                 a.sent += 1;
@@ -638,33 +646,6 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
     tracing::info!(worker = register.worker_name, "worker disconnected");
 }
 
-/// The loss of a build with the session of the worker that ran it. The
-/// worker likely still runs it and re-registers shortly: until `until`,
-/// the build is kept for it.
-struct Loss {
-    /// Name the worker registers with, the identity a reconnect keeps.
-    worker: String,
-    /// Id of the session that died.
-    session: u64,
-    /// On tokio's clock, the machine's unless a test pauses it.
-    until: Instant,
-}
-
-impl Loss {
-    /// Within the grace and the worker is not back. Back means
-    /// registered with its held keys: from then on those route the job.
-    fn awaited(
-        &self,
-        workers: &HashMap<u64, WorkerCaps>,
-        holding: &HashMap<u64, HashSet<String>>,
-    ) -> bool {
-        tokio::time::Instant::now().into_std() < self.until
-            && !workers.iter().any(|(id, c)| {
-                *id != self.session && c.name == self.worker && holding.contains_key(id)
-            })
-    }
-}
-
 /// Count a lost dispatch of `job`, in `transport` or against the attempt
 /// cap; past that count's cap, why the build is given up.
 fn count(job: &mut Job, transport: bool) -> Result<(), String> {
@@ -684,36 +665,66 @@ fn count(job: &mut Job, transport: bool) -> Result<(), String> {
     Err(format!("build lost {n} times {how}"))
 }
 
-/// Give up a build lost too often, or one the hub cannot carry: neither
-/// is the build's own outcome, so its clients' Nix builds it. One with
-/// network is not declined, which would build it in the client host's
-/// network: it fails with `why`.
-async fn give_up(state: &HubState, job: &Job, why: String) {
+/// Give up a build lost too often (`lost`), or one the hub cannot carry:
+/// neither is the build's own outcome, so each client whose own Nix
+/// builds it (canLocal) gets it back. One with network is not declined,
+/// which would build it in the client host's network: it fails with
+/// `why`. The other clients of a build first lost past a cap wait on, the
+/// build kept for them (Some) to run again; at its next loss past a cap,
+/// or when the hub cannot carry it, they fail with `why`.
+async fn give_up(state: &HubState, job: Job, why: String, lost: bool) -> Option<Job> {
+    // The answer is decided at one instant: a client that comes after
+    // starts a build of its own (Replay::decide).
     if job.req.fixed_output {
-        tracing::warn!(id = job.id, "build failed: {why}");
-        Metrics::inc(&state.metrics.failed);
-        job.replay.publish(attach_event::Event::Error(why)).await;
+        job.replay.decide(Vec::new(), false, false).await;
     } else {
-        decline(state, job, &why).await;
+        let keep = lost && first_past_a_cap(&job);
+        let waiting = decline(state, &job, &why, keep).await;
+        if waiting > 0 && keep {
+            tracing::warn!(id = job.id, waiting, "{why}; its other clients wait on");
+            return Some(job);
+        }
+        if waiting == 0 {
+            state.finish(&job).await;
+            return None;
+        }
     }
-    state.finish(job).await;
+    tracing::warn!(id = job.id, "build failed: {why}");
+    Metrics::inc(&state.metrics.failed);
+    job.replay.publish(attach_event::Event::Error(why)).await;
+    state.finish(&job).await;
+    None
 }
 
-/// Hand a build back to its clients' Nix for `why`, as one no worker
-/// serves is: a lost run, or the hub's own failure, is no outcome of the
-/// build. Their output transfers are dropped first.
-async fn decline(state: &HubState, job: &Job, why: &str) {
-    tracing::warn!(id = job.id, "build declined: {why}");
-    Metrics::inc(&state.metrics.declined);
-    for path in job.req.outputs.values() {
-        let restart = attach_event::Event::OutputRestart(path.clone());
-        job.replay.publish(restart).await;
+/// The loss just counted took `job` past a cap for the first time: one
+/// count is one over its cap and the other within its own. A build kept
+/// for its other clients runs again with both counts, so its next loss
+/// past a cap fails it.
+fn first_past_a_cap(job: &Job) -> bool {
+    let attempts = job.attempts.saturating_sub(MAX_JOB_ATTEMPTS);
+    let transport = job.transport_losses.saturating_sub(MAX_TRANSPORT_LOSSES);
+    attempts + transport == 1
+}
+
+/// Hand a build back for `why` to each client whose own Nix builds it,
+/// as one no worker serves is: a lost run, or the hub's own failure, is
+/// no outcome of the build. Their output transfers are dropped first.
+/// How many other clients still wait; they are kept if `keep`.
+async fn decline(state: &HubState, job: &Job, why: &str, keep: bool) -> usize {
+    let restarts = job.req.outputs.values();
+    let mut events: Vec<_> = (restarts.cloned())
+        .map(attach_event::Event::OutputRestart)
+        .collect();
+    let log = format!("tribuchet: {why}; declining it\n");
+    events.push(attach_event::Event::Log(log.into_bytes()));
+    events.push(attach_event::Event::ExitCode(DECLINE_EXIT_CODE));
+    let (declined, waiting) = job.replay.decide(events, true, keep).await;
+    // Counted as before when no other client waits, a decline of no one.
+    if declined > 0 || waiting == 0 {
+        tracing::warn!(id = job.id, declined, "build declined: {why}");
+        Metrics::inc(&state.metrics.declined);
     }
-    let why = format!("tribuchet: {why}; declining it\n");
-    let log = attach_event::Event::Log(why.into_bytes());
-    job.replay.publish(log).await;
-    let exit = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
-    job.replay.publish(exit).await;
+    waiting
 }
 
 /// Run one dispatched job and settle it: finish, requeue, decline or fail.
@@ -729,22 +740,12 @@ async fn supervise_job(
     admission: Arc<Mutex<Admission>>,
 ) {
     let running = state.metrics.running(&job.req.system);
-    let mut dispatched = false;
-    let mut started = false;
+    let mut dispatch = Dispatch::default();
     let bulk = sess.bulk.0.clone();
     let quiet = router.runs_quiet(&job.id);
-    let res = run_job(
-        &state,
-        &job,
-        &out_tx,
-        in_rx,
-        sess,
-        quiet,
-        &mut dispatched,
-        &mut started,
-    )
-    .await;
+    let res = run_job(&state, &job, &out_tx, in_rx, sess, quiet, &mut dispatch).await;
     router.unregister(&job.id);
+    let dispatched = dispatch.sent;
     if !dispatched {
         // The worker will never count an assignment that was not sent.
         let mut a = admission.lock().unwrap();
@@ -767,7 +768,6 @@ async fn supervise_job(
     // No finished result under the build's id: its run had an outcome,
     // which the farm lost, as a dead session would. A loss in transport.
     let gone = matches!(err, Error::ResultGone);
-    started &= !gone;
     let silent = matches!(err, Error::Silent);
     let err = chain(&err);
     // Neither a dead session nor a lost result (a transport loss) is a
@@ -779,34 +779,25 @@ async fn supervise_job(
     // half of the session failing is its death, as is a worker that takes
     // nothing sent to it.
     let dead = silent || router.is_closed() || out_tx.is_closed() || bulk.is_closed();
-    let session_dead = gone || dead;
-    // A session that died before the assignment was sent lost nothing
-    // its worker ever had: that requeue is not counted.
-    let counted = dispatched || !dead;
-    let lost = if counted && session_dead {
-        count(&mut job, !started)
-    } else {
-        Ok(())
-    };
-    let why = match lost {
-        Ok(()) if !counted || session_dead => {
-            tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
-            Metrics::inc(&state.metrics.requeued);
-            // A worker restart drops the session but not the build: keep
-            // it for that worker until it re-registers, or the grace ends,
-            // instead of running it a second time elsewhere.
-            let (session, worker) = worker;
-            job.loss = (dead && dispatched).then(|| Loss {
-                worker,
-                session,
-                until: tokio::time::Instant::now().into_std() + state.worker_grace,
-            });
-            state.requeue(job).await;
+    if dead && !dispatched {
+        // The worker never got the assignment: no loss to count, and any
+        // loss pending from before is still pending.
+        tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
+        Metrics::inc(&state.metrics.requeued);
+        state.requeue(job).await;
+        return;
+    }
+    if gone || dead {
+        // What the dispatch said settles how its loss counts (losses.rs).
+        let Some(job) = losses::lost(&state, job, &dispatch, gone, worker).await else {
             return;
-        }
-        Ok(()) => err,
-        Err(why) => why,
-    };
+        };
+        tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
+        Metrics::inc(&state.metrics.requeued);
+        state.requeue(job).await;
+        return;
+    }
+    let (why, lost) = (err, false);
     // The session may still be up and hold a half-staged or running
     // build for this id. Cancel frees that slot.
     let _ = send(
@@ -817,7 +808,10 @@ async fn supervise_job(
         }),
     )
     .await;
-    give_up(&state, &job, why).await;
+    if let Some(job) = give_up(&state, job, why, lost).await {
+        Metrics::inc(&state.metrics.requeued);
+        state.requeue(job).await;
+    }
 }
 
 #[cfg(test)]

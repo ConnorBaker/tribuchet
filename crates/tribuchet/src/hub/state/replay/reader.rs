@@ -82,6 +82,14 @@ pub(super) async fn read(shared: Arc<Shared>, tx: EventTx, late: bool) {
                 grew.await;
                 continue;
             }
+            Next::Declined(events) => {
+                for ev in events.iter() {
+                    if !send(&shared, &tx, Ok(ev.clone())).await {
+                        break;
+                    }
+                }
+                break;
+            }
             Next::End => break,
         };
         told = false;

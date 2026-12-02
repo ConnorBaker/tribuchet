@@ -23,6 +23,7 @@
 
 mod daemon;
 mod arbiter;
+mod canlocal;
 mod frozen;
 mod harness;
 mod syscalls;
@@ -281,6 +282,7 @@ fn build_kvm_emulated() {
     // The hub's note is in the failed build's log.
     let note = "worker builds for system aarch64-linux with the required features kvm";
     assert!(err.contains(note), "{err}");
+    canlocal::declined("tt-kvm.*aarch64-linux", "aarch64-linux", false);
 }
 
 /// build-memory-max-bytes OOM-kills the builder, exit code 137, and
@@ -652,6 +654,7 @@ fn lifecycle() {
         &format!("grep -q 'fallback-payload built-locally' {}", out.trim()),
     );
     assert_journal(Node::Hub, "tribuchet-hub", "no capable worker; declining");
+    canlocal::declined("tt-fallback-build", "x86_64-linux", true);
 
     // --- the restarted worker re-adopts and delivers the stopped build ----
     // Once the hub has failed the stopped build's job, so its client resubmits.

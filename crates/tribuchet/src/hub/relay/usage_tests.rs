@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 
 use super::{Inbox, WorkerSession, run_job};
 use crate::chunkio;
+use crate::hub::losses::Dispatch;
 use crate::hub::state::{HubState, Job, Replay};
 use crate::hub::testlog;
 use crate::proto::{BuildRequest, BuildResult, BuildUsage, worker_message};
@@ -26,6 +27,7 @@ async fn the_usage_line_says_how_long_the_build_was_frozen() {
         replay: Arc::new(Replay::default()),
         listing: Mutex::default(),
         attempts: 0,
+        transport_losses: 0,
         queued_at: Instant::now(),
         loss: None,
     };
@@ -49,7 +51,8 @@ async fn the_usage_line_says_how_long_the_build_was_frozen() {
     in_tx.send(msg).unwrap();
     drop(in_tx);
     let sess = Arc::new(WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)));
-    let ran = run_job(&state, &job, &out_tx, in_rx, sess, false, &mut false).await;
+    let mut dispatch = Dispatch::default();
+    let ran = run_job(&state, &job, &out_tx, in_rx, sess, false, &mut dispatch).await;
     ran.unwrap();
     let line = testlog::line("build usage");
     assert!(line.contains(" frozen_ms=500"), "the usage line: {line}");

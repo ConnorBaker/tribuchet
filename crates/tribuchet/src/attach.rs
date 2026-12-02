@@ -65,7 +65,8 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
     let fixed_output = build.network_allowed(attrs.as_ref());
     let required_features = required_system_features(&build.env, attrs.as_ref());
     let local_networking = flag(&build.env, attrs.as_ref(), "__darwinAllowLocalNetworking");
-    tracing::info!(fixed_output, system = %build.system, "submitting build");
+    let can_local = build.can_local(fixed_output);
+    tracing::info!(fixed_output, can_local, system = %build.system, "submitting build");
     let req = BuildRequest {
         system: build.system,
         builder: build.builder,
@@ -80,6 +81,7 @@ async fn run_async(build: BuildJson, socket: PathBuf, build_json_path: PathBuf) 
         local_networking,
         timeout_secs: build.timeout,
         max_silent_secs: build.max_silent_time,
+        can_local,
     };
     // Packed once and resent verbatim on every reconnect attempt.
     // Nix places everything the builder consumes in topTmpDir/build.
@@ -292,6 +294,8 @@ fn refuse_decline_over_output(expected: &[String]) -> Result<()> {
 
 #[cfg(test)]
 mod decline_tests;
+#[cfg(test)]
+mod limit_tests;
 
 /// Deliberate hub rejections (no capable worker, bad request, output
 /// path conflict) are final; everything else is the transport dying
@@ -467,62 +471,6 @@ mod tests {
 
         assert!(unpackers.is_empty());
         assert_eq!(fs::read(&out).unwrap(), b"fresh");
-    }
-
-    /// A hub predating the limits: its response does not say that it passes
-    /// them on. It ends every build at once, with success.
-    struct OldHub;
-
-    #[tonic::async_trait]
-    impl AttachHub for OldHub {
-        type BuildStream = tokio_stream::Once<Result<AttachEvent, Status>>;
-
-        async fn build(
-            &self,
-            _: Request<Streaming<BuildMessage>>,
-        ) -> Result<Response<Self::BuildStream>, Status> {
-            let event = Some(attach_event::Event::ExitCode(0));
-            Ok(Response::new(tokio_stream::once(Ok(AttachEvent { event }))))
-        }
-    }
-
-    /// attach declines a build with a limit that such a hub would drop, so
-    /// that Nix counts it in its own build; a build without one is that
-    /// hub's as before.
-    #[tokio::test]
-    async fn a_limit_is_not_left_to_a_hub_predating_limits() {
-        let (ours, hubs) = tokio::io::duplex(1 << 16);
-        tokio::spawn(
-            Server::builder()
-                .add_service(AttachHubServer::new(OldHub))
-                .serve_with_incoming(tokio_stream::once(Ok::<_, io::Error>(hubs))),
-        );
-        let mut ours = Some(TokioIo::new(ours));
-        let dial = service_fn(move |_: Uri| {
-            let io = ours.take().ok_or_else(|| io::Error::other("dialled twice"));
-            async move { io }
-        });
-        let channel = Endpoint::from_static("http://hub.invalid")
-            .connect_with_connector(dial)
-            .await
-            .unwrap();
-        for (timeout_secs, max_silent_secs, code) in [
-            (600, 0, DECLINE_EXIT_CODE),
-            (0, 60, DECLINE_EXIT_CODE),
-            (0, 0, 0),
-        ] {
-            let req = BuildRequest {
-                timeout_secs,
-                max_silent_secs,
-                ..Default::default()
-            };
-            let attempt = attempt_build(&req, b"", Ok(channel.clone()), &[], Path::new("."));
-            let done = tokio::time::timeout(Duration::from_mins(1), attempt).await;
-            let Ok(Ok(Outcome::Done(got))) = done else {
-                panic!("no answer from the hub");
-            };
-            assert_eq!(got, code, "limits {timeout_secs}, {max_silent_secs}");
-        }
     }
 
     /// A hub answering each build with the next of its scripts of events,

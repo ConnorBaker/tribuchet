@@ -50,7 +50,7 @@ fn assignment(id: &str) -> BuildAssignment {
 /// session.
 fn assign(ctx: &Arc<WorkerCtx>, id: &str) -> Session {
     let session = mpsc::channel(8);
-    assert!(ctx.adopt_assignment(&assignment(id), &session.0));
+    assert!(ctx.adopt_assignment(&assignment(id), &session.0).is_some());
     session
 }
 
@@ -404,7 +404,7 @@ fn a_run_killed_for_a_cancel_is_not_adopted() {
     assert!(keys.is_empty(), "told the hub it holds the run");
     let (later, _) = mpsc::channel(8);
     let adopted = ctx.adopt_assignment(&assignment("later"), &later);
-    assert!(!adopted, "adopted the killed run");
+    assert!(adopted.is_none(), "adopted the killed run");
     let kept = ctx.resumable.lock().unwrap().contains_key("k");
     assert!(!kept, "kept the killed run");
     assert!(!dir.exists(), "kept the killed run's dir");
@@ -473,7 +473,7 @@ fn a_run_whose_kill_is_on_its_way_is_not_adopted() {
     assert!(keys.is_empty(), "reported the run being killed");
     let (later, _) = mpsc::channel(8);
     let adopted = ctx.adopt_assignment(&assignment("later"), &later);
-    assert!(!adopted, "adopted the run being killed");
+    assert!(adopted.is_none(), "adopted the run being killed");
     record_finished(&ctx, "k", fin);
     let kept = ctx.resumable.lock().unwrap().contains_key("k");
     assert!(!kept, "kept the killed run");
@@ -490,7 +490,7 @@ fn a_killed_run_leaves_the_new_run_of_its_key() {
     take_the_flag(&ctx);
     let (later, _) = mpsc::channel(8);
     let adopted = ctx.adopt_assignment(&assignment("later"), &later);
-    assert!(!adopted, "adopted the run being killed");
+    assert!(adopted.is_none(), "adopted the run being killed");
     // The build of "later" launches (launch_build) before the kill ends.
     let new = state.path().join("builds/later");
     fs::create_dir_all(&new).unwrap();

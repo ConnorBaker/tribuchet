@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod decline_code;
-mod daemon;
+pub(super) mod daemon;
 mod extras;
 mod outputs;
 mod serve;
@@ -23,6 +23,7 @@ use tokio::time::Instant;
 use tonic::Status;
 
 use super::WORKER_SILENCE_TIMEOUT;
+use super::losses::{Dispatch, Run};
 use super::metrics::Metrics;
 use super::record::Of;
 use super::state::{HubState, Job, Replay};
@@ -91,9 +92,8 @@ pub(super) async fn send(
 
 /// Drive one dispatched build to its verdict. A failed build is not an
 /// `Err`; a delivered one gives what its worker measured of it.
-/// `started` is set while a run the worker started for this dispatch
-/// has no result: losing the session then may say something about the
-/// build. A resumed run, or one whose result is delivered, says nothing.
+/// `dispatch` gets what the worker said of the build's run, which settles
+/// a loss of the session (hub/losses.rs).
 #[allow(clippy::too_many_lines)]
 pub(super) async fn run_job(
     state: &HubState,
@@ -102,8 +102,7 @@ pub(super) async fn run_job(
     mut in_rx: Inbox,
     sess: Arc<WorkerSession>,
     mut quiet: bool,
-    dispatched: &mut bool,
-    started: &mut bool,
+    dispatch: &mut Dispatch,
 ) -> Result<Option<BuildUsage>> {
     let req = &job.req;
     let mut staging = Staging::new(state, job, &sess).with_tmp_dir();
@@ -130,7 +129,7 @@ pub(super) async fn run_job(
         }),
     )
     .await?;
-    *dispatched = true;
+    dispatch.sent = true;
 
     let mut abandoned_since: Option<Instant> = None;
     let mut cancel_sent = false;
@@ -174,19 +173,28 @@ pub(super) async fn run_job(
             // restart). Its result arrives like any other. It ran under
             // a load this dispatch did not see, and may go on whatever
             // happens to this session.
-            worker_message::Msg::Resumed(_) => {
+            worker_message::Msg::Resumed(r) => {
+                let run = if r.finished {
+                    Run::Finished
+                } else {
+                    Run::Started
+                };
+                (dispatch.reached, dispatch.resumed) = (dispatch.reached.max(run), true);
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
                 quiet = false;
                 staging.summarize();
             }
             worker_message::Msg::Started(_) => {
-                *started = true;
+                dispatch.reached = dispatch.reached.max(Run::Started);
                 staging.summarize();
             }
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }
-            worker_message::Msg::Need(n) => staging.handle_need(n, &sess.bulk.0).await?,
+            worker_message::Msg::Need(n) => {
+                dispatch.staged = true;
+                staging.handle_need(n, &sess.bulk.0).await?;
+            }
             worker_message::Msg::Result(res) => {
                 if let Some(u) = &res.usage {
                     state.metrics.observe_usage(&job.req.system, u);
@@ -203,7 +211,7 @@ pub(super) async fn run_job(
                     return Ok(None);
                 }
                 // The run succeeded: a loss from here on is its delivery's.
-                *started = false;
+                dispatch.reached = Run::Finished;
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;

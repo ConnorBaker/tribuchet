@@ -337,7 +337,8 @@ async fn m_runs(held: bool, resumed: bool, beside: bool) -> Option<f64> {
         worker_message::Msg::Chunk(no_chunk),
     ];
     if resumed {
-        ended.insert(0, worker_message::Msg::Resumed(Resumed { build_id }));
+        let finished = true;
+        ended.insert(0, worker_message::Msg::Resumed(Resumed { build_id, finished }));
     }
     for msg in ended {
         to_hub.send(WorkerMessage { msg: Some(msg) }).await.unwrap();
