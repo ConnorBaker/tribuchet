@@ -50,9 +50,12 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    a matching request attaches to the in-flight build's log and result,
    while a *different* request claiming an in-flight scratch path is
    rejected.
-   Otherwise it queues the request for a worker matching `system` (and
-   later: required features). A system no connected worker serves is
-   rejected immediately; otherwise submitters block and Nix's max-jobs
+   Otherwise it queues the request for a worker matching `system` and
+   its required features. A build for a system that no connected
+   worker serves is declined, so Nix can build it locally, once no
+   worker is expected for it: `worker-grace-secs` after the hub's
+   start or after the last worker serving it left. Otherwise
+   submitters block and Nix's max-jobs
    bounds parallelism.
    The queue is kept in an order. A build is due when it entered the
    queue less the running time learned to follow a build of its name,
@@ -415,6 +418,8 @@ build started on it.
 * The attach socket sets no HTTP/2 keepalive: an attach client that
   stays connected but reads nothing keeps its stream while its build
   runs.
+* An output delivery fails its build when the hub's chunk cache cannot
+  store or read back a chunk of it.
 * Cancellation is lazy: a dispatched build whose attach clients are
   all gone is killed only after a grace period, and then only once a
   client's queued build waits for a slot of its worker or the clients
@@ -453,6 +458,8 @@ build started on it.
   dedupe behaviour).
 * The Linux builder keeps the worker's kernel uid (remapped in the user
   namespace); there is no dedicated unprivileged build user yet.
+* Attach declines every build in a diverted store (`realStoreDir`
+  other than `storeDir`) before submitting it to the hub.
 * Input chunks are verified against the hub's manifest and the daemon
   checks the NAR hash the hub declared, but both come from the hub: the
   worker trusts the mTLS-authenticated hub for input content.
