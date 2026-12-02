@@ -60,6 +60,11 @@ impl Used {
         *self.speed.lock().unwrap() = folded.speed.into_inner().unwrap();
     }
 
+    /// How many names, by system and stem, it holds runs of.
+    pub(in crate::hub) fn keys(&self) -> usize {
+        self.cores.lock().unwrap().len()
+    }
+
     /// A run that succeeded: its CPU time over its wall time, in
     /// milli-cores. One without wall time measured nothing.
     pub(in crate::hub) fn learn(&self, req: &BuildRequest, usage: &BuildUsage) {

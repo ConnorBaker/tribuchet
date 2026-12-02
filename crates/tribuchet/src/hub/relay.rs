@@ -21,6 +21,7 @@ use tonic::Status;
 
 use super::WORKER_SILENCE_TIMEOUT;
 use super::metrics::Metrics;
+use super::record::Of;
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Error, Result, err_msg};
 use crate::proto::DECLINE_EXIT_CODE;
@@ -137,9 +138,10 @@ pub(super) async fn run_job(
                     log_usage(job, &sess.worker, res.exit_code, u);
                 }
                 if let Some(u) = &res.usage {
+                    let (of, on) = (&Of::new(job), (sess.worker.as_str(), quiet));
                     state
                         .record
-                        .result(&state.used, req, res.exit_code, u, &sess.worker, quiet);
+                        .result(&state.used, req, res.exit_code, u, of, on);
                 }
                 if res.exit_code != 0 {
                     return publish_worker_failure(state, out_tx, job, &res).await;

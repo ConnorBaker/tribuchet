@@ -65,6 +65,7 @@ use crate::errors::{Error, Result, chain};
 use link::{Half, Pending, beat, route_bulk};
 use metrics::Metrics;
 use placement::{Room, hand_over, quiet, wake_all};
+use record::{Dispatched, Of};
 use relay::{Inbox, WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
 
@@ -278,6 +279,9 @@ struct Admission {
     /// The one build `free` held beyond the worker's free slots at its
     /// last declaration. A worker that does not tell them has none.
     lookahead: Option<u32>,
+    /// The last declaration's capacity and assignments, for the record.
+    capacity: u32,
+    assignments: Option<u64>,
 }
 
 impl Admission {
@@ -294,6 +298,7 @@ impl Admission {
             .capacity
             .saturating_sub(u32::try_from(unseen).unwrap_or(u32::MAX));
         self.lookahead = r.free_slots.map(|free| r.capacity.saturating_sub(free));
+        (self.capacity, self.assignments) = (r.capacity, r.assignments);
     }
 
     /// Build slots with no build in them or on its way to them.
@@ -569,6 +574,19 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             expect_secs_on = secs_on.map(round3),
             "dispatching build"
         );
+        let expect = state.used.expect(&job.req);
+        // The session's admission as this build was counted, as logged.
+        let dispatched = Dispatched {
+            resumed,
+            capacity: admitted.capacity,
+            assignments: admitted.assignments,
+            free: admitted.free,
+            sent: admitted.sent,
+            expect,
+            cores: register.cores,
+        };
+        let (of, worker) = (Of::new(&job), &register.worker_name);
+        state.record.dispatch(&job.req, &of, worker, &dispatched);
         // Tell the attach client where its build runs.
         let told = attach_event::Event::Dispatched(register.worker_name.clone());
         let told = job.replay.publish(told);
@@ -577,7 +595,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
         state.ran(&register.worker_name, &job);
-        let in_rx = router.register(&job.id, state.used.expect(&job.req), cores);
+        let in_rx = router.register(&job.id, expect, cores);
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),

@@ -1,9 +1,12 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use tempfile::TempDir;
 use tokio::time::Instant;
 
 use super::*;
+use crate::hub::testlog;
 
 /// A request for a build named `name`, with its one output.
 fn named(name: &str) -> BuildRequest {
@@ -23,6 +26,12 @@ fn ran(milli: u64) -> BuildUsage {
         peak_memory_bytes: 7 << 20,
         oom_killed: milli == 64_000,
     }
+}
+
+/// A result of `req` on worker `w`, its dispatch not quiet, of no
+/// build named.
+fn put(record: &Record, used: &Used, req: &BuildRequest, exit_code: i32, usage: &BuildUsage) {
+    record.result(used, req, exit_code, usage, &Of::default(), ("w", false));
 }
 
 /// Where a record goes in a directory of its own, not yet made.
@@ -77,7 +86,7 @@ fn fields(r: &rusqlite::Row<'_>) -> rusqlite::Result<Fields> {
 fn rows(path: &Path) -> Vec<Fields> {
     let conn = Connection::open(path).unwrap();
     let sql = "SELECT system, name, exit_code, wall_ms, cpu_usec, peak_memory_bytes, oom_killed \
-               FROM result WHERE at_ms > 0 ORDER BY rowid";
+               FROM result WHERE at_ms > 0 ORDER BY id";
     let mut rows = conn.prepare(sql).unwrap();
     let rows = rows.query_map([], fields).unwrap();
     rows.map(Result::unwrap).collect()
@@ -100,25 +109,39 @@ fn names(path: &Path) -> Vec<String> {
 
 /// A row as the writer's channel carries it.
 fn row(name: &str) -> Row {
+    let text = |s: &str| Value::Text(s.to_owned());
+    let int = Value::Integer;
+    let values = vec![
+        int(1),
+        text("x86_64-linux"),
+        text(name),
+        int(0),
+        int(1000),
+        int(3_000_000),
+        int(7 << 20),
+        int(0),
+        text("b"),
+        text("k"),
+        int(0),
+        Value::Null,
+        text("w"),
+        int(0),
+    ];
     Row {
-        at_ms: 1,
-        system: "x86_64-linux".into(),
-        name: name.into(),
-        exit_code: 0,
-        usage: ran(3000),
-        worker: "w".into(),
-        quiet: false,
+        sql: INSERT_RESULT,
+        values,
     }
 }
 
 /// Hand `names` to `write` as one batch, the channel then closed.
-fn batch(conn: &Connection, dropped: &AtomicU64, names: &[&str]) {
+fn batch(conn: &Connection, tally: &Tally, names: &[&str]) {
     let (tx, rx) = mpsc::channel();
     for name in names {
+        tally.uncommitted.fetch_add(1, Ordering::Relaxed);
         tx.send(row(name)).unwrap();
     }
     drop(tx);
-    write(conn, &rx, dropped);
+    write(conn, &rx, tally);
 }
 
 /// A hub's stop commits the rows queued, and the hub that opens the
@@ -134,11 +157,11 @@ fn rows_queued_at_close_are_committed_and_the_next_open_folds_them() {
     let (record, used) = opened(&path);
     assert_eq!(used.expect(&named("hello-2.12")), 1000);
     for milli in [2000, 4000, 9000] {
-        record.result(&used, &named("hello-2.12"), 0, &ran(milli), "w", false);
+        put(&record, &used, &named("hello-2.12"), 0, &ran(milli));
     }
-    record.result(&used, &named("hello-2.12"), 137, &ran(64_000), "w", false);
+    put(&record, &used, &named("hello-2.12"), 137, &ran(64_000));
     closed(&record);
-    assert_eq!(record.dropped.load(Ordering::Relaxed), 0);
+    assert_eq!(record.tally.uncommitted.load(Ordering::Relaxed), 0);
     assert_eq!(used.expect(&named("hello-2.13")), 4000);
     assert_eq!(expected(&path, "hello-2.13"), 4000);
     let run_of = |(exit_code, milli): (i32, i64)| -> Fields {
@@ -153,6 +176,80 @@ fn rows_queued_at_close_are_committed_and_the_next_open_folds_them() {
     assert_eq!(mode, "wal");
 }
 
+/// A record of `user_version` 2 gains the columns and the dispatch
+/// table of 4, its rows kept with their ids, and is written on; its
+/// older rows fold cores only.
+#[test]
+fn a_record_of_version_2_is_widened_and_keeps_its_rows() {
+    let (_dir, path) = nowhere();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let v2 = format!(
+        "{TABLE}; PRAGMA user_version = 2; INSERT INTO result \
+         VALUES (7, 1, 'x86_64-linux', 'hello-2.12', 0, 1000, 9000000, 0, 0);"
+    );
+    run(&path, &v2);
+    let (record, used) = opened(&path);
+    assert!(writes(&record), "not written");
+    let hello = named("hello-2.12");
+    assert_eq!((used.expect(&hello), used.secs(&hello)), (9000, None));
+    let of = Of {
+        build: "b",
+        key: "k",
+        ..Of::default()
+    };
+    record.result(&used, &hello, 0, &ran(4000), &of, ("a", true));
+    closed(&record);
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(pragma::<i64>(&conn, "user_version"), VERSION);
+    let sql = "SELECT id, build, key FROM result ORDER BY id";
+    let mut ids = conn.prepare(sql).unwrap();
+    let id = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
+    let ids: Vec<(i64, Option<String>, Option<String>)> =
+        ids.query_map([], id).unwrap().map(Result::unwrap).collect();
+    let b = (Some("b".to_owned()), Some("k".to_owned()));
+    assert_eq!(ids, [(7, None, None), (8, b.0, b.1)]);
+    let (next, folded) = opened(&path);
+    closed(&next);
+    assert_eq!(folded.expect(&hello), 6500);
+    assert_eq!(folded.secs(&hello), Some(1.0));
+}
+
+/// A record of `user_version` 3 as either earlier hub wrote it, one
+/// with the workers' columns and one with the build's and `dispatch`,
+/// gains what it lacks of 4 and folds what it holds.
+#[test]
+fn a_record_of_either_version_3_gains_what_it_lacks() {
+    let workers = format!("{TABLE}; {WORKERS} PRAGMA user_version = 3;");
+    let widened = format!("{TABLE}; {WIDEN} {DISPATCH_TABLE}; PRAGMA user_version = 3;");
+    let into = "INSERT INTO result (at_ms, system, name, exit_code, wall_ms, cpu_usec, \
+                peak_memory_bytes, oom_killed";
+    let row = "1, 'x86_64-linux', 'hello-2.12', 0, 2000, 8000000, 0, 0";
+    let cases = [
+        (
+            workers,
+            format!("{into}, worker, quiet) VALUES ({row}, 'a', 1)"),
+            Some(2.0),
+        ),
+        (widened, format!("{into}) VALUES ({row})"), None),
+    ];
+    for (n, (schema, insert, secs)) in cases.into_iter().enumerate() {
+        let (_dir, path) = nowhere();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        run(&path, &schema);
+        run(&path, &insert);
+        let (record, used) = opened(&path);
+        assert!(writes(&record), "case {n} not written");
+        let hello = named("hello-2.12");
+        let read = (used.expect(&hello), used.secs(&hello));
+        assert_eq!(read, (4000, secs), "case {n}");
+        put(&record, &used, &hello, 0, &ran(4000));
+        closed(&record);
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(pragma::<i64>(&conn, "user_version"), VERSION, "case {n}");
+        assert_eq!(expected(&path, "hello-2.12"), 4000, "case {n}");
+    }
+}
+
 /// A record whose directory is not there is made with it, and every
 /// commit of its writer is synced.
 #[test]
@@ -160,7 +257,7 @@ fn a_record_that_is_missing_is_made_and_its_commits_are_synced() {
     let (_dir, path) = nowhere();
     let (conn, lock, _used) = take(&path, &Arc::default()).unwrap().unwrap();
     assert_eq!(pragma::<i64>(&conn, "synchronous"), 2, "FULL");
-    batch(&conn, &AtomicU64::new(0), &["hello-2.12"]);
+    batch(&conn, &Tally::default(), &["hello-2.12"]);
     release(conn, lock);
     assert_eq!(names(&path), ["hello-2.12"]);
     assert_eq!(expected(&path, "hello-2.13"), 3000);
@@ -178,7 +275,7 @@ fn a_count_past_sqlites_integer_is_stored_as_the_largest() {
         peak_memory_bytes: u64::MAX,
         oom_killed: false,
     };
-    record.result(&used, &named("hello-2.12"), 1, &usage, "w", false);
+    put(&record, &used, &named("hello-2.12"), 1, &usage);
     closed(&record);
     let row = rows(&path).remove(0);
     assert_eq!((row.3, row.4, row.5), (i64::MAX, i64::MAX, i64::MAX));
@@ -217,7 +314,7 @@ fn a_file_of_another_schema_is_left_byte_for_byte() {
         let (record, used) = opened(&path);
         assert!(!writes(&record), "case {n} is written");
         assert_eq!(used.expect(&named("hello-2.12")), 1000, "case {n}");
-        record.result(&used, &named("hello-2.12"), 0, &ran(4000), "w", false);
+        put(&record, &used, &named("hello-2.12"), 0, &ran(4000));
         closed(&record);
         assert_eq!(used.expect(&named("hello-2.12")), 4000, "case {n}");
         assert_eq!(fs::read(&path).unwrap(), before, "case {n} changed");
@@ -232,12 +329,12 @@ fn a_record_with_a_row_that_does_not_read_teaches_nothing() {
     for wall_ms in ["'soon'", "-1"] {
         let (_dir, path) = nowhere();
         let (record, used) = opened(&path);
-        record.result(&used, &named("hello-2.12"), 0, &ran(4000), "w", false);
+        put(&record, &used, &named("hello-2.12"), 0, &ran(4000));
         closed(&record);
         assert_eq!(expected(&path, "hello-2.12"), 4000);
-        let odd = "INSERT INTO result VALUES (NULL, 1, 'x86_64-linux', 'hello-2.12', 0, ";
-        let row = format!("{odd}{wall_ms}, 4000000, 0, 0, NULL, NULL)");
-        run(&path, &row);
+        let odd = "INSERT INTO result (at_ms, system, name, exit_code, wall_ms, cpu_usec, \
+                   peak_memory_bytes, oom_killed) VALUES (1, 'x86_64-linux', 'hello-2.12', 0, ";
+        run(&path, &format!("{odd}{wall_ms}, 4000000, 0, 0)"));
         let before = fs::read(&path).unwrap();
         let (record, used) = opened(&path);
         assert!(!writes(&record), "{wall_ms} is read");
@@ -253,7 +350,7 @@ fn the_fold_learns_the_last_eight_runs_of_a_name_in_order() {
     let (_dir, path) = nowhere();
     let (record, used) = opened(&path);
     for milli in (1..=9).map(|n| n * 1000) {
-        record.result(&used, &named("hello-2.12"), 0, &ran(milli), "w", false);
+        put(&record, &used, &named("hello-2.12"), 0, &ran(milli));
     }
     closed(&record);
     assert_eq!(used.expect(&named("hello-2.12")), 5500);
@@ -269,7 +366,7 @@ fn the_fold_counts_its_progress() {
     let (record, used) = opened(&path);
     assert_eq!(record.progress.load(Ordering::Relaxed), 0, "nothing read");
     for _ in 0..500 {
-        record.result(&used, &named("hello-2.12"), 0, &ran(4000), "w", false);
+        put(&record, &used, &named("hello-2.12"), 0, &ran(4000));
     }
     closed(&record);
     let (next, _used) = opened(&path);
@@ -303,9 +400,9 @@ fn the_next_open_folds_the_speeds_the_hub_learned() {
         ("a", 30_000, false),
     ];
     for (on, ms, quiet) in runs {
-        record.result(&used, &hello, 0, &took(ms), on, quiet);
+        record.result(&used, &hello, 0, &took(ms), &Of::default(), (on, quiet));
     }
-    record.result(&used, &hello, 1, &took(60_000), "a", true);
+    record.result(&used, &hello, 1, &took(9000), &Of::default(), ("a", true));
     closed(&record);
     let learned = (used.speed("a"), used.speed("b"), used.secs(&hello));
     assert!(learned.0.unwrap() > learned.1.unwrap(), "{learned:?}");
@@ -315,42 +412,28 @@ fn the_next_open_folds_the_speeds_the_hub_learned() {
     assert_eq!(read, learned);
 }
 
-/// A record of `user_version` 2, written before the workers' columns,
-/// folds its runs' cores and no seconds, and gains the columns as a
-/// hub takes it.
+/// While one hub writes a record, another that opens it folds what it
+/// reads and records nothing, and says so; the writer says what it
+/// folded.
 #[test]
-fn a_record_of_version_two_gains_the_workers_columns() {
+fn a_second_opener_folds_and_records_nothing() {
     let (_dir, path) = nowhere();
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    run(&path, &format!("{TABLE}; PRAGMA user_version = 2;"));
-    let old = "INSERT INTO result VALUES (NULL, 1, 'x86_64-linux', 'hello-2.12', 0, 2000, \
-               8000000, 0, 0)";
-    run(&path, old);
-    let (record, used) = opened(&path);
-    let hello = named("hello-2.12");
-    assert_eq!((used.expect(&hello), used.secs(&hello)), (4000, None));
-    record.result(&used, &hello, 0, &took(3000), "a", true);
-    closed(&record);
-    assert_eq!(record.dropped.load(Ordering::Relaxed), 0);
-    let (next, folded) = opened(&path);
-    closed(&next);
-    assert_eq!(folded.secs(&hello), Some(3.0));
-}
-
-/// While one hub writes a record, another that opens it records
-/// nothing and learns nothing from it.
-#[test]
-fn a_second_opener_records_nothing() {
-    let (_dir, path) = nowhere();
-    let (first, learned) = opened(&path);
-    first.result(&learned, &named("hello-2.12"), 0, &ran(4000), "w", false);
+    let (earlier, learned) = opened(&path);
+    put(&earlier, &learned, &named("hello-2.12"), 0, &ran(4000));
+    closed(&earlier);
+    testlog::capture();
+    let (first, _learned) = opened(&path);
+    let folded = testlog::line("build record folded");
+    assert!(folded.contains("rows=1 keys=1"), "{folded}");
     let (second, used) = opened(&path);
     assert!(writes(&first) && !writes(&second));
-    second.result(&used, &named("other-1.0"), 0, &ran(4000), "w", false);
-    assert_eq!(used.expect(&named("hello-2.12")), 1000);
+    assert_eq!(used.expect(&named("hello-2.12")), 4000, "not folded");
+    let line = testlog::line("not written by this hub");
+    assert!(line.contains("rows=1"), "{line}");
+    put(&second, &used, &named("other-1.0"), 0, &ran(4000));
     closed(&second);
     closed(&first);
-    assert_eq!(second.dropped.load(Ordering::Relaxed), 0);
+    assert_eq!(second.tally.uncommitted.load(Ordering::Relaxed), 0);
     assert_eq!(names(&path), ["hello-2.12"]);
     let (third, _used) = opened(&path);
     assert!(writes(&third), "the lock outlived its writer");
@@ -370,28 +453,39 @@ fn a_released_record_is_free_while_a_copy_of_its_lock_lives() {
     drop(copy);
 }
 
-/// A batch whose commit fails is dropped whole and counted, and not
-/// tried again: the file refuses one row of two (a trigger of the
-/// test's), then takes a later batch, then is opened read-only.
+/// A batch whose commit fails is kept, in order, and committed with
+/// the next rows, the failure counted: the file refuses rows while a
+/// flag of the test's is set (a trigger), then takes them. Rows still
+/// not committed as the writer's channel closes are said lost.
 #[test]
-fn a_batch_whose_commit_fails_is_dropped_and_counted() {
+fn a_failed_batch_is_kept_and_committed_with_the_next() {
     let (_dir, path) = nowhere();
     let (conn, _lock, _used) = take(&path, &Arc::default()).unwrap().unwrap();
-    let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON result WHEN NEW.name = 'refused-1' \
+    let refuse = "CREATE TABLE flag (fail INTEGER); INSERT INTO flag VALUES (1); \
+                  CREATE TRIGGER refuse BEFORE INSERT ON result WHEN (SELECT fail FROM flag) \
                   BEGIN SELECT RAISE(ABORT, 'refused'); END;";
     run(&path, refuse);
-    let dropped = AtomicU64::new(0);
-    batch(&conn, &dropped, &["first-1", "refused-1"]);
-    assert_eq!(dropped.load(Ordering::Relaxed), 2);
+    let tally = Tally::default();
+    tally.uncommitted.store(2, Ordering::Relaxed);
+    let mut pending = vec![row("first-1"), row("second-1")];
+    commit(&conn, &mut pending, &tally, "kept");
+    let counts = |t: &Tally| {
+        let load = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        (load(&t.uncommitted), load(&t.failed))
+    };
+    assert_eq!((pending.len(), counts(&tally)), (2, (2, 1)));
     assert!(names(&path).is_empty());
-    batch(&conn, &dropped, &["later-1"]);
-    assert_eq!(dropped.load(Ordering::Relaxed), 2);
-    assert_eq!(names(&path), ["later-1"]);
-    let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY;
-    let read_only = Connection::open_with_flags(&path, read_only).unwrap();
-    batch(&read_only, &dropped, &["unwritable-1"]);
-    assert_eq!(dropped.load(Ordering::Relaxed), 3);
-    assert_eq!(names(&path), ["later-1"]);
+    run(&path, "UPDATE flag SET fail = 0");
+    tally.uncommitted.store(3, Ordering::Relaxed);
+    pending.push(row("third-1"));
+    commit(&conn, &mut pending, &tally, "kept");
+    assert_eq!((pending.len(), counts(&tally)), (0, (0, 1)));
+    assert_eq!(names(&path), ["first-1", "second-1", "third-1"]);
+    run(&path, "UPDATE flag SET fail = 1");
+    testlog::capture();
+    batch(&conn, &tally, &["fourth-1"]);
+    assert_eq!(counts(&tally), (1, 3));
+    testlog::line("rows not committed, lost as the hub stops");
 }
 
 /// A record whose writer's channel is `rows`, the writer's end told
@@ -404,45 +498,61 @@ fn written_to(rows: mpsc::Sender<Row>) -> (Record, oneshot::Sender<()>) {
 }
 
 /// A result is a row where it has a name and the record is written;
-/// one the writer is not there to take is counted.
+/// one the writer is not there to take stays uncommitted.
 #[test]
-fn a_row_the_writer_is_not_there_to_take_is_counted() {
+fn a_row_the_writer_is_not_there_to_take_stays_uncommitted() {
     let (never_opened, used) = (Record::default(), Used::default());
-    never_opened.result(&used, &named("hello-2.12"), 0, &ran(4000), "w", false);
-    assert_eq!(never_opened.dropped.load(Ordering::Relaxed), 0);
+    put(&never_opened, &used, &named("hello-2.12"), 0, &ran(4000));
+    assert_eq!(never_opened.tally.uncommitted.load(Ordering::Relaxed), 0);
     assert!(never_opened.close().is_none());
     let (tx, rx) = mpsc::channel();
     let (record, _done) = written_to(tx);
-    record.result(&used, &BuildRequest::default(), 0, &ran(4000), "w", false);
-    record.result(&used, &named("hello-2.12"), 0, &ran(4000), "w", false);
+    put(&record, &used, &BuildRequest::default(), 0, &ran(4000));
+    put(&record, &used, &named("hello-2.12"), 0, &ran(4000));
     let sent: Vec<Row> = rx.try_iter().collect();
     assert_eq!(sent.len(), 1, "a result without a name is no row");
-    assert!(sent[0].at_ms > 1_700_000_000_000, "the time is now");
-    assert_eq!(record.dropped.load(Ordering::Relaxed), 0);
+    let now = matches!(sent[0].values[0], Value::Integer(t) if t > 1_700_000_000_000);
+    assert!(now, "the time is now");
+    assert_eq!(record.tally.uncommitted.load(Ordering::Relaxed), 1);
     drop(rx);
-    record.result(&used, &named("hello-2.12"), 0, &ran(4000), "w", false);
-    assert_eq!(record.dropped.load(Ordering::Relaxed), 1);
+    put(&record, &used, &named("hello-2.12"), 0, &ran(4000));
+    assert_eq!(record.tally.uncommitted.load(Ordering::Relaxed), 2);
 }
 
-/// The hub's stop waits for the writer's last commit and no longer
-/// than five seconds: a writer that never ends holds it that long on
-/// tokio's clock, one that ended not at all, and none not at all.
+/// The hub's stop waits for the writer's last commit however long it
+/// takes: an hour on tokio's clock, then as long as the writer has not
+/// ended; and not at all once it has, or where there is none.
 #[tokio::test(start_paused = true)]
-async fn the_stop_waits_for_the_last_commit_and_for_no_more_than_its_bound() {
-    let (tx, _rx) = mpsc::channel();
-    let (record, _never) = written_to(tx);
-    let start = Instant::now();
-    record.stop().await;
-    let waited = start.elapsed();
-    let bound = Duration::from_secs(5);
-    let late = bound + Duration::from_millis(2);
-    assert!(bound <= waited && waited < late, "{waited:?}");
-    assert!(!writes(&record));
+async fn the_stop_waits_for_the_last_commit_however_long() {
     let (tx, _rx) = mpsc::channel();
     let (record, done) = written_to(tx);
+    let stop = record.stop();
+    tokio::pin!(stop);
+    tokio::select! {
+        () = &mut stop => panic!("the stop did not wait for the last commit"),
+        () = tokio::time::sleep(Duration::from_secs(3600)) => {}
+    }
     drop(done);
     let start = Instant::now();
-    record.stop().await;
+    stop.await;
     record.stop().await;
     assert_eq!(start.elapsed(), Duration::ZERO);
+    assert!(!writes(&record));
+}
+
+/// A lock file left as another user's, which this one cannot write,
+/// still locks the record and is taken.
+#[test]
+fn a_lock_file_this_user_cannot_write_still_locks() {
+    let (_dir, path) = nowhere();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let lock = path.with_extension("sqlite.lock");
+    File::create(&lock).unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+    let (first, _used) = opened(&path);
+    assert!(writes(&first), "a lock file it cannot write refused");
+    let (second, _used) = opened(&path);
+    assert!(!writes(&second), "not locked");
+    closed(&second);
+    closed(&first);
 }
