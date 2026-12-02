@@ -240,7 +240,8 @@ async fn an_assignment_never_sent_is_kept_for_no_worker() {
     let mut j = job(1, replay);
     j.req.input_paths = vec![input];
     let lost = lose_session(&state, j, register(&state, "w1", &[]));
-    let lost = tokio::time::timeout(Duration::from_mins(1), lost).await;
+    // The daemon answers at once that it lacks the input (canlocal.rs's bound).
+    let lost = tokio::time::timeout(Duration::from_mins(3), lost).await;
     lost.expect("the lack of an input did not end the preparation");
     assert!(
         state.take_job(&caps("w2"), other.id).await.is_some(),

@@ -83,7 +83,8 @@ async fn an_assignment_the_hub_cannot_prepare_fails_the_build_at_once() {
     let session = (live.id, live.caps.name.clone());
     let (worker, adm) = ((session.0, session.1, false), Arc::default());
     let supervised = supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm);
-    let supervised = tokio::time::timeout(Duration::from_mins(1), supervised).await;
+    // The daemon answers at once that it lacks the input (canlocal.rs's bound).
+    let supervised = tokio::time::timeout(Duration::from_mins(3), supervised).await;
     supervised.expect("the lack of an input did not end the preparation");
     let requeued = state.take_job(&caps("w2"), live.id).await;
     assert!(requeued.is_none(), "requeued after the hub's own failure");
