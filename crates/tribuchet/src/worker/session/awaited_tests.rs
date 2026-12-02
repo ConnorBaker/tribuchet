@@ -243,7 +243,7 @@ fn a_launched_build_is_kept_for_its_open_session() {
     let sent = rt.block_on(async {
         let (wake, _woken) = mpsc::unbounded_channel();
         let build = ActiveBuild::new(assignment("b"), ctx.clone(), wake);
-        launch_build(&ctx, build.unwrap(), &tx, Duration::ZERO);
+        launch_build(&ctx, build.unwrap(), &tx, None);
         // The bound ends a form whose build never sends its result.
         tokio::time::timeout(Duration::from_mins(1), rx.recv()).await
     });

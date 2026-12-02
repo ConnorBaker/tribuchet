@@ -313,7 +313,7 @@ pub(in crate::worker) fn persist_finished(key: &str, build_id: &str, fin: &Finis
 pub(in crate::worker) fn execute_to_finished(
     build: &ActiveBuild,
     out_tx: &mpsc::Sender<WorkerMessage>,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> FinishedBuild {
     panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)))
         .unwrap_or_else(|_| Err(err_msg("build execution panicked")))

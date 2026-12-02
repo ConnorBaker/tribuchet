@@ -182,10 +182,10 @@ pub struct WorkerConfig {
     pub cert: PathBuf,
     #[serde(default = "default_key")]
     pub key: PathBuf,
-    /// Kill builds running longer than this many seconds. 0 is refused
-    /// at load, not taken as none.
-    #[serde(default = "default_build_timeout")]
-    pub build_timeout_secs: NonZeroU64,
+    /// Kill builds running longer than this many seconds; unset, the
+    /// default, sets no limit. 0 is refused at load, not taken as none.
+    #[serde(default)]
+    pub build_timeout_secs: Option<NonZeroU64>,
     /// Kill builds producing no log output for this many seconds
     /// (Nix's max-silent-time); 0 disables. Neither this nor the
     /// timeout above counts the time a build's cgroup was frozen.
@@ -282,9 +282,6 @@ fn default_cert() -> PathBuf {
 fn default_key() -> PathBuf {
     "/var/lib/tribuchet/tls/worker.key".into()
 }
-fn default_build_timeout() -> NonZeroU64 {
-    NonZeroU64::new(24 * 3600).unwrap()
-}
 fn default_import_jobs() -> u32 {
     4
 }
@@ -326,7 +323,9 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.hub, "https://hub:7437");
         assert_eq!(cfg.max_jobs, 2);
-        assert_eq!(cfg.build_timeout_secs.get(), 24 * 3600);
+        assert_eq!(cfg.build_timeout_secs, None, "no limit by default");
+        let set: WorkerConfig = toml::from_str("hub = \"x\"\nbuild-timeout-secs = 600").unwrap();
+        assert_eq!(set.build_timeout_secs.map(NonZeroU64::get), Some(600));
         let err =
             toml::from_str::<WorkerConfig>("hub = \"x\"\nbuild-timeout-secs = 0").unwrap_err();
         assert!(err.to_string().contains("build-timeout-secs"), "{err}");

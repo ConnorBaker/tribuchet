@@ -6,6 +6,8 @@ mod adopted_slot_tests;
 mod delivery;
 #[cfg(test)]
 mod reaper_tests;
+#[cfg(test)]
+mod silent_adopt_tests;
 
 use std::fs;
 use std::io;
@@ -264,7 +266,9 @@ pub(super) struct ResumeState {
     /// Agent-side pid of the builder (Linux: its setup stage).
     pub(super) pid: i32,
     pub(super) spec: sandbox::SandboxSpec,
-    pub(super) deadline_unix: u64,
+    /// When the build runs out its time; none where the worker set no
+    /// limit.
+    pub(super) deadline_unix: Option<u64>,
     /// The client's max-silent-time (BuildAssignment's); absent from a
     /// state persisted before it, 0.
     #[serde(default)]
@@ -453,7 +457,7 @@ mod tests {
             build_id: "b1".into(),
             pid: 42,
             spec: sandbox::SandboxSpec::default(),
-            deadline_unix: 7,
+            deadline_unix: Some(7),
             max_silent_secs: 60,
             agent_socket: PathBuf::from("/run/agent.sock"),
         };
@@ -464,7 +468,8 @@ mod tests {
         };
         assert_eq!(back.build_id, "b1");
         assert_eq!(back.agent_socket, st.agent_socket);
-        assert_eq!(back.deadline_unix, 7);
+        assert_eq!(back.deadline_unix, Some(7));
+        assert!(json.contains(r#""deadline_unix":7,"#), "{json}");
         assert_eq!(back.max_silent_secs, 60);
         // A state persisted before the field existed is one without it.
         let old = json.replace(r#""max_silent_secs":60,"#, "");

@@ -74,7 +74,7 @@ fn supervise(
         pid: 1,
         spec,
         // Far off, and small enough to add to an `Instant`.
-        deadline_unix: u64::from(u32::MAX),
+        deadline_unix: Some(u64::from(u32::MAX)),
         agent_socket: socket.clone(),
     };
     st.persist(&dir).unwrap();

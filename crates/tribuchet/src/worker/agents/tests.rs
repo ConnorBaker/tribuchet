@@ -112,6 +112,24 @@ fn agent_runs_a_build_end_to_end() -> Result<()> {
     Ok(())
 }
 
+/// Only the agent's reply to Adopt is waited for a bounded time. The
+/// lease it returns waits for the build's exit, however late.
+#[test]
+fn an_adopted_lease_has_no_bound() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, pack_path) = spawn_test_agent(dir.path()).unwrap();
+    let build_id = "00000000000000000000000000000004";
+    let req = start_request(build_id, "true".into(), vec![]);
+    let pack = fs::File::open(&pack_path).unwrap();
+    let log = fs::File::create(dir.path().join("build.log")).unwrap();
+    let started = AgentBuild::start(&socket, &req, &pack, &log).unwrap();
+    assert_eq!(started.wait_exit().unwrap().exit_code, 0);
+    let (adopted, _) = AgentBuild::adopt(&socket, build_id).unwrap();
+    assert_eq!(adopted.conn.read_timeout().unwrap(), None);
+    assert_eq!(adopted.conn.write_timeout().unwrap(), None);
+    cleanup(&socket, build_id).unwrap();
+}
+
 /// A stopped socket unit's file, a missing socket and one that
 /// drops the call unanswered (a failing agent service) sit on top
 /// of the free list. The build skips them and lands on the live
@@ -191,7 +209,7 @@ fn a_supervised_build_outlasts_its_deadlines_second() {
         build_id: build_id.into(),
         pid: build.pid,
         spec: sandbox::SandboxSpec::default(),
-        deadline_unix: unix_now() + 1,
+        deadline_unix: Some(unix_now() + 1),
         max_silent_secs: 0,
         agent_socket: socket.clone(),
     };
@@ -199,7 +217,7 @@ fn a_supervised_build_outlasts_its_deadlines_second() {
     let fin = build::supervise_agent(&ctx, &st, dir.path().into(), &socket, build);
     assert_eq!(fin.error, "build timed out");
     assert!(
-        unix_now() > st.deadline_unix,
+        Some(unix_now()) > st.deadline_unix,
         "ended within its deadline's second"
     );
 }

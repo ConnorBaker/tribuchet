@@ -42,7 +42,7 @@ impl ActiveBuild {
     pub(in crate::worker) fn execute(
         &self,
         out_tx: &mpsc::Sender<WorkerMessage>,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<FinishedBuild> {
         #[cfg(target_os = "macos")]
         if requires_uid_range(&self.assignment) {
@@ -65,7 +65,7 @@ impl ActiveBuild {
             recursive_nix: self.recursive_nix(),
             ..sandbox::SandboxSpec::default()
         };
-        let deadline = Instant::now() + Duration::from_mins(10);
+        let deadline = Some(Instant::now() + Duration::from_mins(10));
         let packed = tokio::runtime::Handle::current()
             .block_on(pack_outputs_and_extras(&self.dir, &spec, None, deadline));
         let (exit_code, error, outputs, extras) = match packed {
@@ -86,7 +86,7 @@ impl ActiveBuild {
     fn execute_on_agent(
         &self,
         out_tx: &mpsc::Sender<WorkerMessage>,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<FinishedBuild> {
         let a = &self.assignment;
         let outputs: Vec<String> = a.outputs.values().cloned().collect();
@@ -185,7 +185,15 @@ impl ActiveBuild {
             build_id: a.build_id.clone(),
             pid: build.pid,
             spec,
-            deadline_unix: unix_now() + limit(timeout, a.timeout_secs).as_secs(),
+            // The lesser of the worker's limit and the client's; either
+            // unset (the client's as 0) sets none.
+            deadline_unix: deadline_at(
+                unix_now(),
+                match timeout {
+                    Some(own) => Some(limit(own, a.timeout_secs)),
+                    None => (a.timeout_secs > 0).then(|| Duration::from_secs(a.timeout_secs)),
+                },
+            ),
             max_silent_secs: a.max_silent_secs,
             agent_socket: socket.clone(),
         };
@@ -249,6 +257,32 @@ impl ActiveBuild {
     }
 }
 
+/// When a build started at `now_unix` has run out the worker's
+/// `timeout`; none where the worker sets no limit.
+fn deadline_at(now_unix: u64, timeout: Option<Duration>) -> Option<u64> {
+    timeout.map(|t| now_unix + t.as_secs())
+}
+
+/// Whether a build has run out its time; never without a deadline.
+/// (The supervision loop asks past_deadline, which leaves out frozen
+/// time: #215 with #228.)
+#[cfg(test)]
+fn ran_out(deadline_unix: Option<u64>, now_unix: u64) -> bool {
+    deadline_unix.is_some_and(|d| now_unix >= d)
+}
+
+/// How long a finished build's outputs may take to pack: what is left
+/// of the build's time, ten minutes at least; no limit without a
+/// deadline.
+fn packing_time(deadline_unix: Option<u64>, now_unix: u64) -> Option<Duration> {
+    let left = Duration::from_secs(deadline_unix?.saturating_sub(now_unix));
+    Some(left.max(Duration::from_mins(10)))
+}
+
+#[cfg(test)]
+#[path = "no_limit_tests.rs"]
+mod no_limit_tests;
+
 /// Wait out a build running on an agent (fresh or re-adopted), pack
 /// its outputs, and have the agent clean up. Driven off the persisted
 /// `ResumeState` so fresh and adopted builds share one path.
@@ -270,7 +304,8 @@ pub(in crate::worker) fn supervise_agent(
     while !waiter.is_finished() {
         if aborted.is_none() {
             let frozen = tracking.frozen();
-            let timed_out = past_deadline(st.deadline_unix, unix_now(), frozen)
+            let timed_out = (st.deadline_unix)
+                .is_some_and(|d| past_deadline(d, unix_now(), frozen))
                 .then(|| "build timed out".to_string());
             let silent = silence.observe(&log_path, Instant::now(), frozen);
             let silent = (!max_silent.is_zero() && silent > max_silent)
@@ -314,8 +349,7 @@ pub(in crate::worker) fn supervise_agent(
         // Finish makes the outputs (at their real store paths on
         // macOS, under the sandbox root on Linux) readable for
         // packing.
-        let remaining = Duration::from_secs(st.deadline_unix.saturating_sub(unix_now()));
-        let deadline = Instant::now() + remaining.max(Duration::from_mins(10));
+        let deadline = packing_time(st.deadline_unix, unix_now()).map(|t| Instant::now() + t);
         let packed = agents::finish(socket, &st.build_id)
             .map_err(err_ctx("finishing the build on its agent"))
             .and_then(|()| {

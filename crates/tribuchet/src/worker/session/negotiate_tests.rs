@@ -133,7 +133,7 @@ async fn session_with<S: Future<Output = ()>>(script: impl FnOnce(Peers) -> S) {
     let mut inbound = hub_stream(from_hub).await;
     let (out_tx, from_worker) = mpsc::channel(64);
     let mut active = HashMap::new();
-    let session = session_loop(&mut inbound, &mut active, &out_tx, &ctx, Duration::ZERO);
+    let session = session_loop(&mut inbound, &mut active, &out_tx, &ctx, None);
     let peers = Peers {
         to_worker,
         from_worker,

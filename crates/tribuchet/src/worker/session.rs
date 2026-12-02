@@ -91,7 +91,8 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         &mut active,
         &out_tx,
         ctx,
-        Duration::from_secs(opts.build_timeout_secs.get()),
+        opts.build_timeout_secs
+            .map(|t| Duration::from_secs(t.get())),
     )
     .await;
     // The hub asks nothing more on this session, the only one: its
@@ -113,7 +114,7 @@ async fn session_loop(
     active: &mut HashMap<String, ActiveBuild>,
     out_tx: &mpsc::Sender<WorkerMessage>,
     ctx: &Arc<WorkerCtx>,
-    build_timeout: Duration,
+    build_timeout: Option<Duration>,
 ) -> Result<()> {
     let env = LaunchEnv {
         ctx,
@@ -317,7 +318,7 @@ async fn handle_cancel(
 struct LaunchEnv<'a> {
     ctx: &'a Arc<WorkerCtx>,
     out_tx: &'a mpsc::Sender<WorkerMessage>,
-    build_timeout: Duration,
+    build_timeout: Option<Duration>,
     /// Assignments received this session, declared with the capacity.
     assignments: AtomicU64,
 }
@@ -393,7 +394,7 @@ fn launch_build(
     ctx: &Arc<WorkerCtx>,
     build: ActiveBuild,
     out_tx: &mpsc::Sender<WorkerMessage>,
-    build_timeout: Duration,
+    build_timeout: Option<Duration>,
 ) {
     let ctx = ctx.clone();
     let out_tx = out_tx.clone();
@@ -591,7 +592,7 @@ mod tests {
         let env = LaunchEnv {
             ctx: &ctx,
             out_tx: &out_tx,
-            build_timeout: Duration::ZERO,
+            build_timeout: None,
         };
         declare_capacity(&HashMap::new(), &VecDeque::new(), &env).await?;
         let Some(worker_message::Msg::RequestJob(r)) = out_rx.recv().await.unwrap().msg else {
@@ -665,7 +666,7 @@ mod tests {
         let mut inbound = hub_stream(from_hub).await;
         let (out_tx, mut out_rx) = mpsc::channel(64);
         let mut active = HashMap::new();
-        let build_timeout = Duration::from_mins(1);
+        let build_timeout = Some(Duration::from_mins(1));
         let session = session_loop(&mut inbound, &mut active, &out_tx, &ctx, build_timeout);
         let declared = |m| match m {
             worker_message::Msg::RequestJob(r) => Some(r),
@@ -732,7 +733,7 @@ mod tests {
         let mut inbound = hub_stream(from_hub).await;
         let (out_tx, mut out_rx) = mpsc::channel(64);
         let mut active = HashMap::new();
-        let session = session_loop(&mut inbound, &mut active, &out_tx, &ctx, Duration::ZERO);
+        let session = session_loop(&mut inbound, &mut active, &out_tx, &ctx, None);
         let by_key = hub_message::Msg::Assignment(BuildAssignment {
             dedupe_key: "k".into(),
             ..Default::default()
