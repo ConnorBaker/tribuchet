@@ -30,6 +30,8 @@ let
     # the build sandbox's system-call filter
     buildInputs = lib.optional stdenv.hostPlatform.isLinux libseccomp;
     PROTOC = "${protobuf}/bin/protoc";
+    # tokio's eager driver hand-off (rt.rs) is unstable.
+    RUSTFLAGS = "--cfg tokio_unstable";
   };
 
   cargoArtifacts = craneLib.buildDepsOnly commonArgs;
