@@ -60,7 +60,7 @@ fn holding(
     };
     let router = Router::default();
     for (n, weight) in weights.iter().enumerate() {
-        drop(router.register(&n.to_string(), *weight, None));
+        drop(router.register(&n.to_string(), *weight, None, None));
     }
     let admission = Arc::new(Mutex::new(declared(0, slots + 1, Some(slots))));
     let room = Room::new(admission, caps.clone(), &router, sizes.0, sizes.1);
@@ -376,6 +376,9 @@ fn fuller_is_exact() {
     assert!(fuller((1 << 63, 1), (1, 2)).is_gt());
     // Apart by one in 2^53, where a float has no room for it.
     assert!(fuller(((1 << 53) + 1, 1), (1 << 53, 1)).is_gt());
+    // On a size of 0: the fullest, but none is the emptiest.
+    assert!(fuller((1, 0), (u64::MAX, 1)).is_gt());
+    assert!(fuller((0, 0), (1, 2)).is_lt());
 }
 
 /// Telling a build's clients where it runs can wait on a stalled one.
@@ -539,7 +542,8 @@ fn a_session_wants_builds_with_no_client_given_up_only_where_they_cost_it_one() 
         let a = sized(&state, slots, Some(8), 3);
         let _b = sized(&state, 2, Some(4), 0);
         let open: HashSet<String> = (0..clientless).map(|n: usize| n.to_string()).collect();
-        let mut scan = Scan::new(&state.rooms, &state.used, a.id, None, &open);
+        let (no, at) = (HashMap::new(), Instant::now());
+        let mut scan = Scan::new(&state.rooms, &state.used, a.id, None, &open, &no, at);
         let j = job(9, Arc::new(Replay::default()));
         assert!(!scan.keeps(&j, true), "kept by the asker");
         let wanted = a.room.take_wants().contains_key(&j.id);
@@ -553,12 +557,13 @@ fn a_session_wants_builds_with_no_client_given_up_only_where_they_cost_it_one() 
 #[test]
 fn the_winner_and_an_unweighed_scan_want_nothing_given_up() {
     let open: HashSet<String> = ["2".to_owned()].into();
+    let (no, at) = (HashMap::new(), Instant::now());
     let j = job(9, Arc::new(Replay::default()));
     // The asker, 3 builds on 8 cores, one with no client, wins over 2 on 4.
     let state = hub();
     let a = sized(&state, 1, Some(8), 3);
     let b = sized(&state, 1, Some(4), 2);
-    assert!(Scan::new(&state.rooms, &state.used, a.id, None, &open).keeps(&j, true));
+    assert!(Scan::new(&state.rooms, &state.used, a.id, None, &open, &no, at).keeps(&j, true));
     assert!(a.room.take_wants().is_empty(), "the winner wants");
     assert!(b.room.take_wants().is_empty());
     // A third session without cores: the asker keeps it as an equal.
@@ -566,7 +571,7 @@ fn the_winner_and_an_unweighed_scan_want_nothing_given_up() {
     let a = sized(&state, 1, Some(4), 2);
     let b = sized(&state, 1, Some(8), 3);
     let _c = idle(&state, 1);
-    assert!(Scan::new(&state.rooms, &state.used, a.id, None, &open).keeps(&j, true));
+    assert!(Scan::new(&state.rooms, &state.used, a.id, None, &open, &no, at).keeps(&j, true));
     assert!(b.room.take_wants().is_empty(), "wanted unweighed");
 }
 
@@ -574,8 +579,8 @@ fn the_winner_and_an_unweighed_scan_want_nothing_given_up() {
 /// as left to a better room, which take_job logs.
 async fn told(state: &Arc<HubState>, asker: &CapsGuard) -> usize {
     let mut queue = state.queue.lock().await;
-    let none = HashSet::new();
-    let mut scan = Scan::new(&state.rooms, &state.used, asker.id, None, &none);
+    let (none, no, at) = (HashSet::new(), HashMap::new(), Instant::now());
+    let mut scan = Scan::new(&state.rooms, &state.used, asker.id, None, &none, &no, at);
     assert!(!scan.takes(&mut queue[0]), "taken");
     scan.left.len()
 }

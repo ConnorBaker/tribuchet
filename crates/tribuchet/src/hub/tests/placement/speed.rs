@@ -136,7 +136,7 @@ fn worker(state: &Arc<HubState>, name: &str, weights: &[u64]) -> CapsGuard {
     };
     let router = Router::default();
     for (n, weight) in weights.iter().enumerate() {
-        drop(router.register(&n.to_string(), (*weight, 0), None));
+        drop(router.register(&n.to_string(), (*weight, 0), None, None));
     }
     let admission = Arc::new(Mutex::new(declared(0, 2, Some(1))));
     let room = Room::new(admission, caps.clone(), &router, Some(8), None);
@@ -406,8 +406,8 @@ fn the_speeds_are_each_workers_factor_and_weight() {
 /// Why `asker` leaves the build queued first to another session.
 async fn why(state: &Arc<HubState>, asker: &CapsGuard) -> &'static str {
     let queue = state.queue.lock().await;
-    let none = HashSet::new();
-    let mut scan = Scan::new(&state.rooms, &state.used, asker.id, None, &none);
+    let (none, no, at) = (HashSet::new(), HashMap::new(), Instant::now());
+    let mut scan = Scan::new(&state.rooms, &state.used, asker.id, None, &none, &no, at);
     assert!(!scan.keeps(&queue[0], true), "kept");
     scan.why
 }

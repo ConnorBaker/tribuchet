@@ -5,7 +5,8 @@
 //! known, the one whose builds, by the cores and the memory builds of
 //! their names used, weigh least on its cores or on its memory,
 //! whichever they fill more. A short build goes to the slowest workers
-//! it fits on.
+//! it fits on. A session whose worker declared a running-time limit
+//! takes only builds it has the memory for (DESIGN.md, Scale & state).
 
 mod follows;
 mod order;
@@ -27,7 +28,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
@@ -46,6 +47,9 @@ const SHORT: f64 = 10.0;
 /// one tier. In that deployment the factors of one kind of machine
 /// differed by about 1 %, those of its two kinds by 20 % or more.
 const TIER: f64 = 1.1;
+/// How long a build waits for memory before a worker is kept for it
+/// (Scan::keeps). Not measured here.
+pub(super) const AGE: Duration = Duration::from_mins(50);
 
 /// What a scan by another session reads of one worker session.
 pub(super) struct Room {
@@ -57,7 +61,7 @@ pub(super) struct Room {
     /// predating the field), at least one.
     cores: u32,
     /// What its worker registered, where that is a number of bytes its
-    /// builds may use.
+    /// builds may use: 0 is full by memory.
     memory: Option<u64>,
     /// Its hand-over waits on a client: it takes nothing meanwhile.
     handing: AtomicBool,
@@ -86,7 +90,7 @@ impl Room {
             caps,
             router: router.clone(),
             cores,
-            memory: memory.filter(|m| *m > 0),
+            memory,
             handing: AtomicBool::new(false),
             wake: Notify::new(),
             wants: Mutex::default(),
@@ -106,8 +110,12 @@ impl Room {
 }
 
 /// How builds of `a` on a size of `a_size` compare with builds of `b`
-/// on `b_size`: milli-cores on milli-cores, or bytes on bytes.
+/// on `b_size`: milli-cores on milli-cores, or bytes on bytes. Builds
+/// on a size of 0 are the fullest, unless there are none.
 pub(super) fn fuller((a, a_size): (u64, u64), (b, b_size): (u64, u64)) -> cmp::Ordering {
+    if a == 0 || b == 0 {
+        return a.cmp(&b);
+    }
     let on = |builds: u64, size: u64| u128::from(builds) * u128::from(size);
     on(a, b_size).cmp(&on(b, a_size))
 }
@@ -223,6 +231,12 @@ struct Seat {
     /// decider may give up weigh.
     clientless: u64,
     clientless_bytes: u64,
+    /// Its worker declared a running-time limit: it admits by memory.
+    limited: bool,
+    /// It holds a build, routed or left it by this scan.
+    holds: bool,
+    /// Each routed build's expected end and bytes.
+    ends: Vec<(Option<Instant>, u64)>,
 }
 
 /// How long a build of `unit` seconds at factor 1 takes on a worker
@@ -232,6 +246,57 @@ struct Seat {
 #[allow(clippy::cast_precision_loss)]
 fn finish(unit: f64, speed: f64, (load, size): (u64, u64)) -> f64 {
     unit / speed * (1.0 + load as f64 / size as f64)
+}
+
+impl Seat {
+    /// Whether it admits a build of `bytes`: its builds' bytes and these
+    /// fit its memory, or it holds nothing and is the largest of the
+    /// limited seats serving the build. One with no limit or no memory
+    /// reported admits any.
+    fn admits(&self, bytes: u64, largest: Option<u64>) -> bool {
+        let fits = |m: u64| self.bytes.saturating_add(bytes) <= m;
+        let alone = |m: u64| !self.holds && largest.is_none_or(|l| m >= l);
+        !self.limited || self.room.memory.is_none_or(|m| fits(m) || alone(m))
+    }
+
+    /// When it is expected to have room for `bytes`, from `now`: as its
+    /// builds end, by their expected ends, enough of them (all, for a
+    /// build larger than it), and the bytes left beside it then. None
+    /// where a build that must end has no expected end.
+    fn frees(&self, bytes: u64, now: Instant) -> Option<(Instant, i128)> {
+        let m = self.room.memory?;
+        let routed: u64 = self.ends.iter().map(|e| e.1).sum();
+        let mut need = i128::from(routed) + i128::from(bytes) - i128::from(m);
+        let mut ends = self.ends.clone();
+        ends.sort_by_key(|(end, _)| (end.is_none(), *end));
+        let mut at = now;
+        for (end, b) in ends {
+            if need <= 0 {
+                break;
+            }
+            at = at.max(end?);
+            need -= i128::from(b);
+        }
+        Some((at, -need))
+    }
+}
+
+/// A seat kept for a build that waited AGE: its shadow start
+/// (Seat::frees; None, unknown) and the bytes left beside it then.
+struct Kept {
+    shadow: Option<Instant>,
+    beside: i128,
+}
+
+impl Kept {
+    /// Whether a later build of `bytes` expected to run `secs` may go
+    /// first (EASY's backfill): only before the shadow start, and only if
+    /// it ends by then or fits beside the kept build.
+    fn backfills(&self, bytes: u64, secs: Option<f64>, now: Instant) -> bool {
+        let ends = |s: Instant| secs.is_some_and(|x| now + Duration::from_secs_f64(x) <= s);
+        (self.shadow.filter(|s| *s > now))
+            .is_some_and(|s| ends(s) || i128::from(bytes) <= self.beside)
+    }
 }
 
 /// One session's look at the queue. A session whose slots are all busy
@@ -250,16 +315,22 @@ pub(super) struct Scan<'a> {
     pub(super) why: &'static str,
     /// The builds it left at their first pass: id, to whom and why.
     pub(super) left: Vec<(String, String, &'static str)>,
+    now: Instant,
+    /// Seats kept by this scan, by index, for the builds that waited AGE.
+    kept: HashMap<usize, Kept>,
 }
 
 impl<'a> Scan<'a> {
     /// `open`: the builds the clientless decider may give up now.
+    /// `limits`: each session's declared running-time limit.
     pub(super) fn new(
         rooms: &Rooms,
         used: &'a Used,
         asker: u64,
         own: Option<&'a HashSet<String>>,
         open: &HashSet<String>,
+        limits: &HashMap<u64, Option<Duration>>,
+        now: Instant,
     ) -> Self {
         let rooms = rooms.lock().unwrap();
         let idle_of = |r: &Room| r.admission.lock().unwrap().idle();
@@ -282,6 +353,9 @@ impl<'a> Scan<'a> {
                         speed: used.speed(&room.caps.name),
                         clientless,
                         clientless_bytes,
+                        limited: limits.get(id).is_some_and(Option::is_some),
+                        holds: !builds.is_empty(),
+                        ends: builds.values().map(|b| (b.ends, b.bytes)).collect(),
                     });
                 }
             }
@@ -292,6 +366,8 @@ impl<'a> Scan<'a> {
             seats,
             why: "",
             left: Vec::new(),
+            now,
+            kept: HashMap::new(),
         }
     }
 
@@ -299,14 +375,29 @@ impl<'a> Scan<'a> {
     /// not, the session it is left to is woken and has a slot less
     /// and a build more, and the leave is told in `left` if `first`. A
     /// session with an idle slot that would take it were its builds with
-    /// no client given up, and does not, wants it.
+    /// no client given up, and does not, wants it. Where no seat with an
+    /// idle slot admits it (Seat::admits) nor the asker, it waits. Past
+    /// AGE it keeps the limited seat serving it that has room for it
+    /// soonest (frees; a tie, the oldest), one build to a seat, which
+    /// takes later builds of this scan only as EASY's backfill (Mu'alem
+    /// and Feitelson, 2001).
     pub(super) fn keeps(&mut self, job: &Job, first: bool) -> bool {
         if self.own.is_some_and(|keys| keys.contains(&job.key)) {
             return true;
         }
         let more = self.used.expect(&job.req);
         let bytes = self.used.peak(&job.req);
-        let free = |s: &Seat| s.idle > 0 && s.room.caps.serves(&job.req.system, &job.features);
+        let secs = self.used.expected(&job.req).secs;
+        let serves = |s: &Seat| s.room.caps.serves(&job.req.system, &job.features);
+        // The largest of the seats serving it that admit by memory.
+        let serving = self.seats.iter().filter(|s| s.limited && serves(s));
+        let largest = serving.filter_map(|s| s.room.memory).max();
+        let asker = self.seats.iter().position(|s| s.asks);
+        let kept = asker.and_then(|i| self.kept.get(&i));
+        if kept.is_some_and(|k| !k.backfills(bytes, secs, self.now)) {
+            return false;
+        }
+        let free = |s: &Seat| s.idle > 0 && serves(s) && s.admits(bytes, largest);
         let sized = |s: &Seat| !free(s) || s.room.memory.is_some();
         let by_memory = self.seats.iter().all(sized);
         // With the build: milli-cores on those of its cores, or its
@@ -358,6 +449,7 @@ impl<'a> Scan<'a> {
                     bytes: s.bytes.saturating_sub(s.clientless_bytes),
                     clientless: 0,
                     clientless_bytes: 0,
+                    ends: Vec::new(),
                     ..*s
                 };
                 if i != won && order(&freed, win).is_lt() && !order(s, win).is_lt() {
@@ -367,7 +459,23 @@ impl<'a> Scan<'a> {
             }
         }
         let Some((at, seat)) = least.filter(|(_, s)| !s.asks) else {
-            return true;
+            if asker.is_none_or(|i| self.seats[i].admits(bytes, largest)) {
+                return true;
+            }
+            let aged = self.now.saturating_duration_since(job.queued_at) >= AGE;
+            if aged {
+                let fit = |m: u64| bytes <= m || Some(m) == largest;
+                let fits = |s: &Seat| s.limited && serves(s) && s.room.memory.is_some_and(fit);
+                let soonest = (self.seats.iter().enumerate())
+                    .filter(|(i, s)| fits(s) && !self.kept.contains_key(i))
+                    .map(|(i, s)| (s.frees(bytes, self.now), i))
+                    .min_by_key(|(start, i)| (start.is_none(), start.map(|s| s.0), *i));
+                if let Some((start, i)) = soonest {
+                    let (shadow, beside) = start.map_or((None, 0), |(s, b)| (Some(s), b));
+                    self.kept.insert(i, Kept { shadow, beside });
+                }
+            }
+            return false;
         };
         // What of the order put it before the asker's own seat.
         self.why = match self.seats.iter().find(|s| s.asks).filter(|s| free(s)) {
@@ -396,6 +504,7 @@ impl<'a> Scan<'a> {
         seat.idle -= 1;
         seat.builds += more;
         seat.bytes = seat.bytes.saturating_add(bytes);
+        seat.holds = true;
         seat.room.wake.notify_one();
         false
     }

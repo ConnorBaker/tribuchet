@@ -261,7 +261,7 @@ fn deadline_at(now_unix: u64, timeout: Option<Duration>, asked: u64) -> Option<u
 
 /// Whether a build has run out its time; never without a deadline.
 /// (The supervision loop asks past_deadline, which leaves out frozen
-/// time: #215 with #228.)
+/// time.)
 #[cfg(test)]
 fn ran_out(deadline_unix: Option<u64>, now_unix: u64) -> bool {
     deadline_unix.is_some_and(|d| now_unix >= d)

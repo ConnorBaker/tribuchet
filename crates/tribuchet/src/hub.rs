@@ -195,7 +195,8 @@ struct Router {
 }
 
 /// A build a session routes: its channel, and the milli-cores and
-/// the bytes it was taken to use when the session took it.
+/// the bytes it was taken to use when the session took it, and when
+/// it is expected to end (its dispatch and expected seconds).
 struct Routed {
     inlet: Inlet,
     weight: u64,
@@ -203,19 +204,24 @@ struct Routed {
     /// It was not resumed, and the session's other builds then
     /// weighed little on the worker: its run teaches the worker's speed.
     quiet: bool,
+    ends: Option<Instant>,
 }
 
 impl Router {
-    /// `cores`: the worker's, unless it held the build before.
+    /// Route a build taken to use `weight` and `bytes`, expected to run
+    /// `secs` from now. `cores`: the worker's, unless it held the build
+    /// before.
     fn register(
         &self,
         build_id: &str,
         (weight, bytes): (u64, u64),
         cores: Option<u32>,
+        secs: Option<f64>,
     ) -> Inbox {
         let (ctl_tx, ctl) = mpsc::unbounded_channel();
         let (bulk_tx, bulk) = mpsc::channel(64);
         let inlet = (ctl_tx, bulk_tx);
+        let ends = secs.map(|s| Instant::now() + Duration::from_secs_f64(s));
         let mut builds = self.builds.lock().unwrap();
         let load: u64 = builds.values().map(|b| b.weight).sum();
         let quiet = quiet(load, cores);
@@ -224,6 +230,7 @@ impl Router {
             weight,
             bytes,
             quiet,
+            ends,
         };
         builds.insert(build_id.to_string(), routed);
         Inbox { ctl, bulk }
@@ -616,7 +623,8 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
         state.ran(&register.worker_name, &job);
-        let in_rx = router.register(&job.id, (expected.milli, expected.bytes), cores);
+        let taken = (expected.milli, expected.bytes);
+        let in_rx = router.register(&job.id, taken, cores, expected.secs);
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),
