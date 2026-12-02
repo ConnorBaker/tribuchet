@@ -12,7 +12,7 @@ use crate::chunker::Recipe;
 use crate::chunkstore::Hash;
 use crate::hub::chunkcache::ChunkCache;
 use crate::hub::testlog;
-use crate::proto::OutputNar;
+use crate::proto::{OutputNar, RelayReady};
 
 type Rx = mpsc::Receiver<Result<AttachEvent, Status>>;
 type Event = attach_event::Event;
@@ -354,6 +354,41 @@ async fn a_finished_build_keeps_its_outputs_pinned_for_catch_up_pin() {
         assert!(pinned(&build.replay).await, "unpinned before CATCH_UP_PIN");
         tokio::time::sleep(2 * second).await;
         assert!(!pinned(&build.replay).await, "pinned past CATCH_UP_PIN");
+    };
+    bounded(test).await;
+}
+
+/// A producer's attach joining past the cap is not sent a RelayReady
+/// published before it joined of a run a later fresh start replaced; each
+/// one published after it joined goes as published, even one replaced
+/// before its reader got to it.
+#[tokio::test(start_paused = true)]
+async fn a_late_rejoining_client_gets_no_relay_ready_of_a_replaced_run() {
+    let test = async {
+        let ready = |t: u8, fresh| {
+            let handoff_token = vec![t; 16];
+            Event::RelayReady(RelayReady {
+                handoff_token,
+                fresh,
+            })
+        };
+        // Room for every event but the filler: 6 * 80 + 65 = 545 bytes.
+        let replay = Replay::capped(545);
+        let x = Event::Log(b"x".to_vec());
+        publish(&replay, &[Event::Log(vec![0; 200])]).await;
+        publish(&replay, &[ready(1, true), ready(2, false), x.clone()]).await;
+        publish(&replay, &[ready(3, true), ready(4, false)]).await;
+        let mut late = replay.subscribe().await;
+        publish(&replay, &[ready(5, true), ready(6, true)]).await;
+        let unread = replay.shared.inner.lock().await.subs[0].next == 1;
+        assert!(unread, "its reader ran before the fresh starts");
+        replay.finish().await;
+        let mut told = Vec::new();
+        while let Some(ev) = recv(&mut late).await {
+            told.push(ev);
+        }
+        let want: [Result<Event, Code>; 4] = [note(), x, ready(5, true), ready(6, true)].map(Ok);
+        assert_eq!(told, want, "a late rejoining client's events");
     };
     bounded(test).await;
 }
