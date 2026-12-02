@@ -23,6 +23,7 @@
 
 mod harness;
 mod syscalls;
+mod limits;
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -396,6 +397,9 @@ fn lifecycle() {
         Node::Hub,
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
+
+    // --- a client's timeout and max-silent-time are the worker's to count --
+    limits::client_limits();
 
     // --- hub restart: socket activation keeps clients connectable ---------
     succeed(Node::Hub, "systemctl restart tribuchet-hub");

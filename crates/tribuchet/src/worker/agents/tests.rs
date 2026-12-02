@@ -1,10 +1,17 @@
 use super::*;
 use std::collections::HashMap;
 use std::os::fd::IntoRawFd;
+#[cfg(target_os = "linux")]
+use std::sync::mpsc;
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 use std::{env, thread};
 
 use crate::tmpdir::pack_zstd_dir;
-use crate::worker::agent;
+use crate::worker::resume::ResumeState;
+use crate::worker::{WorkerCtx, agent, build, sandbox, unix_now};
+#[cfg(target_os = "linux")]
+use crate::worker::sandbox::at_oom_score_1000;
 
 /// A dev-mode agent: self-bound socket, same uid.
 pub(in crate::worker) fn spawn_agent(socket: &Path, state_dir: PathBuf) -> Result<()> {
@@ -165,6 +172,74 @@ fn start_waits_for_an_agent() -> Result<()> {
         assert_eq!(build.wait_exit()?.exit_code, 0);
         cleanup(&socket, build_id)
     })
+}
+
+/// A build under supervision is ended for its timeout only once the
+/// clock is past the deadline's second, never within it. The builder
+/// ends by itself, failing, should nothing end it.
+#[test]
+fn a_supervised_build_outlasts_its_deadlines_second() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, pack_path) = spawn_test_agent(dir.path()).unwrap();
+    let build_id = "00000000000000000000000000000002";
+    let req = start_request(build_id, "sleep 600; exit 3".into(), vec![]);
+    let log_w = fs::File::create(dir.path().join("build.log")).unwrap();
+    let pack = fs::File::open(&pack_path).unwrap();
+    let build = AgentBuild::start(&socket, &req, &pack, &log_w).unwrap();
+    let st = ResumeState {
+        dedupe_key: String::new(),
+        build_id: build_id.into(),
+        pid: build.pid,
+        spec: sandbox::SandboxSpec::default(),
+        deadline_unix: unix_now() + 1,
+        max_silent_secs: 0,
+        agent_socket: socket.clone(),
+    };
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+    let fin = build::supervise_agent(&ctx, &st, dir.path().into(), &socket, build);
+    assert_eq!(fin.error, "build timed out");
+    assert!(
+        unix_now() > st.deadline_unix,
+        "ended within its deadline's second"
+    );
+}
+
+/// A build does not keep its agent's OOM score: started by an agent
+/// at 1000, the builder runs at 0, and the agent is still at 1000
+/// after the start. The agent is a thread of this process, whose
+/// score is raised around the start. Where the kernel refuses 0 (a
+/// floor above 0, which only a privileged process sets), the builder
+/// must start all the same.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_does_not_keep_its_agents_oom_score() {
+    let dir = tempfile::tempdir().unwrap();
+    let (socket, pack_path) = spawn_test_agent(dir.path()).unwrap();
+    let req = start_request(
+        "00000000000000000000000000000002",
+        "read -r adj </proc/self/oom_score_adj; echo adj=$adj; \
+         [ \"$adj\" = 0 ] || ! (echo 0 >/proc/self/oom_score_adj) 2>/dev/null"
+            .into(),
+        vec![],
+    );
+    let log_path = dir.path().join("build.log");
+    let log_w = fs::File::create(&log_path).unwrap();
+    let pack = fs::File::open(&pack_path).unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        // unwrapped only once the earlier score is written back
+        let (own, build) = at_oom_score_1000(|| {
+            AgentBuild::start(&socket, &req, &pack, &log_w).map_err(|e| e.to_string())
+        });
+        let _ = tx.send((own, build.unwrap().wait_exit().unwrap().exit_code));
+    });
+    // bounds the Start reply and the exit notice together
+    let (own, code) = rx
+        .recv_timeout(Duration::from_mins(10))
+        .expect("no answer from the agent");
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert_eq!(code, 0, "the build kept its agent's score: {log}");
+    assert_eq!(own, "1000", "the agent gave up its own score");
 }
 
 /// The generated seatbelt profile, applied by a real agent: the
