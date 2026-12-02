@@ -102,7 +102,9 @@ async fn outcome_of(
     answer: fn(String) -> worker_message::Msg,
 ) -> (String, u64, u64) {
     let replay = Arc::new(Replay::default());
-    let mut client = replay.subscribe().await;
+    // A client whose own Nix cannot build it: a hub-side error fails it
+    // rather than declines it (losses.rs, hub_cannot).
+    let mut client = replay.subscribe_as(false).await;
     let mut j = job(0, replay);
     let out = format!("/nix/store/{}-out", "0".repeat(32));
     j.req.outputs = [("out".to_owned(), out.clone())].into();
