@@ -164,16 +164,7 @@ async fn session_loop(
             }
             _ = heartbeat.tick() => {
                 drop(bulk.0.try_send(WorkerMessage::default()));
-                let staging = active.values().filter(|b| b.lease.is_some()).count();
-                let room = ctx.agents.room();
-                let running = room.leases.saturating_sub(staging);
-                out_tx.send(msg(worker_message::Msg::Heartbeat(Heartbeat {
-                    running_jobs: u32::try_from(running).unwrap_or(u32::MAX),
-                    load1: loadavg1(),
-                    resumable_keys: ctx.resumable_keys(),
-                    max_jobs: u32::try_from(room.capacity).ok(),
-                    ..ctx.arbiter.frozen_by()
-                }))).await?;
+                out_tx.send(beat(active, ctx)).await?;
                 declare_capacity(active, &ready, &env).await?;
                 continue;
             }
@@ -246,6 +237,22 @@ async fn session_loop(
             }
         }
     }
+}
+
+/// The heartbeat, after each build not started says where it stands if
+/// its REPORT is due.
+fn beat(active: &mut HashMap<String, ActiveBuild>, ctx: &WorkerCtx) -> WorkerMessage {
+    active.values_mut().for_each(ActiveBuild::report_if_due);
+    let staging = active.values().filter(|b| b.lease.is_some()).count();
+    let room = ctx.agents.room();
+    let running = room.leases.saturating_sub(staging);
+    msg(worker_message::Msg::Heartbeat(Heartbeat {
+        running_jobs: u32::try_from(running).unwrap_or(u32::MAX),
+        load1: loadavg1(),
+        resumable_keys: ctx.resumable_keys(),
+        max_jobs: u32::try_from(room.capacity).ok(),
+        ..ctx.arbiter.frozen_by()
+    }))
 }
 
 /// Free slots, plus one lookahead build staged while every slot is
@@ -733,5 +740,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod report_tests;
 #[cfg(test)]
 mod wait_tests;
