@@ -8,6 +8,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
 use std::mem;
 use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
@@ -49,6 +50,10 @@ pub(in crate::hub) struct WorkerSession {
     pub(in crate::hub) worker: String,
     /// The session's channel for chunk frames and tmp dirs.
     pub(in crate::hub) bulk: chunkio::Bulk<Result<HubMessage, Status>>,
+    /// A client's queued build waits for a slot of this session.
+    pub(in crate::hub) wanted: AtomicBool,
+    /// The worker's id, keying what its heartbeats said.
+    pub(in crate::hub) worker_id: Option<u64>,
 }
 
 impl WorkerSession {
@@ -58,6 +63,8 @@ impl WorkerSession {
             known: Mutex::new(HashSet::new()),
             worker: String::new(),
             bulk,
+            wanted: AtomicBool::new(false),
+            worker_id: None,
         }
     }
 

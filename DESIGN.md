@@ -407,9 +407,10 @@ build started on it.
   stays connected but reads nothing keeps its stream while its build
   runs.
 * Cancellation is lazy: a dispatched build whose attach clients are
-  all gone is killed only after a grace period, and an abandoned
-  queued job is dropped when a worker would have picked it up, not
-  immediately.
+  all gone is killed only after a grace period, and then only once a
+  client's queued build waits for a slot of its worker or the clients
+  have been gone for five minutes; an abandoned queued job is dropped
+  when a worker would have picked it up, not immediately.
 * A build's timeout and max-silent-time count the time it runs: the
   time its cgroup was frozen (`frozen_usec` in `cgroup.stat.local`,
   Linux 6.18 or later; zero where there is no such count) is left
@@ -434,7 +435,7 @@ build started on it.
   Nix is not patched to leave them to the external builder: such a
   client counts both by the wall clock, and a frozen build writes no
   log, so its max-silent-time can end the attach during a freeze, and
-  the build is then killed after the grace period.
+  the build is then one whose clients are gone.
 * The frozen builds' memory rule is a margin, not a bound: a frozen
   build keeps what it has, and a leader that grows faster than one
   200 ms sample can still fill a capped slice.

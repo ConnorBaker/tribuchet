@@ -22,6 +22,8 @@ use crate::config::NixConfig;
 use super::strays::Run;
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
+#[path = "state/demand.rs"]
+mod demand;
 #[path = "state/inflight.rs"]
 mod inflight;
 #[path = "state/machines.rs"]
@@ -31,6 +33,7 @@ mod nixconf;
 #[path = "state/replay.rs"]
 mod replay;
 
+use demand::may_take;
 pub(super) use inflight::{Inflight, Listing};
 pub(super) use replay::{Delivery, Replay, Wait};
 
@@ -122,6 +125,9 @@ pub(super) struct HubState {
     /// worker name -> dedupe key -> the build last dispatched to that
     /// worker under the key (strays)
     pub(super) ran: StdMutex<HashMap<String, HashMap<String, Run>>>,
+    /// worker id -> its CPU arbiter's leader and the builds it holds
+    /// frozen, by key, as its last heartbeat said
+    pub(super) frozen_by: StdMutex<HashMap<u64, (String, Vec<String>)>>,
     /// Woken when worker capabilities change so waiting submissions
     /// re-check servability without polling.
     pub(super) caps_changed: Notify,
@@ -213,6 +219,7 @@ impl HubState {
             away: StdMutex::default(),
             held: StdMutex::default(),
             ran: StdMutex::default(),
+            frozen_by: StdMutex::default(),
             caps_changed: Notify::default(),
             metrics: Metrics::default(),
             nix_config,
@@ -290,19 +297,10 @@ impl HubState {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
                 let all = self.worker_caps.lock().unwrap();
-                // A key is left to a holder that may be handed the job.
-                let serves = |id, j: &Job| all.get(id).is_none_or(|c| resumes(c, j));
                 let mut scan = Scan::new(&self.rooms, &self.used, worker, held.get(&worker));
-                let elsewhere = |j: &Job| {
-                    held.iter()
-                        .any(|(id, keys)| *id != worker && keys.contains(&j.key) && serves(id, j))
-                };
-                let pos = queue.iter().position(|j| {
-                    caps.serves(&j.req.system, &j.features)
-                        && !elsewhere(j)
-                        && !(j.loss.as_ref()).is_some_and(|r| r.awaited(&all, &held))
-                        && scan.keeps(j)
-                })?;
+                let pos = queue
+                    .iter()
+                    .position(|j| may_take(caps, &held, &all, worker, j) && scan.keeps(j))?;
                 queue.remove(pos)?
             };
             // Abandoned while queued (every attach client gone): drop it

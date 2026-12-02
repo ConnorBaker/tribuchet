@@ -159,6 +159,7 @@ impl Drop for CapsGuard {
         self.state.rooms.lock().unwrap().remove(&self.id);
         wake_all(&self.state.rooms);
         self.state.held.lock().unwrap().remove(&self.id);
+        self.state.frozen_by.lock().unwrap().remove(&self.id);
         self.state.regen_nix_config();
     }
 }
@@ -409,6 +410,11 @@ async fn route_loop(
             if changed {
                 state.regen_nix_config();
             }
+            let mut frozen_by = state.frozen_by.lock().unwrap();
+            match h.leader_key.clone() {
+                Some(leader) => frozen_by.insert(worker, (leader, h.frozen_keys.clone())),
+                None => frozen_by.remove(&worker),
+            };
         }
         if matches!(m, worker_message::Msg::Heartbeat(_)) {
             cancel_strays(false);
@@ -542,6 +548,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
     let mut bulk = tokio::spawn(route_bulk(bulk_rx, router.clone(), bulk_tx.clone()));
     let mut sess = WorkerSession::new(chunkio::Bulk(bulk_tx));
     sess.worker.clone_from(&register.worker_name);
+    sess.worker_id = Some(worker_id);
     let sess = Arc::new(sess);
 
     'outer: loop {
@@ -567,6 +574,10 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
                 a.sent += 1;
                 break (job, false, *a, register.cores);
             }
+            // Took nothing: whether a client's build waits here decides
+            // if this session's builds with no client are given up.
+            sess.wanted
+                .store(state.waits(&caps, worker_id).await, Ordering::Relaxed);
             // notify_waiters() wakes only current waiters; the timeout
             // closes the race between checking the queue and awaiting.
             tokio::select! {
