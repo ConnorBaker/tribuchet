@@ -27,7 +27,7 @@ mod nixconf;
 mod replay;
 
 pub(super) use inflight::{Inflight, Listing};
-pub(super) use replay::{Replay, Wait};
+pub(super) use replay::{Delivery, Replay, Wait};
 
 type EventTx = mpsc::Sender<Result<AttachEvent, Status>>;
 

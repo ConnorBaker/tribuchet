@@ -390,7 +390,7 @@ fn a_cancel_for_an_earlier_adoption_leaves_the_result() {
 #[test]
 fn a_run_killed_for_a_cancel_is_not_adopted() {
     let state = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+    let ctx = WorkerCtx::for_test(state.path(), 1, vec![]).unwrap();
     let mut fin = finished(state.path());
     let dir = fin.dir.clone();
     ResumableBuild::insert(&ctx, "k".into(), String::new(), dir.clone(), None);
@@ -415,7 +415,7 @@ fn a_run_killed_for_a_cancel_is_not_adopted() {
 #[test]
 fn a_run_failed_otherwise_is_adopted() {
     let state = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+    let ctx = WorkerCtx::for_test(state.path(), 1, vec![]).unwrap();
     let mut fin = finished(state.path());
     (fin.exit_code, fin.error) = (1, "build timed out".into());
     ResumableBuild::insert(&ctx, "k".into(), String::new(), fin.dir.clone(), Some(fin));
@@ -426,7 +426,7 @@ fn a_run_failed_otherwise_is_adopted() {
 /// A worker running "k" for build "b" on the returned session, which the
 /// hub cancelled; with the result the run's kill will record.
 fn cancelled_run(state: &Path) -> (Arc<WorkerCtx>, Session, FinishedBuild) {
-    let ctx = WorkerCtx::for_test(state, 1, vec![]);
+    let ctx = WorkerCtx::for_test(state, 1, vec![]).unwrap();
     let mut fin = finished(state);
     ResumableBuild::insert(&ctx, "k".into(), String::new(), fin.dir.clone(), None);
     let session = assign(&ctx, "b");
