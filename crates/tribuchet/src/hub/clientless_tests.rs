@@ -311,3 +311,26 @@ async fn a_build_placed_away_for_builds_with_no_client_gives_one_up() {
     let (on_a, on_b) = given_up_for_a_build_placed_away(false).await;
     assert_eq!((on_a, on_b), (vec![], vec![]), "with no client");
 }
+
+/// A worker of two slots runs j1 and j2; j1's client leaves, and the
+/// worker's heartbeat says its CPU arbiter keeps j2, whose client stays,
+/// frozen behind j1. No build waits, yet the hub gives up j1.
+#[tokio::test(start_paused = true)]
+async fn a_clientless_leader_freezing_a_clients_build_is_given_up() {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let mut w = connect(&state, 2, &[]);
+    let (client, _) = queue(&state, "j1", "k1").await;
+    let _frozen = queue(&state, "j2", "k2").await;
+    ask(&w, 2).await;
+    assert_eq!(assigned(&mut w).await, "j1");
+    assert_eq!(assigned(&mut w).await, "j2");
+    drop(client);
+    let beat = Heartbeat {
+        frozen_keys: vec!["k2".into()],
+        leader_key: Some("k1".into()),
+        ..Default::default()
+    };
+    send(&w, worker_message::Msg::Heartbeat(beat)).await;
+    let given_up = timeout(Duration::from_mins(1), cancelled(&mut w)).await;
+    assert_eq!(given_up.ok().as_deref(), Some("j1"), "the leader was kept");
+}
