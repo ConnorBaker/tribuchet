@@ -1,5 +1,8 @@
 //! The nix.conf fragment's file, written off the runtime by its one writer.
 
+use std::path::PathBuf;
+
+use tokio::runtime::Handle;
 use tokio::sync::watch;
 
 use super::{HubState, machines};
@@ -25,10 +28,43 @@ impl HubState {
     }
 }
 
+/// The newest renderings of the fragment and the farm, written where no
+/// writer is left: a runtime that stopped dropped its writers' tasks, and
+/// it drops a blocking task unrun, so the write is made by that task's
+/// drop, on this thread, which no longer drives tasks. Where the runtime
+/// runs, the task runs and writes nothing. So a hub that stops still
+/// writes its workers' departures. No I/O under a lock, no wait.
+pub(super) fn at_stop(state: &HubState) {
+    let Some((cfg, tx)) = &state.nix_config else {
+        return;
+    };
+    if tx.receiver_count() > 0 || Handle::try_current().is_err() {
+        return;
+    }
+    let mut writes = vec![(cfg.path.clone(), tx.borrow().clone())];
+    if let (Some(path), Some((_, farm))) = (&cfg.farm_path, &state.farm) {
+        writes.push((path.clone(), farm.borrow().clone()));
+    }
+    let mut unrun = Unrun(writes);
+    drop(tokio::task::spawn_blocking(move || unrun.0.clear()));
+}
+
+/// Writes made when dropped, unless cleared first.
+struct Unrun(Vec<(PathBuf, String)>);
+
+impl Drop for Unrun {
+    fn drop(&mut self) {
+        for (path, content) in self.0.drain(..) {
+            machines::write_changed(&path, &content);
+        }
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -84,6 +120,32 @@ mod tests {
                 .unwrap()
                 .starts_with("external-builders")
         );
+    }
+
+    fn hub_with_fragment(path: &Path) -> Arc<HubState> {
+        let mut state = HubState::for_test(Duration::ZERO);
+        state.nix_config = Some(HubState::nix_config_writer(NixConfig {
+            path: path.into(),
+            attach_program: "/attach".into(),
+            oversubscribe_percent: 100,
+            max_jobs_cap: 1,
+            farm_path: None,
+        }));
+        Arc::new(state)
+    }
+
+    /// A write asked for once the runtime runs no blocking task any more,
+    /// as a worker's departure is when the hub stops, is still made.
+    #[test]
+    fn a_nix_conf_write_asked_of_a_stopped_runtime_is_still_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nix.conf");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let handle = rt.handle().clone();
+        drop(rt);
+        let _rt = handle.enter();
+        hub_with_fragment(&path).regen_nix_config();
+        assert!(fs::read_to_string(&path).is_ok_and(|c| c.starts_with("external-builders")));
     }
 
     /// An atomic write syncs its directory after the rename, so the new

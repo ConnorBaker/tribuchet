@@ -286,6 +286,7 @@ impl HubState {
             let caps = self.worker_caps.lock().unwrap();
             tx.send_replace(render_nix_config(systems, &caps, cfg));
         });
+        nixconf::at_stop(self);
     }
 }
 
