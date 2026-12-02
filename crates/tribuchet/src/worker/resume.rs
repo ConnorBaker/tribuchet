@@ -2,6 +2,8 @@
 //! agents after a worker restart.
 
 #[cfg(test)]
+mod ack_tests;
+#[cfg(test)]
 mod adopted_slot_tests;
 mod delivery;
 #[cfg(test)]

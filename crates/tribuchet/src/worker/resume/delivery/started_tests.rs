@@ -16,7 +16,7 @@ fn is_started(m: Option<&WorkerMessage>) -> bool {
 #[test]
 fn a_run_says_started() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]);
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
     let assignment = BuildAssignment {
         build_id: "b1".into(),
         ..Default::default()
