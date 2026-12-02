@@ -642,14 +642,16 @@ async fn supervise_job(
     };
     // No finished result under the build's id: the run is lost.
     let gone = matches!(err, Error::ResultGone);
+    let silent = matches!(err, Error::Silent);
     let err = chain(&err);
     // Neither a dead session nor a lost result is a build verdict:
     // requeue so this worker (by dedupe key) or another one picks it
     // up. A live session's error is the hub's own: one before the send,
     // the hub failing to prepare the assignment (an input it lacks, or
     // its daemon refused), is never the worker's loss, and fails the
-    // build at once. Either half of the session failing is its death.
-    let session_dead = router.is_closed() || out_tx.is_closed() || bulk.is_closed();
+    // build at once. Either half of the session failing is its death,
+    // as is a worker that takes nothing sent to it.
+    let session_dead = silent || router.is_closed() || out_tx.is_closed() || bulk.is_closed();
     // A session that died before the assignment was sent lost nothing
     // its worker ever had: that requeue is not counted.
     let counted = dispatched || !session_dead;
