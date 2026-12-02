@@ -4,6 +4,7 @@
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
 use std::pin::Pin;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt as _;
@@ -14,7 +15,7 @@ use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tonic::Status;
 
 use super::send;
-use super::serve::{compute_recipe, serve_need};
+use super::serve::{Served, compute_recipe, serve_need};
 use crate::chunker::parse_hashes;
 use crate::chunkio;
 use crate::chunkstore::Hash;
@@ -36,6 +37,8 @@ pub(in crate::hub) struct WorkerSession {
     sends: Semaphore,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
+    /// The name the hub knows the worker by, for log lines.
+    pub(in crate::hub) worker: String,
 }
 
 impl WorkerSession {
@@ -43,6 +46,7 @@ impl WorkerSession {
         Self {
             sends: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
+            worker: String::new(),
         }
     }
 
@@ -59,7 +63,7 @@ impl WorkerSession {
 }
 
 type Computing<'a> = Pin<Box<dyn Future<Output = Result<(Info, Recipe)>> + Send + 'a>>;
-type Serving<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+type Serving<'a> = Pin<Box<dyn Future<Output = Result<usize>> + Send + 'a>>;
 
 pub(super) struct Staging<'a> {
     state: &'a HubState,
@@ -76,7 +80,33 @@ pub(super) struct Staging<'a> {
     /// reading the worker, so neither side blocks on a full peer.
     queued: VecDeque<HashSet<Hash>>,
     serving: Option<Serving<'a>>,
+    /// Needs that named chunks and were served whole, and the chunks sent
+    /// for them, logged once, as the staging ends: a worker sends a Need
+    /// for each late manifest.
+    needs: usize,
+    chunks: usize,
+    /// How its chunks were served, logged with those.
+    served: Arc<Served>,
     first_need: bool,
+}
+
+impl Drop for Staging<'_> {
+    fn drop(&mut self) {
+        let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
+        let s = &*self.served;
+        tracing::info!(
+            id,
+            worker = self.sess.worker.as_str(),
+            needs,
+            chunks,
+            cached = s.cached.load(Relaxed),
+            repacked = s.repacked.load(Relaxed),
+            plain_bytes = s.plain_bytes.load(Relaxed),
+            wire_bytes = s.wire_bytes.load(Relaxed),
+            serve_us = s.serve_us.load(Relaxed),
+            "needs served"
+        );
+    }
 }
 
 impl<'a> Staging<'a> {
@@ -92,6 +122,9 @@ impl<'a> Staging<'a> {
             tasks: FuturesUnordered::new(),
             queued: VecDeque::new(),
             serving: None,
+            needs: 0,
+            chunks: 0,
+            served: Arc::default(),
             first_need: true,
         }
     }
@@ -164,7 +197,8 @@ impl<'a> Staging<'a> {
             }
             r = poll_opt(&mut self.serving), if self.serving.is_some() => {
                 self.serving = None;
-                r?;
+                self.chunks += r?;
+                self.needs += 1;
                 self.serve_next(out_tx);
                 Ok(())
             }
@@ -182,8 +216,10 @@ impl<'a> Staging<'a> {
         // sent before it.
         let sent = self.sent.clone();
         let out_tx = out_tx.clone();
+        let served = self.served.clone();
         self.serving = Some(Box::pin(async move {
-            serve_need(cache, job, &sent, needed, &out_tx, sess).await?;
+            let to = (sess, &*served);
+            let chunks = serve_need(cache, job, &sent, needed, &out_tx, to).await?;
             send(
                 &out_tx,
                 hub_message::Msg::Chunk(ChunkFrame {
@@ -193,6 +229,7 @@ impl<'a> Staging<'a> {
                 }),
             )
             .await
+            .map(|()| chunks)
         }));
     }
 
@@ -269,7 +306,7 @@ impl<'a> Staging<'a> {
     }
 }
 
-async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<()> {
+async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<usize> {
     match f {
         Some(f) => f.await,
         None => pending().await,
