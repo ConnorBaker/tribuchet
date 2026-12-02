@@ -343,7 +343,11 @@ fn a_late_ask_for_a_replaced_entry_sends_nothing() {
     let (first_tx, _first_rx) = mpsc::channel(8);
     let ctx = holding(dir.path(), &first_tx);
     let first = latest(&ctx);
+    // The ack removes the acked files on a runtime's blocking pool.
+    let rt = Builder::new_current_thread().build().unwrap();
+    let in_rt = rt.enter();
     ack_delivery(&ctx, KEY, "first");
+    drop(in_rt);
     let run = tempfile::tempdir().unwrap();
     let new = run.path();
     finished_run(&ctx, new, 0);

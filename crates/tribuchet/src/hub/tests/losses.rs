@@ -43,14 +43,9 @@ async fn an_assignment_never_sent_fails_no_build_at_the_cap() {
     let replay = Arc::new(Replay::default());
     let _client = replay.subscribe().await;
     let mut job = job(1, replay);
-    let mut w1 = register(&state, "w1", &[]);
-    for _ in 0..MAX_JOB_ATTEMPTS {
-        lose_session(&state, job, w1).await;
-        w1 = register(&state, "w1", &["k1"]);
-        let resumed = state.take_job_by_key(&w1.caps, w1.id).await;
-        job = resumed.expect("not handed back to its worker");
-    }
-    assert_eq!(job.attempts, MAX_JOB_ATTEMPTS);
+    // Its counted requeues used up. A lost session whose run had not
+    // started is a loss in transport, not one of them (losses::lost).
+    job.attempts = MAX_JOB_ATTEMPTS;
     never_sent(&state, job).await;
     assert!(
         state.take_job(&caps("w2"), other.id).await.is_some(),

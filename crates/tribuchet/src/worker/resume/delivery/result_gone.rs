@@ -81,7 +81,15 @@ fn a_result_stays_when_its_session_closed() {
     let fin = ctx.resumable.lock().unwrap()["k"].finished.clone().unwrap();
     let (tx, rx) = mpsc::channel(8);
     drop(rx);
-    answer_need(&ctx, Some(("k".into(), fin)), "b".into(), &HASH, (&tx, &tx));
+    // On a runtime's blocking pool, as serve_chunks runs it: send_bulk
+    // bounds its send on the runtime's clock.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let (c, held) = (ctx.clone(), Some(("k".into(), fin)));
+    let served = move || answer_need(&c, held, "b".into(), &HASH, (&tx, &tx));
+    rt.block_on(tokio::task::spawn_blocking(served)).unwrap();
     assert!(ctx.resumable.lock().unwrap().contains_key("k"), "dropped");
     assert!(dir.exists(), "its build dir is gone");
 }

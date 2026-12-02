@@ -95,7 +95,11 @@ fn held_after_a_pass(ctx: &Arc<WorkerCtx>) -> bool {
 /// chunks, or None if it sends none.
 fn answer(ctx: &Arc<WorkerCtx>) -> Option<worker_message::Msg> {
     let (tx, mut rx) = mpsc::channel(8);
-    let rt = runtime::Builder::new_current_thread().build().unwrap();
+    // Timers on: the chunks' send is bounded on the runtime's clock.
+    let rt = runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
     rt.block_on(async {
         serve_chunks(ctx, "b".into(), &[], (tx.clone(), tx));
         rx.recv().await?.msg

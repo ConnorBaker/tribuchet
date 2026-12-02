@@ -3,7 +3,7 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::{Mutex, mpsc as std_mpsc};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
@@ -320,24 +320,29 @@ async fn an_aborted_builds_result_names_its_run() {
     assert_eq!(r.run, RUN, "the aborted build's run");
 }
 
-/// A chunk request the worker cannot serve is answered with a failed
-/// result on the session's Control, not among the chunks on its
-/// Session. The test drops its senders: the channels end with the
-/// thread.
+/// A chunk request the worker cannot serve is answered ResultGone on
+/// the session's Control, not among the chunks on its Session, and the
+/// result is dropped. The test drops its senders: the channels end with
+/// the thread.
 #[tokio::test]
-async fn a_chunk_request_it_cannot_serve_fails_on_the_control() {
+async fn a_chunk_request_it_cannot_serve_is_answered_result_gone_on_the_control() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]).unwrap();
     finished(&ctx, dir.path());
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (bulk, mut bulk_rx) = mpsc::channel(64);
     serve_chunks(&ctx, "held".into(), &[9; 32], (out_tx, bulk));
-    let failed = out_rx.recv().await.and_then(|m| m.msg);
-    let Some(worker_message::Msg::Result(r)) = failed else {
-        panic!("no failure on the Control");
+    let answer = tokio::time::timeout(Duration::from_secs(10), out_rx.recv()).await;
+    let Ok(Some(WorkerMessage {
+        msg: Some(worker_message::Msg::ResultGone(gone)),
+    })) = answer
+    else {
+        panic!("answered {answer:?}");
     };
-    assert_eq!((r.build_id.as_str(), r.exit_code), ("held", 1));
-    assert!(bulk_rx.recv().await.is_none(), "sent on the Session");
+    assert_eq!(gone.build_id, "held");
+    let session = tokio::time::timeout(Duration::from_secs(10), bulk_rx.recv()).await;
+    assert_eq!(session, Ok(None), "sent on the Session");
+    assert!(!ctx.resumable.lock().unwrap().contains_key("k"), "kept");
 }
 
 /// An assignment for a build the worker does not hold gives the room
@@ -474,9 +479,7 @@ async fn the_worker_beats_on_its_session() {
 
 /// Chunks sent on a Session the hub takes nothing from, its Control
 /// alive, wait no longer than the hub's silence may last: then the
-/// serving thread gives up, says so on the Control, and the result is
-/// kept. A blocking task holds the paused clock, so the test advances it
-/// past the silence until the thread's word arrives, within 30 s.
+/// session is gone, and the result is kept for the next one.
 #[tokio::test(start_paused = true)]
 async fn a_chunk_request_waits_on_a_silent_session_no_longer_than_its_silence() {
     let dir = tempfile::tempdir().unwrap();
@@ -484,24 +487,20 @@ async fn a_chunk_request_waits_on_a_silent_session_no_longer_than_its_silence() 
     let hashes = finished(&ctx, dir.path());
     let (out_tx, mut out_rx) = mpsc::channel(64);
     // Room for the first chunk; the second waits.
-    let (bulk, _bulk_rx) = mpsc::channel(1);
+    let (bulk, bulk_rx) = mpsc::channel(1);
     serve_chunks(&ctx, "held".into(), &hashes, (out_tx, bulk));
-    // The thread's word on the Control, handed on by a thread of the test.
-    let (said, heard) = std_mpsc::channel();
-    thread::spawn(move || drop(said.send(out_rx.blocking_recv())));
-    let until = Instant::now() + Duration::from_secs(30);
-    let mut told = None;
-    while told.is_none() && Instant::now() < until {
-        tokio::time::advance(chunkio::SILENCE_TIMEOUT + Duration::from_secs(1)).await;
-        if let Ok(m) = heard.recv_timeout(Duration::from_millis(100)) {
-            told = Some(m);
-        }
+    for _ in (0..10_000).take_while(|_| bulk_rx.is_empty()) {
+        thread::sleep(Duration::from_millis(1));
     }
-    let failed = told.flatten().and_then(|m| m.msg);
-    assert!(
-        matches!(failed, Some(worker_message::Msg::Result(_))),
-        "still waiting"
-    );
+    assert!(!bulk_rx.is_empty(), "no chunk on the Session");
+    thread::sleep(Duration::from_millis(100));
+    // A blocking task holds the paused clock still unless it is advanced.
+    tokio::time::advance(chunkio::SILENCE_TIMEOUT + Duration::from_secs(1)).await;
+    for _ in (0..1000).take_while(|_| bulk_rx.sender_strong_count() > 0) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(bulk_rx.sender_strong_count(), 0, "still waiting");
+    assert!(out_rx.try_recv().is_err(), "said more than the chunks");
     let kept = ctx.resumable.lock().unwrap().contains_key("k");
     assert!(kept, "the result went");
 }

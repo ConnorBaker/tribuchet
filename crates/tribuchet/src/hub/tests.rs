@@ -342,6 +342,22 @@ async fn session(jobs: Vec<Job>, held: &[&str]) -> Session {
     }
 }
 
+/// Read `client`'s events until its build is dispatched, then drop it:
+/// the client leaves. The bound (a client's verdict, as
+/// clientless_tests) ends a form that never dispatches.
+async fn leave_once_dispatched(mut client: mpsc::Receiver<Result<AttachEvent, Status>>) {
+    let dispatched = async {
+        while let Some(Ok(AttachEvent { event })) = client.recv().await {
+            if matches!(event, Some(attach_event::Event::Dispatched(_))) {
+                return true;
+            }
+        }
+        false
+    };
+    let dispatched = tokio::time::timeout(Duration::from_mins(1), dispatched).await;
+    assert_eq!(dispatched, Ok(true), "the build was not dispatched");
+}
+
 /// Assignments the hub sends until it is quiet for `quiet`.
 async fn assignments(
     from_hub: &mut mpsc::Receiver<Result<HubMessage, Status>>,
@@ -442,11 +458,12 @@ async fn an_assignment_never_sent_is_not_counted() {
     s.to_hub.send(request_job(1, Some(0))).await.unwrap();
     let unsent = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(unsent.len(), 0, "the first build was sent");
-    // The hub waits for its daemon while the build has a client. Its
-    // client leaves; once gone CANCEL_GRACE (10 s, checked every 2 s),
-    // the build is given up unsent.
-    drop(s.clients.remove(0));
-    tokio::time::sleep(Duration::from_secs(14)).await;
+    // Dispatched, so the hub is past the abandoned-client check and
+    // waits for its daemon; the client leaves.
+    leave_once_dispatched(s.clients.remove(0)).await;
+    // Given up once the client has been gone FLOOR, the other build
+    // wanting the slot, checked every 2 s.
+    tokio::time::sleep(state::clientless::FLOOR + Duration::from_secs(6)).await;
     s.to_hub.send(request_job(1, Some(0))).await.unwrap();
     let sent = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(
@@ -527,10 +544,11 @@ async fn an_assignment_never_sent_leaves_the_others_counted() {
     let first = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(first, [format!("{:032x}", 0)], "the second build was sent");
     // Declared again before the first arrived: one of the two is on its
-    // way, the other never will be (its client leaves, and once gone
-    // CANCEL_GRACE, 10 s checked every 2 s, it is given up unsent).
-    drop(s.clients.remove(1));
-    tokio::time::sleep(Duration::from_secs(14)).await;
+    // way, the other never will be. Dispatched, it waits for the hub's
+    // daemon; its client leaves, and once gone FLOOR, the other builds
+    // wanting the slot, checked every 2 s, it is given up unsent.
+    leave_once_dispatched(s.clients.remove(1)).await;
+    tokio::time::sleep(state::clientless::FLOOR + Duration::from_secs(6)).await;
     s.to_hub.send(request_job(2, Some(0))).await.unwrap();
     let sent = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(sent, [format!("{:032x}", 2)], "one unsent, one in flight");
