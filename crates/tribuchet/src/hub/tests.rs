@@ -73,6 +73,8 @@ fn register(state: &Arc<HubState>, name: &str, held: &[&str]) -> CapsGuard {
     guard
 }
 
+mod dispatch_line;
+
 fn job(n: usize, replay: Arc<Replay>) -> Job {
     Job {
         id: format!("{n:032x}"),

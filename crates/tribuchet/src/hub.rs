@@ -30,6 +30,7 @@ use crate::proto::{
 
 mod chunkcache;
 mod metrics;
+mod naming;
 mod relay;
 #[cfg(test)]
 mod result_gone;
@@ -133,8 +134,11 @@ impl Router {
 /// What the hub may still send one worker session. The worker alone
 /// decides its capacity; the hub only takes off the assignments it sent
 /// that a declaration had not counted yet.
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Admission {
+    /// The worker's last declaration as it was sent, for the log.
+    capacity: u32,
+    assignments: Option<u64>,
     /// Left of the worker's last declaration.
     free: u32,
     /// Builds handed to this session, each sent as one assignment.
@@ -146,6 +150,8 @@ impl Admission {
     /// A worker predating `assignments` sends none and its value
     /// stands as is, as before.
     fn declare(&mut self, r: &RequestJob) {
+        self.capacity = r.capacity;
+        self.assignments = r.assignments;
         let unseen = r
             .assignments
             .map_or(0, |seen| self.sent.saturating_sub(seen));
@@ -354,14 +360,17 @@ async fn worker_loop(
     let sess = Arc::new(sess);
 
     'outer: loop {
-        let job = loop {
+        // With the build: whether the worker holds it already, and the
+        // session's admission as this build was counted.
+        let (job, resumed, admitted) = loop {
             if out_tx.is_closed() || route.is_finished() {
                 break 'outer;
             }
             // resumed builds already occupy their slot on the worker
             if let Some(job) = state.take_job_by_key(&caps, worker_id).await {
-                admission.lock().unwrap().sent += 1;
-                break job;
+                let mut a = admission.lock().unwrap();
+                a.sent += 1;
+                break (job, true, *a);
             }
             let free = admission.lock().unwrap().free;
             if free > 0
@@ -370,7 +379,7 @@ async fn worker_loop(
                 let mut a = admission.lock().unwrap();
                 a.free = a.free.saturating_sub(1);
                 a.sent += 1;
-                break job;
+                break (job, false, *a);
             }
             // notify_waiters() wakes only current waiters; the timeout
             // closes the race between checking the queue and awaiting.
@@ -383,6 +392,12 @@ async fn worker_loop(
         tracing::info!(
             id = job.id,
             worker = register.worker_name,
+            drv = naming::drv_name(&job.req).unwrap_or_default(),
+            resumed,
+            capacity = admitted.capacity,
+            assignments = admitted.assignments,
+            free = admitted.free,
+            sent = admitted.sent,
             "dispatching build"
         );
         // Tell the attach client where its build runs.
