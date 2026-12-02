@@ -7,11 +7,13 @@
 //! than the waiting builds their slots would serve, counted hub-wide;
 //! and one for each build with a client that placement left away from a
 //! worker with an idle slot, or kept from it, only for that worker's
-//! builds with no client (placement.rs Scan::keeps); and one that, as its
-//! worker's CPU arbiter's leader, keeps a build with a client frozen (the
-//! worker's heartbeat says which), whatever its run time. One task decides,
-//! every CHECK (decide); a build given up has its dispatch's token
-//! cancelled, which its supervision follows. A build a worker holds from before the hub's
+//! builds with no client (placement.rs Scan::keeps); or, for a queued
+//! build that no session has the memory for, one at a session where
+//! giving it up would let that build in (wants_memory); and one that, as
+//! its worker's CPU arbiter's leader, keeps a build with a client frozen
+//! (the worker's heartbeat says which), whatever its run time. One task
+//! decides, every CHECK (decide); a build given up has its dispatch's
+//! token cancelled, which its supervision follows. A build a worker holds from before the hub's
 //! restart that no dispatch claims is never given up.
 
 use std::mem;
@@ -163,10 +165,10 @@ impl HubState {
             let has_client = replay.has_subscribers().await;
             replay.checked(has_client, now);
         }
-        let queued = self.waiting_queued().await;
         // The builds with a client that each session's clientless builds
-        // kept from it: one build given up there for each.
-        let mut wants = Vec::new();
+        // kept from it, or keep out by memory: one build given up there for
+        // each.
+        let (queued, mut wants) = self.waiting_queued().await;
         for (s, room) in self.rooms.lock().unwrap().iter() {
             wants.extend(room.take_wants().into_values().map(|r| (*s, r)));
         }
@@ -228,13 +230,15 @@ impl HubState {
         }
     }
 
-    /// For each queued build waiting for a slot, the worker sessions
-    /// that would take it but for one (Scan::would_take: not held for its
-    /// key, and its memory admitted): those with a client, that no
-    /// session with a free slot would take, nor a worker's key holds. The
-    /// queue is not held while it asks for clients: a stalled one holds
-    /// its replay's lock for SUB_STALL, and take_job needs the queue.
-    async fn waiting_queued(&self) -> Vec<Vec<u64>> {
+    /// For each queued build with a client, the sessions that would take it
+    /// but for a slot (Scan::would_take), none with a free slot, nor a
+    /// worker's key holding it; second, for one none would take, the first
+    /// session by id where giving up clientless builds lets it in
+    /// (wants_memory). The replays are asked for clients off the queue's
+    /// lock: a stalled one holds it for SUB_STALL, and take_job needs it.
+    async fn waiting_queued(&self) -> (Vec<Vec<u64>>, Vec<(u64, Arc<Replay>)>) {
+        let open = self.open_clientless();
+        let mut wanted = Vec::new();
         let candidates: Vec<(Arc<Replay>, Vec<u64>)> = {
             let queue = self.queue.lock().await;
             let held = self.held.lock().unwrap();
@@ -242,12 +246,20 @@ impl HubState {
             let scan = Scan::all(&self.rooms, &self.used, &limits, Now::now());
             let workers = self.worker_caps.lock().unwrap();
             let rooms = self.rooms.lock().unwrap();
-            let serving = |j: &Job| -> Vec<u64> {
-                let takes = |id: u64, c: &WorkerCaps| {
-                    c.serves(&j.req.system, &j.features) && scan.would_take(j, id)
-                };
-                let serves = workers.iter().filter(|(id, c)| takes(**id, c));
-                serves.map(|(id, _)| *id).collect()
+            let mut serving = |j: &Job| -> Vec<u64> {
+                let serves = workers
+                    .iter()
+                    .filter(|(_, c)| c.serves(&j.req.system, &j.features));
+                let mut ids: Vec<u64> = serves.map(|(id, _)| *id).collect();
+                ids.sort_unstable();
+                let takes: Vec<u64> = (ids.iter().copied())
+                    .filter(|id| scan.would_take(j, *id))
+                    .collect();
+                if takes.is_empty() {
+                    let want = ids.into_iter().find(|id| scan.wants_memory(j, *id, &open));
+                    wanted.extend(want.map(|id| (id, j.replay.clone())));
+                }
+                takes
             };
             let has_free = |id: &u64| rooms.get(id).is_some_and(|r| r.has_free());
             queue
@@ -264,7 +276,7 @@ impl HubState {
                 waiting.push(serving);
             }
         }
-        waiting
+        (waiting, wanted)
     }
 }
 
