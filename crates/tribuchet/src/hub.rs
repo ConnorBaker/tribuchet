@@ -47,6 +47,9 @@ mod serve;
 #[cfg(test)]
 mod session_end_tests;
 mod state;
+#[cfg(test)]
+mod stray_tests;
+mod strays;
 mod submit;
 #[cfg(test)]
 mod testlog;
@@ -258,7 +261,21 @@ async fn route_loop(
     admission: Arc<Mutex<Admission>>,
     state: Arc<HubState>,
     worker: u64,
+    name: String,
+    out_tx: mpsc::Sender<Result<HubMessage, Status>>,
 ) {
+    // At each listing of the builds the worker holds (its registration,
+    // then each heartbeat) a run no build has wanted for over the grace is
+    // told to stop. Never waits for room: a Cancel that finds none is
+    // tried at the next listing.
+    let cancel_strays = |first| {
+        state.strays(worker, &name, first, |c| {
+            let cancel = hub_message::Msg::Cancel(c);
+            let cancel = Ok(HubMessage { msg: Some(cancel) });
+            out_tx.try_send(cancel).is_ok()
+        });
+    };
+    cancel_strays(true);
     loop {
         let m = match tokio::time::timeout(WORKER_SILENCE_TIMEOUT, in_rx.recv()).await {
             Err(_) => {
@@ -304,6 +321,9 @@ async fn route_loop(
             if changed {
                 state.regen_nix_config();
             }
+        }
+        if matches!(m, worker_message::Msg::Heartbeat(_)) {
+            cancel_strays(false);
         }
         let Some(id) = msg_build_id(&m).map(str::to_string) else {
             continue;
@@ -445,6 +465,8 @@ async fn worker_loop(
         admission.clone(),
         state.clone(),
         worker_id,
+        register.worker_name.clone(),
+        out_tx.clone(),
     ));
     let mut sess = WorkerSession::new();
     sess.worker.clone_from(&register.worker_name);
@@ -499,6 +521,7 @@ async fn worker_loop(
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
+        state.ran(&register.worker_name, &job);
         let in_rx = router.register(&job.id);
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(

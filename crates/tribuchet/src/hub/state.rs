@@ -18,6 +18,7 @@ use super::relay::{DAEMON_ANSWER, DaemonEvidence};
 use super::submit::resumes;
 use crate::config::NixConfig;
 
+use super::strays::Run;
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
 #[path = "state/inflight.rs"]
@@ -107,6 +108,9 @@ pub(super) struct HubState {
     pub(super) away: StdMutex<HashMap<u64, WorkerCaps>>,
     /// worker id -> dedupe keys it can resume
     pub(super) held: StdMutex<HashMap<u64, HashSet<String>>>,
+    /// worker name -> dedupe key -> the build last dispatched to that
+    /// worker under the key (strays)
+    pub(super) ran: StdMutex<HashMap<String, HashMap<String, Run>>>,
     /// Woken when worker capabilities change so waiting submissions
     /// re-check servability without polling.
     pub(super) caps_changed: Notify,
@@ -195,6 +199,7 @@ impl HubState {
             departed: StdMutex::default(),
             away: StdMutex::default(),
             held: StdMutex::default(),
+            ran: StdMutex::default(),
             caps_changed: Notify::default(),
             metrics: Metrics::default(),
             nix_config,
