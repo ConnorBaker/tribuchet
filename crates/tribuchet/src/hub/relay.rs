@@ -49,7 +49,8 @@ pub(super) async fn send(
     }
 }
 
-/// Drive one dispatched build to its verdict. A failed build is not an `Err`.
+/// Drive one dispatched build to its verdict. A failed build is not an
+/// `Err`; a delivered one gives what its worker measured of it.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn run_job(
     state: &HubState,
@@ -59,7 +60,7 @@ pub(super) async fn run_job(
     sess: Arc<WorkerSession>,
     mut quiet: bool,
     dispatched: &mut bool,
-) -> Result<()> {
+) -> Result<Option<BuildUsage>> {
     let req = &job.req;
     let mut staging = Staging::new(state, job, &sess);
     let inputs = staging.assignment_inputs().await?;
@@ -146,13 +147,14 @@ pub(super) async fn run_job(
                         .result(&state.used, req, res.exit_code, u, of, on);
                 }
                 if res.exit_code != 0 {
-                    return publish_worker_failure(state, out_tx, job, &res).await;
+                    publish_worker_failure(state, out_tx, job, &res).await?;
+                    return Ok(None);
                 }
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;
                 finish_relay(state, out_tx, &job.replay, job).await;
-                return Ok(());
+                return Ok(res.usage);
             }
             other => {
                 return Err(err_msg(format!(

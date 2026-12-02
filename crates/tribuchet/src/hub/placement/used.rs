@@ -11,11 +11,12 @@ use std::iter;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use super::follows::Follows;
 use super::speed::Speed;
 use crate::proto::{BuildRequest, BuildUsage};
 
 /// Runs kept per name and per prefix.
-const WINDOW: usize = 8;
+pub(super) const WINDOW: usize = 8;
 /// Runs kept per class: a wider sample, whose memory is its 90th
 /// percentile peak (not measured against another size).
 const CLASS_WINDOW: usize = 512;
@@ -137,6 +138,9 @@ struct Tables {
 pub(in crate::hub) struct Used {
     tables: Mutex<Tables>,
     speed: Mutex<Speed>,
+    /// What the runs that succeeded and were delivered taught of what
+    /// follows a build; not in the record's fold.
+    follows: Mutex<Follows>,
 }
 
 /// The derivation's name, read from an output path: Nix names it
@@ -187,6 +191,31 @@ impl Used {
         *self.speed.lock().unwrap() = folded.speed.into_inner().unwrap();
     }
 
+    /// A run that succeeded and was delivered, which `result` or `ran`
+    /// already took: what follows a build, learned from its wall time,
+    /// its outputs and inputs, and `sources`, the digest of the
+    /// content-addressed inputs it consumed. One without wall time
+    /// measured nothing.
+    pub(in crate::hub) fn follow(
+        &self,
+        req: &BuildRequest,
+        usage: &BuildUsage,
+        sources: Option<&str>,
+    ) {
+        let Some(key) = key(req).filter(|_| usage.wall_ms > 0) else {
+            return;
+        };
+        let outputs = req.outputs.values().cloned().collect();
+        let mut follows = self.follows.lock().unwrap();
+        follows.learn(&key, sources, usage.wall_ms, outputs, &req.input_paths);
+    }
+
+    /// The running time learned to follow a build of `req`'s name.
+    pub(in crate::hub) fn path(&self, req: &BuildRequest) -> Duration {
+        let follows = self.follows.lock().unwrap();
+        Duration::from_millis(key(req).map_or(0, |k| follows.below(&k)))
+    }
+
     /// How many names, by system and stem, it holds runs of.
     pub(in crate::hub) fn keys(&self) -> usize {
         self.tables.lock().unwrap().keys.len()
@@ -196,6 +225,19 @@ impl Used {
     #[cfg(test)]
     pub(in crate::hub) fn learn(&self, req: &BuildRequest, usage: &BuildUsage) {
         self.result(req, 0, usage);
+    }
+
+    /// A run that succeeded and was delivered, as the hub takes it:
+    /// `result`, then `follow` with its `sources`.
+    #[cfg(test)]
+    pub(in crate::hub) fn learned(
+        &self,
+        req: &BuildRequest,
+        usage: &BuildUsage,
+        sources: Option<&str>,
+    ) {
+        self.result(req, 0, usage);
+        self.follow(req, usage, sources);
     }
 
     /// A result of `req` with usage. A run that succeeded teaches its
@@ -318,5 +360,11 @@ impl Used {
     /// The milli-cores a build is taken to use (expected).
     pub(in crate::hub) fn expect(&self, req: &BuildRequest) -> u64 {
         self.expected(req).milli
+    }
+
+    /// The running time learned to follow a build of `req`'s name.
+    pub(in crate::hub) fn path(&self, req: &BuildRequest) -> Duration {
+        let follows = self.follows.lock().unwrap();
+        Duration::from_millis(key(req).map_or(0, |k| follows.below(&k)))
     }
 }

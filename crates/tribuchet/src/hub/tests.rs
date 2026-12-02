@@ -89,6 +89,7 @@ fn job(n: usize, replay: Arc<Replay>) -> Job {
         },
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay,
         listing: Mutex::default(),
         attempts: 0,

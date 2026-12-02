@@ -17,6 +17,7 @@ use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::metrics::Metrics;
+use super::placement::enqueue;
 use super::state::{HubState, Inflight, Job, Replay, Servability, WorkerCaps};
 use crate::proto::{
     AttachEvent, BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, attach_event,
@@ -306,12 +307,14 @@ impl AttachSvc {
                 continue;
             };
             let rx = replay.subscribe().await;
+            let path = self.state.used.path(&req);
             let job = Job {
                 id,
                 key,
                 req,
                 tmp_dir_pack,
                 features,
+                path,
                 replay,
                 listing: Mutex::new(Some(listing)),
                 attempts: 0,
@@ -320,7 +323,7 @@ impl AttachSvc {
             };
             log_queued(&job);
             Metrics::inc(&self.state.metrics.submitted);
-            self.state.queue.lock().await.push_back(job);
+            enqueue(&mut *self.state.queue.lock().await, job);
             self.state.notify.notify_waiters();
             break rx;
         };

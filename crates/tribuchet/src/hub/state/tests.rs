@@ -20,6 +20,7 @@ pub(super) fn queued(system: &str, replay: Arc<Replay>) -> Job {
         },
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay,
         listing: StdMutex::default(),
         attempts: 0,

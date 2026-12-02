@@ -52,6 +52,7 @@ mod send_wait_tests;
 mod serve;
 #[cfg(test)]
 mod session_end_tests;
+mod sources;
 mod state;
 #[cfg(test)]
 mod stray_tests;
@@ -679,7 +680,7 @@ async fn supervise_job(
     worker: (u64, String),
     admission: Arc<Mutex<Admission>>,
 ) {
-    let _running = state.metrics.running(&job.req.system);
+    let running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
     let bulk = sess.bulk.0.clone();
     let quiet = router.runs_quiet(&job.id);
@@ -692,9 +693,17 @@ async fn supervise_job(
     }
     // run_job counts the build verdict. Only session/hub-side errors
     // reach the branches below.
-    let Err(err) = res else {
-        state.finish(&job).await;
-        return;
+    let err = match res {
+        Ok(usage) => {
+            state.finish(&job).await;
+            drop(running);
+            // Settled first: the lookup waits on the daemon with no bound.
+            if let Some(u) = usage {
+                sources::learn(&state, &job.req, &u).await;
+            }
+            return;
+        }
+        Err(err) => err,
     };
     // No finished result under the build's id: the run is lost.
     let gone = matches!(err, Error::ResultGone);

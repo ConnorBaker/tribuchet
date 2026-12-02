@@ -7,8 +7,11 @@
 //! whichever they fill more. A short build goes to the slowest workers
 //! it fits on.
 
+mod follows;
+mod order;
 mod speed;
 mod used;
+pub(super) use order::enqueue;
 pub(super) use speed::quiet;
 pub(super) use used::{Expected, Used, declared, name_of};
 
