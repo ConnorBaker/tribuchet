@@ -255,13 +255,31 @@ fn an_unassigned_held_build_is_dropped_once_its_agent_answers_without_it() {
 /// A held build a session has assigned meanwhile is dropped once its
 /// agent answers without it, as one no session has: its run is lost and
 /// no result goes; the hub requeues it when the run is reported lost.
+/// The session was told only of the wait on the silent agent.
 #[test]
 fn an_assigned_held_build_is_lost_once_its_agent_answers_without_it() {
     let tmp = tempfile::tempdir().unwrap();
     let (ctx, socket, mut out_rx, tailing) = drop_assigned(tmp.path());
 
     assert_eq!(*ctx.lost.lock().unwrap(), [RUN.unwrap()], "the runs lost");
-    assert!(out_rx.try_recv().is_err(), "a result was sent");
+    let mut sent = vec![];
+    while let Ok(m) = out_rx.try_recv() {
+        sent.extend(m.msg);
+    }
+    let result = |m: &worker_message::Msg| matches!(m, worker_message::Msg::Result(_));
+    assert!(!sent.iter().any(result), "a result was sent");
+    let name = crate::worker::hostname();
+    let note = format!(
+        "tribuchet: the build agent running this build on worker {name} does not answer; waiting for it\n"
+    );
+    let told: Vec<_> = sent
+        .iter()
+        .map(|m| match m {
+            worker_message::Msg::Log(l) => Some(String::from_utf8_lossy(&l.data).into_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told, [Some(note)], "not only the waiting note sent");
     assert_eq!(ctx.agents.idle_sockets(), [socket]);
     assert_eq!(ctx.agents.room().free, 1);
     assert!(tailing.load(Ordering::Relaxed), "its log tailer runs on");
@@ -274,7 +292,7 @@ fn drop_assigned(tmp: &Path) -> (Arc<WorkerCtx>, PathBuf, Out, Arc<AtomicBool>) 
     let (ctx, socket, calls) = worker(tmp, unix_now() + 3600);
     start(&ctx);
     fs::write(tmp.join("builds/b/build.log"), "").unwrap();
-    let (out_tx, out_rx) = tokio_mpsc::channel(16);
+    let (out_tx, mut out_rx) = tokio_mpsc::channel(16);
     let a = BuildAssignment {
         build_id: "b".into(),
         dedupe_key: "k".into(),
@@ -287,6 +305,17 @@ fn drop_assigned(tmp: &Path) -> (Arc<WorkerCtx>, PathBuf, Out, Arc<AtomicBool>) 
         let map = ctx.resumable.lock().unwrap();
         map["k"].log_tail.as_ref().unwrap().done.clone()
     };
+    // The session is told of the wait (a task) while the build is held:
+    // its first message, taken off and put back for the caller to read.
+    let since = Instant::now();
+    let first = loop {
+        if let Ok(m) = out_rx.try_recv() {
+            break m;
+        }
+        assert!(since.elapsed() < BOUND, "no note 30 s after the assignment");
+        thread::sleep(Duration::from_millis(20));
+    };
+    out_tx.try_send(first).unwrap();
     let _given_up = asked(&calls);
     framing::send_error(&asked(&calls), "no such build").unwrap();
     dropped(&ctx, tmp);

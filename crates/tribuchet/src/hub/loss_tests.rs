@@ -559,8 +559,8 @@ fn heartbeat(keys: &[&str]) -> WorkerMessage {
 /// on a session that lives on, until a heartbeat leaves its key out, its
 /// client gone and the build `cancelled` before that or not: its genuine
 /// losses and losses in transport once requeued, and once taken fresh by
-/// w1 back on a new session.
-async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
+/// worker `taker` (w1 back on a new session, or another).
+async fn unlisted(finished: bool, cancelled: bool, taker: &str) -> [(u32, u32); 2] {
     let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
     let w1 = register(&state, "w1", &["k1"]);
     let replay = Arc::new(Replay::default());
@@ -631,9 +631,13 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
     assert_eq!(requeued(), 1, "not requeued (cancelled: {cancelled})");
     let queue = state.queue.lock().await;
     let lost = queue.front().map(|j| (j.attempts, j.transport_losses));
+    // Waited for no longer: its grace is over at once.
+    let loss = queue.front().and_then(|j| j.loss.as_ref());
+    let waited = |l: &losses::Loss| l.awaited(&HashMap::new(), &HashMap::new());
+    assert!(loss.is_some_and(|l| !waited(l)), "waited for (cancelled: {cancelled})");
     drop(queue);
     let _client = replay.subscribe().await;
-    let back = register(&state, "w1", &[]);
+    let back = register(&state, taker, &[]);
     let taken = take(&state, &back, false).await.expect("not taken");
     let after = (taken.attempts, taken.transport_losses);
     [lost.expect("not queued"), after]
@@ -645,10 +649,12 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
 /// so ended is a genuine loss, a finished one's result lost in transport,
 /// each counted once. Before a heartbeat after the Resumed, and while
 /// heartbeats list it, taken by key again or not, nothing changes. A
-/// build cancelled when its client left is requeued too.
+/// build cancelled when its client left is requeued too. It is waited for
+/// no longer, so another worker takes it fresh as well.
 #[tokio::test(start_paused = true)]
 async fn a_resumed_build_its_worker_stops_listing_is_requeued() {
-    assert_eq!(unlisted(false, false).await, [(1, 0); 2], "unfinished run");
-    assert_eq!(unlisted(true, false).await, [(0, 1); 2], "finished run");
-    assert_eq!(unlisted(false, true).await, [(1, 0); 2], "cancelled");
+    assert_eq!(unlisted(false, false, "w1").await, [(1, 0); 2], "unfinished run");
+    assert_eq!(unlisted(true, false, "w1").await, [(0, 1); 2], "finished run");
+    assert_eq!(unlisted(false, true, "w1").await, [(1, 0); 2], "cancelled");
+    assert_eq!(unlisted(false, false, "w2").await, [(1, 0); 2], "taken by w2");
 }
