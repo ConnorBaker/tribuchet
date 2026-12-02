@@ -14,7 +14,10 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+use super::producer;
 use super::state::{HubState, Job, WorkerCaps};
+// give_up and cannot live in hub.rs; producer.rs reaches cannot here.
+pub(super) use super::cannot;
 use super::{count, give_up};
 
 /// How far the build's run is known to have got, across dispatches.
@@ -123,6 +126,10 @@ pub(super) async fn lost(
     // Its worker says it no longer has the started run: it ended, a
     // genuine loss.
     let ended = gone && run == Run::Started;
+    if ended {
+        // A relayed producer's run ended: settled here, no fresh run.
+        job = producer::lost_relayed(state, job, "gone").await?;
+    }
     // A run started here may go on, or ended without an outcome: the
     // next dispatch settles which. A finished run's dropped result is a
     // loss in transport: its run had an outcome, which the farm lost.

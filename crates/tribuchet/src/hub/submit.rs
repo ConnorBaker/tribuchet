@@ -110,9 +110,9 @@ async fn read_submission(
     }
 }
 
-/// Hash of the whole request but its client's limits, canLocal and name,
-/// plus the tmp dir pack. prost maps are BTreeMaps, so the encoding is
-/// deterministic.
+/// Hash of the whole request but its client's limits, canLocal, name and
+/// a producer's relay_started, plus the tmp dir pack. prost maps are
+/// BTreeMaps, so the encoding is deterministic.
 pub(super) fn dedupe_key(req: &BuildRequest, tmp_dir_pack: &[u8]) -> String {
     // The build, not its client's limits: a client asking other limits joins
     // the build in flight, which keeps those of the request that dispatched
@@ -125,6 +125,7 @@ pub(super) fn dedupe_key(req: &BuildRequest, tmp_dir_pack: &[u8]) -> String {
         max_silent_secs: 0,
         can_local: None,
         client: None,
+        relay_started: false,
         ..req.clone()
     };
     let mut h = Sha256::new();
@@ -296,13 +297,18 @@ impl AttachSvc {
         if producer::is_request(&req) && req.attach_id.is_empty() {
             return Err(Status::failed_precondition(producer::NO_ATTACH_ID));
         }
+        if req.relay_started && !producer::is_request(&req) {
+            return Err(Status::invalid_argument(producer::NOT_RELAYED));
+        }
         let tmp_dir_pack = Arc::new(tmp_dir_pack);
         let key = dedupe_key(&req, &tmp_dir_pack);
         let relayed = inbound.filter(|_| producer::is_request(&req));
         let key_for_reader = key.clone();
         // Unsaid (a Nix or attach predating canLocal): the rule before it,
-        // any build without network.
-        let can_local = req.can_local.unwrap_or(!req.fixed_output);
+        // any build without network; a producer's only until its run
+        // reached the client, as a resubmission says.
+        let can_local = producer::can_local(&req, req.relay_started);
+        let reached = req.relay_started;
 
         let features = job_features(&req);
         let declined = self.await_capable_worker((&key, &req.system), &features, can_local);
@@ -329,6 +335,9 @@ impl AttachSvc {
                 .get(&key)
                 .cloned();
             if let Some(replay) = existing {
+                // Its relay_started is this build's already: only the
+                // attach that listed it joins it, and says so only after
+                // this hub acknowledged its RelayStarted.
                 let sys = (req.system.as_str(), features.as_slice());
                 let client = || self.state.shadow.submit(&key, sys, can_local);
                 if let Some((rx, client)) = replay.join(can_local, owner.clone(), client).await {
@@ -342,6 +351,11 @@ impl AttachSvc {
             }
             let id = new_id();
             let replay = Arc::new(Replay::new(id.clone()));
+            // A resubmission after a hub restart carries what the hub
+            // before acknowledged, before any take can see it.
+            if reached {
+                replay.relay_started();
+            }
             // A different request claiming an in-flight scratch path
             // would race the other client's unpack at the same dest, so
             // wait for it to finish (e.g. an abandoned earlier attempt).

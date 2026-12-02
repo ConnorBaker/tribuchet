@@ -707,6 +707,16 @@ fn count(job: &mut Job, transport: bool) -> Result<(), String> {
 /// build kept for them (Some) to run again; at its next loss past a cap,
 /// or when the hub cannot carry it, they fail with `why`.
 async fn give_up(state: &HubState, job: Job, why: String, lost: bool) -> Option<Job> {
+    cannot(state, job, (lost, true), why).await
+}
+
+/// `give_up`, declining no client unless `local`.
+async fn cannot(
+    state: &HubState,
+    job: Job,
+    (lost, local): (bool, bool),
+    why: String,
+) -> Option<Job> {
     // The answer is decided at one instant: a client that comes after
     // starts a build of its own (Replay::decide). The shadow hears it then.
     let point = if lost { "loss cap" } else { "hub cannot" };
@@ -717,7 +727,7 @@ async fn give_up(state: &HubState, job: Job, why: String, lost: bool) -> Option<
             state.shadow.cannot(&job, point, waiting);
         }
     };
-    if job.req.fixed_output {
+    if job.req.fixed_output || !local {
         job.replay.decide(Vec::new(), false, false, decided).await;
     } else {
         let keep = lost && first_past_a_cap(&job);
@@ -825,6 +835,12 @@ async fn supervise_job(
     // session died, though the session lives on.
     let gone = matches!(err, Error::ResultGone | Error::Unlisted);
     let silent = matches!(err, Error::Silent);
+    if matches!(err, Error::Relayed) {
+        // A fresh run of a relayed producer: stopped before it staged.
+        let _ = cancel(&out_tx, &job).await;
+        let _ = producer::lost_relayed(&state, job, "staged afresh").await;
+        return;
+    }
     let err = chain(&err);
     // Neither a dead session nor a lost result (a transport loss) is a
     // build verdict: requeue so this worker (by dedupe key) or another
@@ -856,18 +872,25 @@ async fn supervise_job(
     let (why, lost) = (err, false);
     // The session may still be up and hold a half-staged or running
     // build for this id. Cancel frees that slot.
-    let _ = send(
-        &out_tx,
+    let _ = cancel(&out_tx, &job).await;
+    if let Some(job) = give_up(&state, job, why, lost).await {
+        Metrics::inc(&state.metrics.requeued);
+        state.requeue(job).await;
+    }
+}
+
+/// Tell the worker to cancel `job`; Err if its session is gone. A worker
+/// that does not hold the build ignores it (worker/session.rs,
+/// handle_cancel).
+async fn cancel(out_tx: &mpsc::Sender<Result<HubMessage, Status>>, job: &Job) -> Result<()> {
+    send(
+        out_tx,
         hub_message::Msg::Cancel(CancelBuild {
             build_id: job.id.clone(),
             dedupe_key: job.key.clone(),
         }),
     )
-    .await;
-    if let Some(job) = give_up(&state, job, why, lost).await {
-        Metrics::inc(&state.metrics.requeued);
-        state.requeue(job).await;
-    }
+    .await
 }
 
 #[cfg(test)]

@@ -93,6 +93,7 @@ async fn run_async(build: BuildJson, socket: PathBuf) -> Result<i32> {
         can_local,
         attach_id: Vec::new(),
         client: client::named(build.client),
+        relay_started: false,
     };
     // Packed once and resent verbatim on every reconnect attempt.
     // Nix places everything the builder consumes in topTmpDir/build.

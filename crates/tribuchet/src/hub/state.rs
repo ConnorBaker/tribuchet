@@ -14,6 +14,7 @@ use super::losses::Loss;
 use super::lost::{Lost, Residence};
 use super::metrics::Metrics;
 use super::placement::{Rooms, Scan, Used, enqueue};
+use super::producer;
 use super::record::Record;
 use super::relay::{DAEMON_ANSWER, DaemonEvidence};
 use super::runs::Runs;
@@ -385,6 +386,12 @@ impl HubState {
             // Abandoned while queued (every attach client gone): drop it
             // here, at the moment it would have occupied a build slot.
             if job.replay.has_subscribers().await {
+                // A fresh take of a relayed producer: no fresh run.
+                let Some(job) = producer::lost_relayed(self, job, "taken afresh").await else {
+                    // Its key's hold ends with the take (Router::register).
+                    self.taking(worker, None);
+                    continue;
+                };
                 return Some(job);
             }
             self.taking(worker, None);
