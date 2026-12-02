@@ -58,18 +58,13 @@ async fn an_assignment_never_sent_fails_no_build_at_the_cap() {
     );
 }
 
-/// A build the hub cannot prepare for a live session (its daemon does
-/// not answer) is the hub's own failure, no loss of the worker's: it
+/// A build the hub cannot prepare for a live session (its daemon lacks
+/// an input) is the hub's own failure, no loss of the worker's: it
 /// fails at once, neither counted nor requeued.
 #[tokio::test]
 async fn an_assignment_the_hub_cannot_prepare_fails_the_build_at_once() {
     let dir = tempfile::tempdir().unwrap();
-    let mut state = HubState::for_test(Duration::from_secs(30));
-    state.daemon_pool = harmonia_store_remote::ConnectionPool::new(
-        dir.path().join("no-daemon.sock"),
-        harmonia_store_remote::PoolConfig::default(),
-    );
-    let state = Arc::new(state);
+    let state = Arc::new(hub_with(dir.path(), Daemon::Lacks, 1));
     let input = "/nix/store/00000000000000000000000000000000-input".to_owned();
     state
         .chunks
@@ -85,7 +80,9 @@ async fn an_assignment_the_hub_cannot_prepare_fails_the_build_at_once() {
     let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
     let session = (live.id, live.caps.name.clone());
     let (worker, adm) = ((session.0, session.1, false), Arc::default());
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
+    let supervised = supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm);
+    let supervised = tokio::time::timeout(Duration::from_mins(1), supervised).await;
+    supervised.expect("the lack of an input did not end the preparation");
     let requeued = state.take_job(&caps("w2"), live.id).await;
     assert!(requeued.is_none(), "requeued after the hub's own failure");
     let ev = client.recv().await.unwrap().unwrap().event;

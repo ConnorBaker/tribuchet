@@ -11,6 +11,7 @@ use state::Replay;
 
 use crate::config::NixConfig;
 use crate::hub::link::one_stream;
+use crate::hub::relay::daemon::fake::{Daemon, hub_with};
 use crate::proto::{AttachEvent, BuildRequest, BuildResult, Heartbeat, Resumed, SystemCaps};
 use crate::worker::heartbeat_after_a_drop;
 
@@ -218,18 +219,13 @@ async fn a_dead_session_still_registered_is_not_its_worker_back() {
     assert!(state.take_job(&caps("w2"), other.id).await.is_none());
 }
 
-/// A build whose assignment was never sent (the hub's daemon did not
-/// answer while it prepared the inputs) is no loss of that worker's:
+/// A build whose assignment was never sent (the hub's daemon lacks an
+/// input the hub looked up to prepare it) is no loss of that worker's:
 /// it is not kept for it, though its session died.
 #[tokio::test]
 async fn an_assignment_never_sent_is_kept_for_no_worker() {
     let dir = tempfile::tempdir().unwrap();
-    let mut state = HubState::for_test(Duration::from_secs(30));
-    state.daemon_pool = harmonia_store_remote::ConnectionPool::new(
-        dir.path().join("no-daemon.sock"),
-        harmonia_store_remote::PoolConfig::default(),
-    );
-    let state = Arc::new(state);
+    let state = Arc::new(hub_with(dir.path(), Daemon::Lacks, 1));
     let input = "/nix/store/00000000000000000000000000000000-input".to_owned();
     state
         .chunks
@@ -239,7 +235,9 @@ async fn an_assignment_never_sent_is_kept_for_no_worker() {
     let _client = replay.subscribe().await;
     let mut j = job(1, replay);
     j.req.input_paths = vec![input];
-    lose_session(&state, j, register(&state, "w1", &[])).await;
+    let lost = lose_session(&state, j, register(&state, "w1", &[]));
+    let lost = tokio::time::timeout(Duration::from_mins(1), lost).await;
+    lost.expect("the lack of an input did not end the preparation");
     assert!(
         state.take_job(&caps("w2"), other.id).await.is_some(),
         "kept for a worker that never got the assignment"

@@ -145,11 +145,7 @@ async fn requeues(
         };
         state.held.lock().unwrap().insert(worker.id, keys);
         let Some(requeued) = take(&state, &worker, by_key).await else {
-            let mut told = None;
-            while let Ok(Ok(e)) = client.try_recv() {
-                told = e.event;
-            }
-            return (n, told);
+            return (n, so_far(&mut client).await.pop());
         };
         job = requeued;
     }
@@ -169,6 +165,25 @@ fn resumed(finished: bool) -> worker_message::Msg {
         finished,
         run: None,
     })
+}
+
+/// What `client` was told so far: its reader (Replay's) sends the events
+/// while the test yields to it, until a yield brings none. The events are
+/// finite, so the loop ends.
+async fn so_far(
+    client: &mut mpsc::Receiver<Result<crate::proto::AttachEvent, Status>>,
+) -> Vec<attach_event::Event> {
+    let mut told = Vec::new();
+    loop {
+        tokio::task::yield_now().await;
+        let before = told.len();
+        while let Ok(Ok(e)) = client.try_recv() {
+            told.extend(e.event);
+        }
+        if told.len() == before {
+            return told;
+        }
+    }
 }
 
 fn failed(told: Option<&attach_event::Event>) -> bool {
@@ -217,11 +232,7 @@ async fn lose_at_the_cap(state: &Arc<HubState>, mut job: Job) -> Vec<attach_even
     let mut client = job.replay.subscribe().await;
     job.transport_losses = MAX_TRANSPORT_LOSSES;
     lose(state, job, None).await;
-    let mut told = Vec::new();
-    while let Ok(Ok(e)) = client.try_recv() {
-        told.extend(e.event);
-    }
-    told
+    so_far(&mut client).await
 }
 
 /// A decline says why, hands the build back and ends its clients'
@@ -239,7 +250,7 @@ async fn a_decline_says_why_and_ends_the_build() {
     );
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
     assert_eq!(told, [attach_event::Event::Log(why.into_bytes()), declined]);
-    while let Ok(Ok(_)) = client.try_recv() {}
+    so_far(&mut client).await;
     let ended = client.try_recv();
     let closed = matches!(ended, Err(mpsc::error::TryRecvError::Disconnected));
     assert!(closed, "the stream stayed open");
@@ -295,10 +306,7 @@ async fn an_error_on_a_live_session_declines_the_build() {
     let worker = (0, "w1".to_owned(), false);
     let adm = Arc::default();
     supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
-    let mut told = Vec::new();
-    while let Ok(Ok(e)) = client.try_recv() {
-        told.extend(e.event);
-    }
+    let told = so_far(&mut client).await;
     let restart = attach_event::Event::OutputRestart(out);
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
     let ends = [told.first(), told.last()];
@@ -437,10 +445,7 @@ async fn after_losses(lost: &[(Take, Said)], last: Take) -> Result<(u32, u32, bo
     if let Some((job, _)) = taken(&state, last).await {
         return Ok((job.attempts, job.transport_losses, job.loss.is_some()));
     }
-    let mut told = None;
-    while let Ok(Ok(e)) = client.try_recv() {
-        told = e.event;
-    }
+    let told = so_far(&mut client).await.pop();
     Err(format!("{told:?}"))
 }
 

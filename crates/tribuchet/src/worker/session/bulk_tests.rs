@@ -238,8 +238,7 @@ async fn a_resumed_builds_log_and_result_take_the_control() {
 /// The run each staged build is.
 const RUN: Option<RunId> = Some(RunId { epoch: 1, seq: 1 });
 
-/// A build staged for its launch; with no agent to run it, its thread
-/// reports a failure at once.
+/// A build staged for its launch, under its id as its key.
 fn staged(ctx: &Arc<WorkerCtx>, id: &str) -> ActiveBuild {
     let a = BuildAssignment {
         build_id: id.into(),
@@ -251,12 +250,15 @@ fn staged(ctx: &Arc<WorkerCtx>, id: &str) -> ActiveBuild {
 }
 
 /// The result of a build the loop launched takes the session's Control,
-/// as its logs do, from both places that launch one. The test reads both
+/// as its logs do, from both places that launch one. Each build ends at
+/// once: its agent is down and its key is cancelled. The test reads both
 /// channels until both results have come.
 #[tokio::test]
 async fn a_launched_builds_result_takes_the_control() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(dir.path(), 2, vec![]).unwrap();
+    let down = ["a", "b"].map(|a| dir.path().join(format!("{a}.sock")));
+    let ctx = WorkerCtx::for_test(dir.path(), 2, down.to_vec()).unwrap();
+    ctx.cancelled.lock().unwrap().extend(["staged".into(), "granted".into()]);
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (_bulk, mut bulk_rx) = mpsc::channel(64);
     let env = LaunchEnv {
@@ -275,7 +277,9 @@ async fn a_launched_builds_result_takes_the_control() {
     ready.push_back("granted".to_string());
     grant_slots(&mut active, &mut ready, &env);
 
-    let (mut on_control, on_bulk) = sent_by_builds(&mut out_rx, &mut bulk_rx, 2).await;
+    let sent = sent_by_builds(&mut out_rx, &mut bulk_rx, 2);
+    let sent = tokio::time::timeout(Duration::from_mins(1), sent).await;
+    let (mut on_control, on_bulk) = sent.expect("both results within a minute");
     on_control.sort_unstable();
     let both = vec![
         "result of granted".to_string(),
