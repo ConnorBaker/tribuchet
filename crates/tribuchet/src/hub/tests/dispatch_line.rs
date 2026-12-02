@@ -43,6 +43,7 @@ async fn the_dispatch_line_names_the_build_and_the_declaration() {
     carries(&line, &[r#"drv="hello-2.12""#, "resumed=false"]);
     carries(&line, &declared);
     no_out_path(&line);
+    assert!(!line.contains("features="), "{line}");
 }
 
 /// A build the worker holds already goes to it by its key, whatever it
@@ -56,6 +57,20 @@ async fn the_dispatch_line_says_that_the_worker_holds_the_build() {
     let line = testlog::line("dispatching build");
     carries(&line, &["resumed=true", "capacity=0", "free=0", "sent=1"]);
     assert!(!line.contains("assignments="), "{line}");
+}
+
+/// The line lists the system features a build requires, sorted, each
+/// once. The fixture's worker offers none: the build goes to it by its
+/// key.
+#[tokio::test(start_paused = true)]
+async fn the_dispatch_line_lists_the_required_features() {
+    testlog::capture();
+    let mut builds = queued(1);
+    builds[0].features = ["kvm", "big-parallel", "kvm"].map(str::to_owned).into();
+    let mut s = session(builds, &["k0"]).await;
+    assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 1);
+    let line = testlog::line("dispatching build");
+    carries(&line, &[r#"features="big-parallel,kvm""#]);
 }
 
 /// The line of a build as it is queued names its derivation too:

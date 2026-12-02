@@ -571,6 +571,10 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
                 _ = &mut bulk => break 'outer,
             }
         };
+        // Sorted and each once, so that one set of features reads one way.
+        let mut features: Vec<&str> = job.features.iter().map(String::as_str).collect();
+        features.sort_unstable();
+        features.dedup();
         // Its worker's factor, 1 if never compared, and its seconds there.
         let speed = state.used.speed(&register.worker_name).unwrap_or(1.0);
         let secs_on = state.used.secs(&job.req).map(|unit| unit / speed);
@@ -584,6 +588,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             assignments = admitted.assignments,
             free = admitted.free,
             sent = admitted.sent,
+            features = (!features.is_empty()).then(|| features.join(",")),
             speed = round3(speed),
             expect_secs_on = secs_on.map(round3),
             "dispatching build"
