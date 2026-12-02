@@ -16,7 +16,7 @@ use tonic::Status;
 
 use super::daemon::DaemonWait;
 use super::send;
-use super::serve::{Served, compute_recipe, serve_need};
+use super::serve::{Served, Waits, compute_recipe, serve_need};
 use crate::chunker::parse_hashes;
 use crate::chunkio;
 use crate::chunkstore::Hash;
@@ -67,7 +67,7 @@ impl WorkerSession {
 }
 
 type Computing<'a> = Pin<Box<dyn Future<Output = Result<(Info, Recipe)>> + Send + 'a>>;
-type Serving<'a> = Pin<Box<dyn Future<Output = Result<usize>> + Send + 'a>>;
+type Serving<'a> = Pin<Box<dyn Future<Output = Result<(usize, Waits)>> + Send + 'a>>;
 
 pub(super) struct Staging<'a> {
     state: &'a HubState,
@@ -84,13 +84,14 @@ pub(super) struct Staging<'a> {
     /// reading the worker, so neither side blocks on a full peer.
     queued: VecDeque<HashSet<Hash>>,
     serving: Option<Serving<'a>>,
-    /// Needs that named chunks and were served whole, and the chunks sent
-    /// for them, logged once, as the staging ends: a worker sends a Need
-    /// for each late manifest.
+    /// Needs that named chunks and were served whole, the chunks sent
+    /// for them and what those chunks' frames waited for, logged once,
+    /// as the staging ends: a worker sends a Need for each late manifest.
     needs: usize,
     chunks: usize,
     /// How its chunks were served, logged with those.
     served: Arc<Served>,
+    waits: Waits,
     first_need: bool,
 }
 
@@ -98,6 +99,8 @@ impl Drop for Staging<'_> {
     fn drop(&mut self) {
         let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
         let s = &*self.served;
+        let permit_ms = u64::try_from(self.waits.permit.as_millis()).unwrap_or(u64::MAX);
+        let stream_ms = u64::try_from(self.waits.stream.as_millis()).unwrap_or(u64::MAX);
         tracing::info!(
             id,
             worker = self.sess.worker.as_str(),
@@ -108,6 +111,8 @@ impl Drop for Staging<'_> {
             plain_bytes = s.plain_bytes.load(Relaxed),
             wire_bytes = s.wire_bytes.load(Relaxed),
             serve_us = s.serve_us.load(Relaxed),
+            permit_ms,
+            stream_ms,
             "needs served"
         );
     }
@@ -129,6 +134,7 @@ impl<'a> Staging<'a> {
             needs: 0,
             chunks: 0,
             served: Arc::default(),
+            waits: Waits::default(),
             first_need: true,
         }
     }
@@ -201,8 +207,11 @@ impl<'a> Staging<'a> {
             }
             r = poll_opt(&mut self.serving), if self.serving.is_some() => {
                 self.serving = None;
-                self.chunks += r?;
+                let (chunks, waits) = r?;
+                self.chunks += chunks;
                 self.needs += 1;
+                self.waits.permit += waits.permit;
+                self.waits.stream += waits.stream;
                 self.serve_next(out_tx);
                 Ok(())
             }
@@ -223,7 +232,7 @@ impl<'a> Staging<'a> {
         let served = self.served.clone();
         self.serving = Some(Box::pin(async move {
             let to = (sess, &*served);
-            let chunks = serve_need(cache, job, &sent, needed, &out_tx, to).await?;
+            let out = serve_need(cache, job, &sent, needed, &out_tx, to).await?;
             send(
                 &out_tx,
                 hub_message::Msg::Chunk(ChunkFrame {
@@ -233,7 +242,7 @@ impl<'a> Staging<'a> {
                 }),
             )
             .await
-            .map(|()| chunks)
+            .map(|()| out)
         }));
     }
 
@@ -310,7 +319,7 @@ impl<'a> Staging<'a> {
     }
 }
 
-async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<usize> {
+async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<(usize, Waits)> {
     match f {
         Some(f) => f.await,
         None => pending().await,
