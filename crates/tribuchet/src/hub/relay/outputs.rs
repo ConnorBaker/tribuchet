@@ -264,6 +264,7 @@ mod tests {
             listing: StdMutex::default(),
             attempts: 0,
             queued_at: Instant::now(),
+            loss: None,
         };
         let data = b"an output chunk".to_vec();
         let hash: Hash = *blake3::hash(&data).as_bytes();
@@ -271,7 +272,9 @@ mod tests {
         let out = "/nix/store/00000000000000000000000000000000-out".to_string();
         let announced = Announced::new(out, &[hash, hash].concat(), &[size, size]).unwrap();
         let (out_tx, mut out_rx) = mpsc::channel(8);
-        let (in_tx, mut in_rx) = mpsc::channel(8);
+        let (in_tx, bulk) = mpsc::channel(8);
+        let ctl = mpsc::unbounded_channel().1;
+        let mut in_rx = Inbox { ctl, bulk };
         for (zstd, eof) in [(compress(&data, 3).unwrap(), false), (Vec::new(), true)] {
             let c = ChunkFrame {
                 build_id: "b1".into(),

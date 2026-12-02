@@ -23,6 +23,16 @@ pub(super) type Half = (
     mpsc::Receiver<WorkerMessage>,
 );
 
+/// The Session of a test written for one stream: the hub's bulk goes
+/// to `out_tx` with its control, and the worker's half stays open and
+/// sends nothing (integration's tests/slow_link.rs:101 form).
+#[cfg(test)]
+pub(super) fn one_stream(out_tx: mpsc::Sender<Result<HubMessage, Status>>) -> Half {
+    let (to_hub, bulk_rx) = mpsc::channel(1);
+    std::mem::forget(to_hub);
+    (out_tx, bulk_rx)
+}
+
 /// A Session's streams, handed to its Control.
 type Bulk = (
     mpsc::Sender<Result<HubMessage, Status>>,

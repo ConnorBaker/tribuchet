@@ -417,6 +417,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::hub::link::one_stream;
     use crate::hub::relay::msg_name;
     use crate::hub::state::{Job, Replay, WorkerCaps};
     use crate::hub::worker_loop;
@@ -512,7 +513,8 @@ mod tests {
         drop(to_hub);
         let register = Register::default();
         let first = Msg::Register(register.clone());
-        worker_loop(state.clone(), register, out_tx, in_rx).await;
+        let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+        worker_loop(state.clone(), register, ctl, bulk).await;
         let out = render(&state).await;
         let line = "tribuchet_worker_messages_total{type=\"Register\"} 1";
         assert!(out.lines().any(|x| x == line), "{out}");
@@ -527,7 +529,8 @@ mod tests {
         let state = Arc::new(HubState::for_test(Duration::ZERO));
         let (out_tx, _from_hub) = tokio::sync::mpsc::channel(1);
         let (to_hub, in_rx) = tokio::sync::mpsc::channel(1);
-        let session = worker_loop(state.clone(), Register::default(), out_tx, in_rx);
+        let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+        let session = worker_loop(state.clone(), Register::default(), ctl, bulk);
         let session = tokio::spawn(session);
         let has = |out: &str, line: &str| out.lines().any(|x| x == line);
         let mut out = render(&state).await;

@@ -37,7 +37,7 @@ async fn a_build_whose_clients_left_is_cancelled_once_the_grace_has_run() {
     let (out_tx, mut out_rx) = mpsc::channel(64);
     // Held open: the worker's session lives for the whole test.
     let (_in_tx, in_rx) = mpsc::channel(1);
-    let sess = Arc::new(WorkerSession::new());
+    let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
     tokio::spawn(async move {
         let _ = run_job(&state, &job, &out_tx, in_rx, sess, false, &mut false).await;
     });

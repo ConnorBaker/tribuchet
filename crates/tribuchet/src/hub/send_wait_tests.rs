@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
+use super::link::one_stream;
 use super::relay::{WorkerSession, run_job, send};
 use super::state::{HubState, Job, Replay};
 use super::{WORKER_SILENCE_TIMEOUT, worker_loop};
@@ -67,7 +68,8 @@ async fn a_build_waiting_for_room_is_settled_when_its_silent_session_ends() {
         resumable_keys: vec![],
         max_jobs: 1,
     };
-    let session = tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    let session = tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
 
     // Each bound only fails a form that would hang.
     let bound = WORKER_SILENCE_TIMEOUT;
@@ -102,7 +104,7 @@ async fn an_assignment_that_has_room_is_sent_though_its_session_ended() {
         let (out_tx, mut out_rx) = mpsc::channel(64);
         let (in_tx, in_rx) = mpsc::channel(1);
         drop(in_tx);
-        let sess = Arc::new(WorkerSession::new());
+        let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
         let res = run_job(&state, &job, &out_tx, in_rx, sess, false, &mut false).await;
         assert!(res.is_err(), "round {round}: the session had ended");
         let sent = out_rx.try_recv().ok().and_then(Result::ok);

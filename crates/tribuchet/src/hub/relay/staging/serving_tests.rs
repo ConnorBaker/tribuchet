@@ -11,6 +11,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, tim
 
 use super::tests::{info, test_job};
 use super::*;
+use crate::hub::link::one_stream;
 use crate::hub::{testlog, worker_loop};
 use crate::proto::{BuildResult, Register, WorkerMessage, worker_message};
 
@@ -298,7 +299,8 @@ async fn the_needs_served_line_names_the_sessions_worker() {
     state.queue.lock().await.push_back(job);
     let (out_tx, mut from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);
-    tokio::spawn(worker_loop(state, register, out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    tokio::spawn(worker_loop(state, register, ctl, bulk));
     let session = async {
         let assigned = from_hub.recv().await.expect("the session ended");
         let Some(hub_message::Msg::Assignment(a)) = assigned.unwrap().msg else {

@@ -7,6 +7,7 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tonic::Status;
 
+use super::link::one_stream;
 use super::relay::CANCEL_GRACE;
 use super::state::{HubState, Inflight, Job, Replay};
 use super::worker_loop;
@@ -65,7 +66,8 @@ fn register(held: &[&str]) -> Register {
 fn connect(state: &Arc<HubState>, held: &[&str]) -> (mpsc::Sender<WorkerMessage>, FromHub) {
     let (out_tx, from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);
-    tokio::spawn(worker_loop(state.clone(), register(held), out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    tokio::spawn(worker_loop(state.clone(), register(held), ctl, bulk));
     (to_hub, from_hub)
 }
 
@@ -344,7 +346,8 @@ async fn a_cancel_that_finds_no_room_is_not_waited_for() {
     let (out_tx, _from_hub) = mpsc::channel(1);
     out_tx.try_send(Ok(HubMessage::default())).unwrap();
     let (to_hub, in_rx) = mpsc::channel(64);
-    let session = tokio::spawn(worker_loop(state.clone(), register(&["k1"]), out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    let session = tokio::spawn(worker_loop(state.clone(), register(&["k1"]), ctl, bulk));
     sleep(CANCEL_GRACE + STEP).await;
     beat(&to_hub, &["k1"]).await;
     drop(to_hub);
@@ -365,7 +368,8 @@ async fn a_run_is_told_to_stop_once_and_a_cancel_with_no_room_is_tried_again() {
     let (out_tx, mut from_hub) = mpsc::channel(1);
     out_tx.try_send(Ok(HubMessage::default())).unwrap();
     let (to_hub, in_rx) = mpsc::channel(64);
-    tokio::spawn(worker_loop(state.clone(), register(&["k1"]), out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    tokio::spawn(worker_loop(state.clone(), register(&["k1"]), ctl, bulk));
     sleep(CANCEL_GRACE + STEP).await;
     beat(&to_hub, &["k1"]).await;
     sleep(CANCEL_GRACE).await;

@@ -317,6 +317,7 @@ mod tests {
     use tracing::subscriber::DefaultGuard;
 
     use super::*;
+    use crate::hub::link::one_stream;
     use crate::hub::worker_loop;
     use crate::proto::{Register, WorkerMessage};
 
@@ -396,7 +397,8 @@ mod tests {
         state.queue.lock().await.push_back(job);
         let (out_tx, mut from_hub) = mpsc::channel(64);
         let (to_hub, in_rx) = mpsc::channel(64);
-        tokio::spawn(worker_loop(state, register, out_tx, in_rx));
+        let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+        tokio::spawn(worker_loop(state, register, ctl, bulk));
         let assigned = from_hub.recv().await.expect("the session ended");
         let Some(hub_message::Msg::Assignment(a)) = assigned.unwrap().msg else {
             panic!("the hub's first message is not the assignment");

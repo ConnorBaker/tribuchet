@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::sleep;
 
+use super::link::one_stream;
 use super::state::HubState;
 use super::worker_loop;
 use crate::config::NixConfig;
@@ -48,7 +49,8 @@ async fn connect(state: &Arc<HubState>, name: &str, system: &str) -> Worker {
     let (in_tx, in_rx) = mpsc::channel(1);
     let state = state.clone();
     let session = tokio::spawn(async move {
-        worker_loop(state, register, out_tx, in_rx).await;
+        let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+        worker_loop(state, register, ctl, bulk).await;
         drop(out_rx);
     });
     // The session registers before its first wait.

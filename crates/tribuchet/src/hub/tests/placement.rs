@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 use tokio::time::timeout;
 
 use super::super::placement::fuller;
+use crate::hub::link::one_stream;
 
 fn hub() -> Arc<HubState> {
     Arc::new(HubState::for_test(Duration::from_secs(30)))
@@ -449,7 +450,8 @@ async fn a_session_is_weighed_by_the_cores_its_worker_registered() {
     };
     let (out_tx, _from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);
-    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     let a = full(&state);
     to_hub.send(two_free_slots()).await.unwrap();
     let woke = timeout(QUIET, a.room.wake.notified()).await;

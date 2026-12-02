@@ -13,7 +13,7 @@ async fn never_sent(state: &Arc<HubState>, job: Job) {
     let (out_tx, out_rx) = mpsc::channel(64);
     drop(out_rx);
     router.close_all();
-    let sess = Arc::new(WorkerSession::new());
+    let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
     supervise_job(state.clone(), job, router, out_tx, in_rx, sess, session).await;
 }
 
@@ -81,7 +81,7 @@ async fn an_assignment_the_hub_cannot_prepare_fails_the_build_at_once() {
     let router = Router::default();
     let in_rx = router.register(&job.id, (0, 0), None);
     let (out_tx, _out_rx) = mpsc::channel(64);
-    let sess = Arc::new(WorkerSession::new());
+    let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
     let session = (live.id, live.caps.name.clone());
     supervise_job(state.clone(), job, router, out_tx, in_rx, sess, session).await;
     let requeued = state.take_job(&caps("w2"), live.id).await;

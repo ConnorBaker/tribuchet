@@ -2,6 +2,7 @@ use super::*;
 
 use state::Replay;
 
+use crate::hub::link::one_stream;
 use crate::proto::{AttachEvent, BuildRequest, BuildResult, Manifest, ResultGone, SystemCaps};
 
 fn job(n: usize, replay: Arc<Replay>) -> Job {
@@ -56,7 +57,8 @@ async fn session(jobs: Vec<Job>, held: &[&str]) -> Session {
     };
     let (out_tx, from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);
-    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     Session {
         state,
         to_hub,

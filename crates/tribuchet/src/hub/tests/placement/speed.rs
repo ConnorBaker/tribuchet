@@ -1,6 +1,7 @@
 use super::*;
 
 use super::used::{STORE, named, next, queue_named};
+use crate::hub::link::one_stream;
 use crate::hub::placement::{Scan, Used, quiet};
 use crate::proto::{BuildUsage, ChunkFrame, Manifest, Resumed};
 
@@ -298,7 +299,8 @@ async fn m_runs(held: bool, resumed: bool, beside: bool) -> Option<f64> {
     };
     let (out_tx, mut from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);
-    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     let assigned = |m: hub_message::Msg| match m {
         hub_message::Msg::Assignment(a) => Some(a.build_id),
         _ => None,

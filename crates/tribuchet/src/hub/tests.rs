@@ -10,6 +10,7 @@ mod placement;
 use state::Replay;
 
 use crate::config::NixConfig;
+use crate::hub::link::one_stream;
 use crate::proto::{AttachEvent, BuildRequest, BuildResult, Heartbeat, SystemCaps};
 
 fn heartbeat(max_jobs: Option<u32>) -> WorkerMessage {
@@ -111,7 +112,7 @@ async fn requeue_lost(state: &Arc<HubState>, job: Job, session: (u64, String)) {
     let in_rx = router.register(&job.id, (0, 0), None);
     let (out_tx, _out_rx) = mpsc::channel(64);
     router.close_all();
-    let sess = Arc::new(WorkerSession::new());
+    let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
     supervise_job(state.clone(), job, router, out_tx, in_rx, sess, session).await;
 }
 
@@ -226,7 +227,7 @@ async fn an_assignment_whose_send_fails_is_kept_for_no_worker() {
     let (out_tx, out_rx) = mpsc::channel(64);
     drop(out_rx);
     router.close_all();
-    let sess = Arc::new(WorkerSession::new());
+    let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
     supervise_job(state.clone(), job, router, out_tx, in_rx, sess, session).await;
     assert!(
         state.take_job(&caps("w2"), other.id).await.is_some(),
@@ -287,7 +288,8 @@ async fn session(jobs: Vec<Job>, held: &[&str]) -> Session {
     };
     let (out_tx, from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);
-    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     Session {
         state,
         to_hub,

@@ -274,7 +274,7 @@ mod tests {
         let io_here = probe::record(|| true);
 
         let (tx, mut rx) = mpsc::channel(8);
-        let sess = WorkerSession::new();
+        let sess = WorkerSession::new(crate::chunkio::Bulk(tx.clone()));
         let to = (&sess, &Served::default());
         let mut waits = Waits::default();
 
