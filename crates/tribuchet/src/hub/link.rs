@@ -126,10 +126,10 @@ pub(super) async fn route_bulk(
             () = out.closed() => None,
         };
         let Some(m) = m else { break };
-        if let Some(m) = m.msg {
-            if !router.route(m).await {
-                break;
-            }
+        if let Some(m) = m.msg
+            && !router.route(m).await
+        {
+            break;
         }
     }
     router.close_all();

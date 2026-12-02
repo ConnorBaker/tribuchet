@@ -101,8 +101,8 @@ async fn unlisted(finished: bool, cancelled: bool, taker: &str) -> [(u32, u32); 
     drop(queue);
     let _client = replay.subscribe().await;
     let back = register(&state, taker, &[]);
-    let taken = take(&state, &back, false).await.expect("not taken");
-    let after = (taken.attempts, taken.transport_losses);
+    let next = take(&state, &back, false).await.expect("not taken");
+    let after = (next.attempts, next.transport_losses);
     [lost.expect("not queued"), after]
 }
 

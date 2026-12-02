@@ -478,7 +478,7 @@ async fn decline(
 /// job back by key.
 async fn supervise_job(
     state: Arc<HubState>,
-    mut job: Job,
+    job: Job,
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: Inbox,
