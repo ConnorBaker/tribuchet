@@ -424,12 +424,13 @@ fn send_chunks(
     Ok(())
 }
 
-/// Serve a NeedChunks for a finished build on a blocking thread.
+/// Serve a NeedChunks for a finished build on a blocking thread. The
+/// chunks go on the session's `bulk`, a failure on its control.
 pub(in crate::worker) fn serve_chunks(
     ctx: &Arc<WorkerCtx>,
     build_id: String,
     hashes: &[u8],
-    out_tx: mpsc::Sender<WorkerMessage>,
+    (out_tx, bulk): (mpsc::Sender<WorkerMessage>, mpsc::Sender<WorkerMessage>),
 ) {
     // holding the Arc keeps the reaper off the build dir
     let held = ctx
@@ -440,24 +441,26 @@ pub(in crate::worker) fn serve_chunks(
         .find(|(_, e)| e.build_id == build_id)
         .and_then(|(key, e)| Some((key.clone(), e.finished.clone()?)));
     let (ctx, hashes) = (ctx.clone(), hashes.to_vec());
-    tokio::task::spawn_blocking(move || answer_need(&ctx, held, build_id, &hashes, &out_tx));
+    tokio::task::spawn_blocking(move || {
+        answer_need(&ctx, held, build_id, &hashes, (&out_tx, &bulk));
+    });
 }
 
-/// Send the chunks of `held`, or ResultGone where there is no result
-/// or its frames cannot be read. A result that cannot be read is
-/// forgotten first, so no later assignment of its key adopts it again.
-/// Any other failure leaves the result and is answered as a failed
-/// build, as before.
+/// Send the chunks of `held` on `bulk`, or ResultGone on `out_tx` where
+/// there is no result or its frames cannot be read. A result that cannot
+/// be read is forgotten first, so no later assignment of its key adopts
+/// it again. Any other failure leaves the result and is answered on
+/// `out_tx` as a failed build, as before.
 fn answer_need(
     ctx: &WorkerCtx,
     held: Option<(String, Arc<FinishedBuild>)>,
     build_id: String,
     hashes: &[u8],
-    out_tx: &mpsc::Sender<WorkerMessage>,
+    (out_tx, bulk): (&mpsc::Sender<WorkerMessage>, &mpsc::Sender<WorkerMessage>),
 ) {
     if let Some((key, fin)) = held {
         let res = parse_hashes(hashes)
-            .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), out_tx));
+            .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), bulk));
         match res {
             Ok(()) => return,
             Err(Error::Io(e)) => {

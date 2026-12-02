@@ -9,27 +9,30 @@ use tokio::time::{Instant, sleep, timeout};
 
 use super::state::HubState;
 use super::{Router, WORKER_SILENCE_TIMEOUT, route_loop};
-use crate::proto::{LogChunk, WorkerMessage, worker_message};
+use crate::proto::{ChunkFrame, WorkerMessage, worker_message};
 
-fn log(build_id: &str) -> WorkerMessage {
+/// An output chunk: control messages are never waited on, chunks wait
+/// for room in their build's channel.
+fn chunk(build_id: &str) -> WorkerMessage {
     WorkerMessage {
-        msg: Some(worker_message::Msg::Log(LogChunk {
+        msg: Some(worker_message::Msg::Chunk(ChunkFrame {
             build_id: build_id.into(),
             ..Default::default()
         })),
     }
 }
 
-/// `route_loop` on a worker stream that holds `n` messages for build
+/// `route_loop` on a worker stream that holds `n` chunks for build
 /// "b" and stays open for as long as the sender is kept.
 fn routed(n: usize, router: &Router) -> (mpsc::Sender<WorkerMessage>, JoinHandle<()>) {
     let (in_tx, in_rx) = mpsc::channel(128);
     for _ in 0..n {
-        in_tx.try_send(log("b")).unwrap();
+        in_tx.try_send(chunk("b")).unwrap();
     }
     let state = Arc::new(HubState::for_test(Duration::ZERO));
-    let route = tokio::spawn(route_loop(in_rx, router.clone(), Arc::default(), state, 0));
-    (in_tx, route)
+    let out_tx = mpsc::channel(1).0;
+    let route = route_loop(in_rx, router.clone(), Arc::default(), state, 0, String::new(), out_tx);
+    (in_tx, tokio::spawn(route))
 }
 
 /// While one build takes nothing from its full channel, no message of
@@ -65,7 +68,7 @@ async fn a_slow_build_keeps_its_session() {
 
     for _ in 0..3 {
         sleep(WORKER_SILENCE_TIMEOUT / 10 * 9).await;
-        assert!(slow.recv().await.is_some());
+        assert!(slow.bulk.recv().await.is_some());
     }
     assert!(start.elapsed() > WORKER_SILENCE_TIMEOUT * 2);
     assert!(!route.is_finished(), "a slow build lost its session");

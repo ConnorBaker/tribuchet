@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpConnectInfo;
 use tonic::{Request, Response, Status, Streaming};
 
@@ -36,6 +37,7 @@ mod abandon_tests;
 mod chunkcache;
 #[cfg(test)]
 mod departure;
+mod link;
 mod metrics;
 mod naming;
 mod placement;
@@ -59,9 +61,10 @@ mod testlog;
 pub use serve::run;
 
 use crate::errors::{Error, Result, chain};
+use link::{Half, Pending, beat, route_bulk};
 use metrics::Metrics;
 use placement::{Room, hand_over, wake_all};
-use relay::{WorkerSession, run_job, send};
+use relay::{Inbox, WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
 
 /// No worker message for this long tears the session down and fails
@@ -70,7 +73,7 @@ use state::{HubState, Job, WorkerCaps};
 /// A build that waits for room to send that worker something other
 /// than its assignment, in a send not raced with its channel's read,
 /// is still pinned until the worker makes room or the connection ends.
-const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
+const WORKER_SILENCE_TIMEOUT: Duration = chunkio::SILENCE_TIMEOUT;
 /// A job is requeued at most this many times, not counting a session
 /// that died before the job's assignment was sent.
 const MAX_JOB_ATTEMPTS: u32 = 3;
@@ -99,6 +102,7 @@ enum PeerAuth {
 struct WorkerSvc {
     state: Arc<HubState>,
     auth: Arc<PeerAuth>,
+    pending: Pending,
 }
 
 /// Registers the worker's capabilities while alive; removes them on
@@ -172,20 +176,60 @@ impl Drop for Away {
     }
 }
 
-/// Routes the single worker stream to per-build channels so multiple
-/// jobs share one session. Dropping a sender closes the job's receiver,
+/// What a build's Inbox is fed by: control, never waited on, and output
+/// chunks, bounded so that a build slow to take them slows its worker.
+type Inlet = (
+    mpsc::UnboundedSender<worker_message::Msg>,
+    mpsc::Sender<worker_message::Msg>,
+);
+
+/// Routes a worker session's messages to per-build inboxes so multiple
+/// jobs share one session. Dropping the senders closes the job's inbox,
 /// which it observes as the worker going away.
 #[derive(Default, Clone)]
 struct Router {
-    builds: Arc<Mutex<HashMap<String, mpsc::Sender<worker_message::Msg>>>>,
+    builds: Arc<Mutex<HashMap<String, Inlet>>>,
     closed: Arc<AtomicBool>,
 }
 
 impl Router {
-    fn register(&self, build_id: &str) -> mpsc::Receiver<worker_message::Msg> {
-        let (tx, rx) = mpsc::channel(64);
-        self.builds.lock().unwrap().insert(build_id.to_string(), tx);
-        rx
+    fn register(&self, build_id: &str) -> Inbox {
+        let (ctl_tx, ctl) = mpsc::unbounded_channel();
+        let (bulk_tx, bulk) = mpsc::channel(64);
+        let inlet = (ctl_tx, bulk_tx);
+        self.builds
+            .lock()
+            .unwrap()
+            .insert(build_id.to_string(), inlet);
+        Inbox { ctl, bulk }
+    }
+
+    /// Hand `m` to its build: an output chunk once the build has room.
+    /// False when the build took no chunk for WORKER_SILENCE_TIMEOUT:
+    /// the session ends, as for a silent worker.
+    async fn route(&self, m: worker_message::Msg) -> bool {
+        let Some(id) = msg_build_id(&m).map(str::to_string) else {
+            return true;
+        };
+        // clone outside the lock: a send must not block other routing
+        let inlet = self.builds.lock().unwrap().get(&id).cloned();
+        // send error = job already ended; drop the message
+        match inlet {
+            Some((_, bulk)) if matches!(m, worker_message::Msg::Chunk(_)) => {
+                let sent = tokio::time::timeout(WORKER_SILENCE_TIMEOUT, bulk.send(m)).await;
+                if sent.is_err() {
+                    tracing::warn!(
+                        id,
+                        "build took no worker message for {}s; ending the session",
+                        WORKER_SILENCE_TIMEOUT.as_secs()
+                    );
+                    return false;
+                }
+            }
+            Some((ctl, _)) => drop(ctl.send(m)),
+            None => tracing::warn!(id, "dropping worker message for unknown build"),
+        }
+        true
     }
 
     fn unregister(&self, build_id: &str) {
@@ -328,24 +372,8 @@ async fn route_loop(
         if matches!(m, worker_message::Msg::Heartbeat(_)) {
             cancel_strays(false);
         }
-        let Some(id) = msg_build_id(&m).map(str::to_string) else {
-            continue;
-        };
-        // clone outside the lock: a send must not block other routing
-        let tx = router.builds.lock().unwrap().get(&id).cloned();
-        if let Some(tx) = tx {
-            // send error = job already ended; drop the message
-            let sent = tokio::time::timeout(WORKER_SILENCE_TIMEOUT, tx.send(m)).await;
-            if sent.is_err() {
-                tracing::warn!(
-                    id,
-                    "build took no worker message for {}s; ending the session",
-                    WORKER_SILENCE_TIMEOUT.as_secs()
-                );
-                break;
-            }
-        } else {
-            tracing::warn!(id, "dropping worker message for unknown build");
+        if !router.route(m).await {
+            break;
         }
     }
     router.close_all();
@@ -353,12 +381,13 @@ async fn route_loop(
 
 #[tonic::async_trait]
 impl WorkerHub for WorkerSvc {
-    type SessionStream = chunkio::WithBulk<Result<HubMessage, Status>>;
+    type ControlStream = ReceiverStream<Result<HubMessage, Status>>;
+    type SessionStream = ReceiverStream<Result<HubMessage, Status>>;
 
-    async fn session(
+    async fn control(
         &self,
         request: Request<Streaming<WorkerMessage>>,
-    ) -> Result<Response<Self::SessionStream>, Status> {
+    ) -> Result<Response<Self::ControlStream>, Status> {
         let remote = request
             .extensions()
             .get::<TcpConnectInfo>()
@@ -397,6 +426,9 @@ impl WorkerHub for WorkerSvc {
             // another in logs and metrics.
             register.worker_name = who.node_name;
         }
+        if register.session.is_empty() {
+            return Err(Status::invalid_argument("Register names no session"));
+        }
         tracing::info!(
             worker = register.worker_name,
             caps = ?register.caps,
@@ -406,43 +438,28 @@ impl WorkerHub for WorkerSvc {
         );
 
         let (out_tx, out_rx) = mpsc::channel::<Result<HubMessage, Status>>(64);
-        let (in_tx, in_rx) = mpsc::channel::<WorkerMessage>(64);
-        let worker = register.worker_name.clone();
+        let streams = self.pending.control(&register, inbound, out_tx);
+        let state = self.state.clone();
         tokio::spawn(async move {
-            loop {
-                match inbound.message().await {
-                    Ok(Some(m)) => {
-                        if in_tx.send(m).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        tracing::warn!(worker, "worker stream failed: {}", chain(&e));
-                        break;
-                    }
-                }
+            if let Some((ctl, bulk)) = streams.await {
+                worker_loop(state, register, ctl, bulk).await;
             }
         });
-        let (bulk, out) = chunkio::with_bulk(out_rx);
-        tokio::spawn(worker_loop(
-            self.state.clone(),
-            register,
-            out_tx,
-            bulk,
-            in_rx,
-        ));
-        Ok(Response::new(out))
+        Ok(Response::new(ReceiverStream::new(out_rx)))
+    }
+
+    async fn session(
+        &self,
+        request: Request<Streaming<WorkerMessage>>,
+    ) -> Result<Response<Self::SessionStream>, Status> {
+        self.pending.session(request).await
     }
 }
 
-async fn worker_loop(
-    state: Arc<HubState>,
-    register: Register,
-    out_tx: mpsc::Sender<Result<HubMessage, Status>>,
-    bulk: chunkio::Bulk<Result<HubMessage, Status>>,
-    in_rx: mpsc::Receiver<WorkerMessage>,
-) {
+/// A worker session: its Control, and its Session.
+async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
+    let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
+    tokio::spawn(beat(out_tx.downgrade()));
     // The Session handler took the Register off the stream; route_loop
     // counts only what follows it.
     let first = worker_message::Msg::Register(register.clone());
@@ -479,7 +496,8 @@ async fn worker_loop(
         register.worker_name.clone(),
         out_tx.clone(),
     ));
-    let mut sess = WorkerSession::new(bulk);
+    let mut bulk = tokio::spawn(route_bulk(bulk_rx, router.clone()));
+    let mut sess = WorkerSession::new(chunkio::Bulk(bulk_tx));
     sess.worker.clone_from(&register.worker_name);
     let sess = Arc::new(sess);
 
@@ -487,7 +505,7 @@ async fn worker_loop(
         // With the build: whether the worker holds it already, and the
         // session's admission as this build was counted.
         let (job, resumed, admitted) = loop {
-            if out_tx.is_closed() || route.is_finished() {
+            if out_tx.is_closed() || route.is_finished() || bulk.is_finished() {
                 break 'outer;
             }
             // resumed builds already occupy their slot on the worker
@@ -512,6 +530,7 @@ async fn worker_loop(
                 () = caps_guard.room.wake.notified() => {}
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
                 _ = &mut route => break 'outer,
+                _ = &mut bulk => break 'outer,
             }
         };
         tracing::info!(
@@ -549,6 +568,7 @@ async fn worker_loop(
     // Builds in flight fail through their closed router channels when
     // they read them, or while their assignment waits to be sent.
     route.abort();
+    bulk.abort();
     router.close_all();
     // The worker is awaited for the grace, and listed that long. A hub
     // that stops drops the task, and with it the listing.
@@ -598,7 +618,7 @@ async fn supervise_job(
     mut job: Job,
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
-    in_rx: mpsc::Receiver<worker_message::Msg>,
+    in_rx: Inbox,
     sess: Arc<WorkerSession>,
     worker: (u64, String),
     admission: Arc<Mutex<Admission>>,

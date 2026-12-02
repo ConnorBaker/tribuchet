@@ -49,7 +49,8 @@ async fn heartbeat_updates_the_advertised_capacity() {
     tx.send(heartbeat(None)).await.unwrap();
     drop(tx);
     let admission = Arc::new(Mutex::new(Admission::default()));
-    route_loop(rx, Router::default(), admission, state.clone(), id).await;
+    let out_tx = mpsc::channel(1).0;
+    route_loop(rx, Router::default(), admission, state.clone(), id, String::new(), out_tx).await;
     let jobs = state.worker_caps.lock().unwrap()[&id].max_jobs;
     assert_eq!(jobs, 3);
     let conf = fs::read_to_string(&path).unwrap();

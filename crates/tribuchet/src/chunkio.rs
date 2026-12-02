@@ -2,14 +2,13 @@
 //! async tokio channels carrying byte chunks.
 
 #[cfg(test)]
-mod bulk_tests;
+mod session_tests;
 
 use std::io::{self, Read};
-use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tokio_stream::Stream;
+use tonic::transport::{Endpoint, Server};
 
 pub const CHUNK_SIZE: usize = 1024 * 1024;
 
@@ -19,61 +18,36 @@ pub const CHUNK_SIZE: usize = 1024 * 1024;
 pub const H2_STREAM_WINDOW: u32 = 16 * 1024 * 1024;
 pub const H2_CONNECTION_WINDOW: u32 = 32 * 1024 * 1024;
 
-/// A session's bulk sender: chunk frames, a tmp dir, a build's logs and result.
+/// How often each end of a worker session says something on its
+/// Control: the worker its state, the hub an empty message.
+pub const HEARTBEAT: Duration = Duration::from_secs(30);
+
+/// Nothing on a session's Control for this long means its peer may be
+/// gone, to the hub as to the worker: the session ends.
+pub const SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
+
+/// The hub's worker server. No HTTP/2 keepalive: a PING waits behind
+/// all its end has sent, so it times out on a busy link as on a dead one.
+/// What says a worker may be gone is the silence of its Control.
+pub fn session_server() -> Server {
+    Server::builder()
+        .initial_stream_window_size(Some(H2_STREAM_WINDOW))
+        .initial_connection_window_size(Some(H2_CONNECTION_WINDOW))
+}
+
+/// A worker's connections to the hub, one for its Control and one for
+/// its Session. No HTTP/2 keepalive, as on the server; TCP keepalive
+/// keeps an idle Session's path open.
+pub fn session_endpoint(endpoint: Endpoint) -> Endpoint {
+    endpoint
+        .tcp_keepalive(Some(HEARTBEAT))
+        .initial_stream_window_size(Some(H2_STREAM_WINDOW))
+        .initial_connection_window_size(Some(H2_CONNECTION_WINDOW))
+}
+
+/// A session's bulk sender, its Session: chunk frames, manifests and tmp
+/// dirs from the hub, output chunks from the worker.
 pub struct Bulk<T>(pub mpsc::Sender<T>);
-
-/// A session's channel and a bulk channel beside it, as the one stream
-/// the session's writer reads. The bulk message next in line waits for
-/// the messages the channel held when it came up and for no later one:
-/// bulk passes nothing sent before it, a run of messages cannot hold it
-/// back, and a message has at most one bulk message ahead. The stream
-/// ends when both channels have ended.
-pub struct WithBulk<T> {
-    out: mpsc::Receiver<T>,
-    bulk: mpsc::Receiver<T>,
-    /// The bulk message next in line, and the messages of `out` ahead of it.
-    next: Option<T>,
-    ahead: usize,
-}
-
-/// A bulk channel as long as the channel `out`, and the two as one stream.
-pub fn with_bulk<T>(out: mpsc::Receiver<T>) -> (Bulk<T>, WithBulk<T>) {
-    let (bulk_tx, bulk) = mpsc::channel(out.max_capacity());
-    let stream = WithBulk {
-        out,
-        bulk,
-        next: None,
-        ahead: 0,
-    };
-    (Bulk(bulk_tx), stream)
-}
-
-impl<T: Unpin> Stream for WithBulk<T> {
-    type Item = T;
-
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
-        let this = self.get_mut();
-        if this.next.is_none()
-            && let Poll::Ready(Some(m)) = this.bulk.poll_recv(cx)
-        {
-            this.ahead = this.out.len();
-            this.next = Some(m);
-        }
-        if this.ahead == 0
-            && let Some(m) = this.next.take()
-        {
-            return Poll::Ready(Some(m));
-        }
-        match this.out.poll_recv(cx) {
-            Poll::Ready(Some(m)) => {
-                this.ahead = this.ahead.saturating_sub(1);
-                Poll::Ready(Some(m))
-            }
-            Poll::Ready(None) => this.bulk.poll_recv(cx),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-}
 
 /// `Read` implementation over a tokio channel of byte chunks. Used from
 /// blocking threads (`blocking_recv`); EOF when the sender is dropped.

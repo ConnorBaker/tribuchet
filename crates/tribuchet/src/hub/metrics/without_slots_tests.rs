@@ -45,7 +45,9 @@ async fn a_worker_whose_heartbeat_declares_no_slot_counts_as_without_slots() {
         let msg = Some(worker_message::Msg::Heartbeat(beat));
         tx.send(WorkerMessage { msg }).await.unwrap();
         drop(tx);
-        route_loop(rx, Router::default(), Arc::default(), state.clone(), id).await;
+        let out_tx = mpsc::channel(1).0;
+        let name = String::new();
+        route_loop(rx, Router::default(), Arc::default(), state.clone(), id, name, out_tx).await;
         assert_eq!(without_slots(&state).await.as_deref(), Some(want));
     }
     let kind = format!("# TYPE {GAUGE} gauge\n");
