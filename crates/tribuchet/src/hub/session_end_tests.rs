@@ -1,11 +1,10 @@
 //! The nix.conf fragment while a worker is away.
 
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, yield_now};
 use tokio::time::sleep;
 
@@ -18,17 +17,25 @@ use crate::proto::{Register, SystemCaps, WorkerMessage};
 const SYSTEM: &str = "aarch64-linux";
 const GRACE: Duration = Duration::from_secs(30);
 
-/// A hub that writes its fragment to `path`.
+/// A hub that renders its fragment for `path`.
 fn hub(path: &Path, max_jobs_cap: u32) -> Arc<HubState> {
     let mut state = HubState::for_test(GRACE);
-    state.nix_config = Some(NixConfig {
+    let cfg = NixConfig {
         path: path.into(),
         attach_program: "/attach".into(),
         oversubscribe_percent: 100,
         max_jobs_cap,
         farm_path: None,
-    });
+    };
+    state.nix_config = Some((cfg, watch::channel(String::new()).0));
     Arc::new(state)
+}
+
+/// The hub's nix.conf fragment: its newest rendering, the one its writer
+/// writes.
+fn fragment(state: &HubState) -> String {
+    let (_, fragment) = state.nix_config.as_ref().unwrap();
+    fragment.borrow().clone()
 }
 
 /// A connected worker: its stream to the hub, and its session.
@@ -70,8 +77,8 @@ async fn a_session_ends(state: &Arc<HubState>) {
 }
 
 /// Whether the fragment lists `SYSTEM`, and its `max-jobs`.
-fn listed(path: &Path) -> (bool, Option<u32>) {
-    let fragment = fs::read_to_string(path).unwrap();
+fn listed(state: &HubState) -> (bool, Option<u32>) {
+    let fragment = fragment(state);
     let jobs = fragment.split("max-jobs = ").nth(1);
     let jobs = jobs.map(|n| n.trim().parse().unwrap());
     (fragment.contains(SYSTEM), jobs)
@@ -83,9 +90,10 @@ fn listed(path: &Path) -> (bool, Option<u32>) {
 async fn the_fragment_lists_the_system_of_a_worker_that_left() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nix.conf");
-    a_session_ends(&hub(&path, 1)).await;
+    let state = hub(&path, 1);
+    a_session_ends(&state).await;
 
-    let fragment = fs::read_to_string(&path).unwrap();
+    let fragment = self::fragment(&state);
     assert!(
         fragment.contains(SYSTEM),
         "the worker left just now, and the fragment does not list its system: {fragment}"
@@ -95,13 +103,13 @@ async fn the_fragment_lists_the_system_of_a_worker_that_left() {
         "no worker is connected, and the fragment sets max-jobs: {fragment}"
     );
     sleep(Duration::from_secs(29)).await;
-    let fragment = fs::read_to_string(&path).unwrap();
+    let fragment = self::fragment(&state);
     assert!(
         fragment.contains(SYSTEM),
         "the grace has a second left, and the fragment does not list the system: {fragment}"
     );
     sleep(Duration::from_secs(2)).await;
-    let fragment = fs::read_to_string(&path).unwrap();
+    let fragment = self::fragment(&state);
     assert!(
         fragment.contains(SYSTEM),
         "the grace ended a second ago, and the fragment does not list the system: {fragment}"
@@ -118,18 +126,16 @@ async fn a_worker_back_inside_the_grace_changes_nothing() {
     let state = hub(&path, 1);
     let _other = connect(&state, "v", "x86_64-linux").await;
     let worker = connect(&state, "w", SYSTEM).await;
-    assert_eq!(listed(&path), (true, Some(1)), "both are connected");
-    let before = fs::read_to_string(&path).unwrap();
+    assert_eq!(listed(&state), (true, Some(1)), "both are connected");
+    let before = fragment(&state);
 
     leaves(worker).await;
-    let fragment = fs::read_to_string(&path).unwrap();
-    assert_eq!(fragment, before, "the worker just left");
+    assert_eq!(fragment(&state), before, "the worker just left");
     sleep(Duration::from_secs(10)).await;
     let _back = connect(&state, "w", SYSTEM).await;
-    let fragment = fs::read_to_string(&path).unwrap();
-    assert_eq!(fragment, before, "the worker is back");
+    assert_eq!(fragment(&state), before, "the worker is back");
     sleep(Duration::from_secs(21)).await;
-    let fragment = fs::read_to_string(&path).unwrap();
+    let fragment = fragment(&state);
     assert_eq!(fragment, before, "the old grace has ended");
 }
 
@@ -143,16 +149,16 @@ async fn two_workers_of_one_system_leave_one_after_the_other() {
     let state = hub(&path, 8);
     let first = connect(&state, "v", SYSTEM).await;
     let last = connect(&state, "w", SYSTEM).await;
-    assert_eq!(listed(&path), (true, Some(2)), "both are connected");
+    assert_eq!(listed(&state), (true, Some(2)), "both are connected");
 
     leaves(first).await;
-    assert_eq!(listed(&path), (true, Some(1)), "one worker just left");
+    assert_eq!(listed(&state), (true, Some(1)), "one worker just left");
     sleep(Duration::from_secs(31)).await;
-    assert_eq!(listed(&path), (true, Some(1)), "its grace has ended");
+    assert_eq!(listed(&state), (true, Some(1)), "its grace has ended");
     leaves(last).await;
-    assert_eq!(listed(&path), (true, None), "the other just left");
+    assert_eq!(listed(&state), (true, None), "the other just left");
     sleep(Duration::from_secs(29)).await;
-    assert_eq!(listed(&path), (true, None), "a second of grace left");
+    assert_eq!(listed(&state), (true, None), "a second of grace left");
     sleep(Duration::from_secs(2)).await;
-    assert_eq!(listed(&path), (true, None), "the last grace has ended");
+    assert_eq!(listed(&state), (true, None), "the last grace has ended");
 }

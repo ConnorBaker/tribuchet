@@ -1,4 +1,3 @@
-use std::fs;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -8,7 +7,6 @@ use tokio_stream::wrappers::UnixListenerStream;
 use tonic::Code;
 
 use super::*;
-use crate::config::NixConfig;
 use crate::errors::chain;
 use crate::hub::CapsGuard;
 use crate::hub::known::Known;
@@ -17,19 +15,20 @@ use crate::hub::state::{Job, Replay, WorkerCaps};
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
 /// A hub past its startup grace, which awaits a departed worker 30 s,
-/// writing its nix.conf fragment and known workers under `dir`.
+/// rendering a nix.conf fragment, its known workers kept under `dir`.
 fn hub(dir: &Path) -> Arc<HubState> {
     let mut state = HubState::for_test(Duration::from_secs(30));
     state.started_at = Instant::now().checked_sub(Duration::from_mins(1)).unwrap();
-    state.nix_config = Some(NixConfig {
-        path: dir.join("nix.conf"),
-        attach_program: "/attach".into(),
-        oversubscribe_percent: 100,
-        max_jobs_cap: 1,
-        farm_path: None,
-    });
+    let cfg = toml::from_str("path = '/x'\nattach-program = '/a'").unwrap();
+    state.nix_config = Some((cfg, tokio::sync::watch::channel(String::new()).0));
     state.known = Known::open(&dir.join("known-workers"));
     Arc::new(state)
+}
+
+/// The hub's nix.conf fragment.
+fn fragment(state: &HubState) -> String {
+    let (_, fragment) = state.nix_config.as_ref().unwrap();
+    fragment.borrow().clone()
 }
 
 /// A worker `name` of x86_64-linux registers.
@@ -89,7 +88,7 @@ async fn a_decommissioned_worker_is_unlisted_forgotten_and_not_awaited() {
     let dir = tempfile::tempdir().unwrap();
     let state = hub(dir.path());
     drop(register(&state, "w"));
-    let fragment = || fs::read_to_string(dir.path().join("nix.conf")).unwrap();
+    let fragment = || fragment(&state);
     assert!(fragment().contains("x86_64-linux"), "{}", fragment());
     let replay = Arc::new(Replay::default());
     let job = Job {

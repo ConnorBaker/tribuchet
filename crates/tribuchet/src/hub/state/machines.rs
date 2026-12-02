@@ -4,13 +4,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::json;
+use tokio::sync::watch;
 
 use super::super::known::Systems;
 use super::{HubState, WorkerCaps, write_atomic};
-use crate::config::NixConfig;
 
 #[cfg(test)]
 #[path = "machines_tests.rs"]
@@ -42,16 +42,29 @@ pub(super) fn render(
 }
 
 impl HubState {
-    /// Mirror the known workers to `cfg`'s farm-path, when set, under the
-    /// known set's lock and then the connected set's, as the fragment.
-    pub(super) fn regen_machines(&self, cfg: &NixConfig) {
-        let Some(path) = &cfg.farm_path else {
+    /// Mirror the known workers to the farm file, from regen_nix_config,
+    /// under the known set's lock and then the connected set's, as there.
+    pub(in crate::hub) fn regen_farm(&self) {
+        let Some((percent, tx)) = &self.farm else {
             return;
         };
         self.known.with_workers(|known| {
             let caps = self.worker_caps.lock().unwrap();
-            write_changed(path, &render(known, &caps, cfg.oversubscribe_percent));
+            tx.send_replace(render(known, &caps, *percent));
         });
+    }
+
+    /// The farm file's one writer, as nix_config_writer's.
+    pub(in crate::hub) fn farm_writer(path: PathBuf, percent: u32) -> (u32, watch::Sender<String>) {
+        let (tx, mut rx) = watch::channel(String::new());
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let (path, content) = (path.clone(), rx.borrow_and_update().clone());
+                let write = move || write_changed(&path, &content);
+                drop(tokio::task::spawn_blocking(write).await);
+            }
+        });
+        (percent, tx)
     }
 }
 

@@ -1,133 +1,89 @@
-//! The nix.conf fragment's file, written off the runtime.
+//! The nix.conf fragment's file, written off the runtime by its one writer.
 
-use std::sync::Arc;
+use tokio::sync::watch;
 
-use super::{HubState, machines, render_nix_config};
+use super::{HubState, machines};
+use crate::config::NixConfig;
 
-/// A write of the fragment that `regen_nix_config` asked for, made when
-/// this is dropped: on a blocking thread, or, once a stopping runtime
-/// drops its blocking tasks unrun, on the thread that drops it. So a
-/// hub that stops still writes its workers' departures.
-pub(super) struct FragmentWrite(pub(super) Arc<HubState>);
-
-impl Drop for FragmentWrite {
-    fn drop(&mut self) {
-        let Some(cfg) = &self.0.nix_config else {
-            return;
-        };
-        // One writer at a time, each rendering once it has its turn: the
-        // last one renders after every change that asked for a write, so
-        // concurrent register/deregister never leave stale content behind.
-        let _turn = self.0.nix_writers.lock().unwrap();
-        // The known workers as machines, at the farm-path.
-        self.0.regen_machines(cfg);
-        // Rendered under both locks, in a registration's order.
-        let content = self.0.known.with_systems(|systems| {
-            let caps = self.0.worker_caps.lock().unwrap();
-            render_nix_config(systems, &caps, cfg)
+impl HubState {
+    /// The fragment's one writer: each time it wakes it writes the newest
+    /// rendering (the watch keeps no other), off the runtime.
+    pub(in crate::hub) fn nix_config_writer(cfg: NixConfig) -> (NixConfig, watch::Sender<String>) {
+        let (tx, mut rx) = watch::channel(String::new());
+        let path = cfg.path.clone();
+        tokio::spawn(async move {
+            while rx.changed().await.is_ok() {
+                let (path, content) = (path.clone(), rx.borrow_and_update().clone());
+                // Skipped when nothing changed (e.g. a worker reconnects with
+                // the same capabilities), and with it the daemon restart the
+                // watching path unit would trigger.
+                let write = move || machines::write_changed(&path, &content);
+                drop(tokio::task::spawn_blocking(write).await);
+            }
         });
-        machines::write_changed(&cfg.path, &content);
+        (cfg, tx)
     }
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::fs;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::path::Path;
-    use std::sync::mpsc;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::config::NixConfig;
-    use crate::hub::state::{WorkerCaps, write_atomic};
+    use crate::hub::state::write_atomic;
 
-    fn hub_with_fragment(path: &Path) -> Arc<HubState> {
-        let mut state = HubState::for_test(Duration::ZERO);
-        state.nix_config = Some(NixConfig {
-            path: path.into(),
-            attach_program: "/attach".into(),
-            oversubscribe_percent: 100,
-            max_jobs_cap: 1,
-            farm_path: None,
-        });
-        Arc::new(state)
-    }
-
-    /// A write that does not finish holds neither the register or
-    /// deregister that asked for it, nor the runtime's one worker
-    /// thread, nor `worker_caps`, which every servability check locks.
-    /// A FIFO stands for such a file: it opens for writing without
-    /// blocking only once the write reads it, and that read waits while
-    /// this test keeps it open. A second write, asked for with the
-    /// first, renders at its turn: with the worker registered meanwhile.
+    /// A nix.conf fragment write that does not finish holds neither
+    /// the register or deregister that asked for it nor `worker_caps`, which
+    /// every take_job reads. A FIFO stands for such a file: reading it waits
+    /// for a writer.
     #[test]
     fn a_stuck_nix_conf_write_holds_neither_its_caller_nor_worker_caps() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nix.conf");
         nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .build()
-            .unwrap();
-        let state = hub_with_fragment(&path);
-        let (tx, rx) = mpsc::channel();
-        let (caller, done) = (state.clone(), tx.clone());
-        rt.spawn_blocking(move || {
-            caller.regen_nix_config();
-            caller.regen_nix_config();
-            let _ = done.send(());
-        });
-        let wait = Duration::from_secs(10);
-        let end = Instant::now() + wait;
-        let mut nonblocking = fs::OpenOptions::new();
-        nonblocking.write(true).custom_flags(libc::O_NONBLOCK);
-        let mut writer = nonblocking.open(&path);
-        while writer.is_err() && Instant::now() < end {
-            thread::sleep(Duration::from_millis(10));
-            writer = nonblocking.open(&path);
-        }
-        let returned = rx.recv_timeout(wait).is_ok();
-        rt.spawn(async move {
-            let _ = tx.send(());
-        });
-        let runtime_free = rx.recv_timeout(wait).is_ok();
-        let worker = WorkerCaps {
-            name: "w".into(),
-            connected_at: Instant::now(),
-            systems: [("x86_64-linux".into(), [].into())].into(),
-            max_jobs: 1,
-        };
-        let caps = state.worker_caps.try_lock();
-        let caps_free = caps.map(|mut c| c.insert(0, worker)).is_ok();
-        let turn_held = state.nix_writers.try_lock().is_err();
-        // Let the read go, and the writes end before the directory does.
-        let stuck = writer.is_ok();
-        drop(writer);
-        rt.shutdown_timeout(wait);
-        assert!(stuck, "the fragment's file was never opened for reading");
-        assert!(returned, "regen_nix_config waited on the file");
-        assert!(runtime_free, "the stuck write sat on a runtime worker");
-        assert!(caps_free, "worker_caps was held across the write");
-        assert!(turn_held, "a second write would not wait for the first");
-        let newest = fs::symlink_metadata(&path).unwrap().is_file()
-            && fs::read_to_string(&path).unwrap().contains("x86_64-linux");
-        assert!(newest, "the second write did not render at its turn");
-    }
-
-    /// A write asked for once the runtime runs no blocking task any more,
-    /// as a worker's departure is when the hub stops, is still made.
-    #[test]
-    fn a_nix_conf_write_asked_of_a_stopped_runtime_is_still_made() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nix.conf");
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let handle = rt.handle().clone();
-        drop(rt);
-        let _rt = handle.enter();
-        hub_with_fragment(&path).regen_nix_config();
-        assert!(fs::read_to_string(&path).is_ok_and(|c| c.starts_with("external-builders")));
+        let _rt = rt.enter();
+        let mut state = HubState::for_test(Duration::ZERO);
+        state.nix_config = Some(HubState::nix_config_writer(NixConfig {
+            path: path.clone(),
+            attach_program: "/attach".into(),
+            oversubscribe_percent: 100,
+            max_jobs_cap: 1,
+            farm_path: None,
+        }));
+        let state = Arc::new(state);
+        let (tx, rx) = mpsc::channel();
+        let s = state.clone();
+        thread::spawn(move || {
+            s.regen_nix_config();
+            tx.send(()).unwrap();
+        });
+        let returned = rx.recv_timeout(Duration::from_secs(10)).is_ok();
+        let caps_free = state.worker_caps.try_lock().is_ok();
+        // Let the read go: a writer opens the FIFO and closes it. Its open waits
+        // for a reader, so it waits apart: a write that reads nothing first
+        // replaces the FIFO, and the open would wait for ever.
+        let fifo = path.clone();
+        thread::spawn(move || fs::OpenOptions::new().write(true).open(fifo));
+        assert!(returned, "regen_nix_config waited on the fragment's file");
+        assert!(
+            caps_free,
+            "worker_caps was held across the fragment's write"
+        );
+        let end = Instant::now() + Duration::from_secs(10);
+        while !fs::symlink_metadata(&path).unwrap().is_file() {
+            assert!(Instant::now() < end, "the fragment was never written");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .starts_with("external-builders")
+        );
     }
 
     /// An atomic write syncs its directory after the rename, so the new

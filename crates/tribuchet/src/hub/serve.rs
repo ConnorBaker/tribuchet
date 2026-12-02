@@ -149,6 +149,9 @@ pub fn run(cfg: HubConfig) -> Result<()> {
 fn open_state(cfg: &HubConfig, chunks: Arc<ChunkCache>, record: &Path) -> Arc<HubState> {
     let grace = Duration::from_secs(cfg.worker_grace_secs);
     let mut state = HubState::new(grace, cfg.nix_config.clone(), chunks);
+    state.farm = (cfg.nix_config.as_ref())
+        .and_then(|n| Some((n.farm_path.clone()?, n.oversubscribe_percent)))
+        .map(|(path, percent)| HubState::farm_writer(path, percent));
     state.runs = Runs::open(&record.with_file_name("run-epoch"));
     state.known = Known::open(&record.with_file_name("known-workers"));
     state.lost = Lost::open(&record.with_file_name("lost-keys"));
@@ -298,8 +301,8 @@ mod tests {
 
     /// The hub opens the known workers as it starts, and lists their
     /// systems in the nix.conf fragment before any of them connects.
-    #[test]
-    fn a_starting_hub_lists_its_known_workers() {
+    #[tokio::test]
+    async fn a_starting_hub_lists_its_known_workers() {
         let dir = tempfile::tempdir().unwrap();
         let (known, path) = (
             dir.path().join("known-workers"),
@@ -316,20 +319,47 @@ mod tests {
         let set = format!("[nix-config]\npath = {path:?}\nattach-program = '/a'");
         let cfg: HubConfig = toml::from_str(&set).unwrap();
         let chunks = Arc::new(ChunkCache::open(dir.path().join("chunks"), 1 << 20).unwrap());
-        // The fragment is written off the runtime's threads; the
-        // runtime's end waits for that write (or makes it).
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let state = rt.block_on(async { open_state(&cfg, chunks, &record) });
-        drop(rt);
+        let state = open_state(&cfg, chunks, &record);
         assert!(
             state
                 .known
                 .with_systems(|s| *s == BTreeSet::from(["x86_64-linux"]))
         );
-        let listed = fs::read_to_string(&path).unwrap_or_default();
+        let (_, rendered) = state.nix_config.as_ref().unwrap();
+        let listed = rendered.borrow().clone();
         assert!(listed.contains(r#""systems":["x86_64-linux"]"#), "{listed}");
+    }
+
+    /// With farm-path set, the starting hub writes its known workers as the
+    /// farm, each at 0 until it connects, at the fragment's oversubscribe
+    /// percent.
+    #[tokio::test]
+    async fn a_starting_hub_writes_its_known_workers_as_the_farm() {
+        let dir = tempfile::tempdir().unwrap();
+        let (record, path) = (dir.path().join("record"), dir.path().join("nix.conf"));
+        let farm = dir.path().join("farm.json");
+        let caps = WorkerCaps {
+            name: "w".into(),
+            connected_at: Instant::now(),
+            systems: [("x86_64-linux".to_owned(), [].into())].into(),
+            max_jobs: 1,
+        };
+        Known::open(&record.with_file_name("known-workers")).join(&caps, || {});
+        let set = format!(
+            "[nix-config]\npath = {path:?}\nattach-program = '/a'\noversubscribe-percent = 300\nfarm-path = {farm:?}"
+        );
+        let cfg: HubConfig = toml::from_str(&set).unwrap();
+        let chunks = Arc::new(ChunkCache::open(dir.path().join("chunks"), 1 << 20).unwrap());
+        let state = open_state(&cfg, chunks, &record);
+        let Some((percent, rendered)) = state.farm.as_ref() else {
+            panic!("the hub keeps no farm for farm-path");
+        };
+        assert_eq!(*percent, 300);
+        let listed = rendered.borrow().clone();
+        assert_eq!(
+            listed,
+            "{\"machines\":[{\"jobs\":0,\"systems\":{\"x86_64-linux\":[]}}]}\n"
+        );
     }
 
     /// The hub opens the lost keys beside the known workers as it starts.

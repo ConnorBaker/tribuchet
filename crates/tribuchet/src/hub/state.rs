@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex as StdMutex, atomic};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tonic::Status;
 
 use super::chunkcache::ChunkCache;
@@ -153,10 +153,11 @@ pub(super) struct HubState {
     /// Build lifecycle counters scraped by the metrics endpoint.
     pub(super) metrics: Metrics,
     /// When set, the known workers' systems and the connected workers'
-    /// capacity are mirrored to this nix.conf fragment.
-    pub(super) nix_config: Option<NixConfig>,
-    /// Held by the one `FragmentWrite` that writes the fragment at a time.
-    nix_writers: StdMutex<()>,
+    /// capacity are mirrored to this nix.conf fragment, through its one writer.
+    pub(super) nix_config: Option<(NixConfig, watch::Sender<String>)>,
+    /// When set, the known workers are mirrored to a farm file
+    /// (machines::render) at this oversubscribe percent, through its one writer.
+    pub(super) farm: Option<(u32, watch::Sender<String>)>,
     pub(super) chunks: Arc<ChunkCache>,
     pub(super) clientless: clientless::Clientless,
     /// `for_test`'s directory, removed with the state.
@@ -257,8 +258,8 @@ impl HubState {
             listed: StdMutex::default(),
             caps_changed: Notify::default(),
             metrics: Metrics::default(),
-            nix_config,
-            nix_writers: StdMutex::default(),
+            nix_config: nix_config.map(Self::nix_config_writer),
+            farm: None,
             chunks,
             clientless: clientless::Clientless::default(),
             #[cfg(test)]
@@ -271,17 +272,20 @@ impl HubState {
     }
 
     /// Mirror the known workers' systems and the connected workers'
-    /// capacity to the nix.conf fragment, and the known workers to the
-    /// farm-path (regen_machines). Called as the hub starts and after a
-    /// register, deregister, decommission or capacity change. A blocking
-    /// thread writes the files (see `FragmentWrite`): no lock is held
-    /// across file I/O by a runtime thread, and none does any before the
-    /// hub stops.
-    pub(super) fn regen_nix_config(self: &Arc<Self>) {
-        if self.nix_config.is_some() {
-            let write = nixconf::FragmentWrite(self.clone());
-            tokio::task::spawn_blocking(move || drop(write));
-        }
+    /// capacity to the nix.conf fragment, and the known workers to the farm
+    /// (regen_farm). Called as the hub starts, and after a register,
+    /// deregister, decommission or capacity change.
+    pub(super) fn regen_nix_config(&self) {
+        self.regen_farm();
+        let Some((cfg, tx)) = &self.nix_config else {
+            return;
+        };
+        // Render and send under both locks, in a registration's order:
+        // the last sent is the newest.
+        self.known.with_systems(|systems| {
+            let caps = self.worker_caps.lock().unwrap();
+            tx.send_replace(render_nix_config(systems, &caps, cfg));
+        });
     }
 }
 
