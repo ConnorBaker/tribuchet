@@ -55,18 +55,20 @@ const WORKER_COLUMNS: &str = ", worker TEXT, quiet INTEGER";
 const WIDE_COLUMNS: &str =
     ", build TEXT, key TEXT, declared INTEGER, out_path TEXT, frozen_ms INTEGER";
 const VERSION: i64 = 4;
-/// Build profiles (BuildProfile in tribuchet.proto), one row per result
-/// row whose usage had one, keyed by that row's `id`; each list a JSON
-/// array. A record of any version this hub reads gains the table when
-/// this hub opens it, which leaves the version as it is: no fold reads
-/// it, and a hub without profiles leaves it be.
-const PROFILE: &str = "CREATE TABLE IF NOT EXISTS profile (result INTEGER NOT NULL \
-    REFERENCES result(id), running_usec TEXT NOT NULL, cpu_usec TEXT NOT NULL, \
-    runnable_milli TEXT NOT NULL, memory_bytes TEXT NOT NULL)";
-/// A result row's profile row, sent after that result row in one send
-/// (Record::send): the result row is then the last inserted.
-const INSERT_PROFILE: &str = "INSERT INTO profile (result, running_usec, cpu_usec, \
-    runnable_milli, memory_bytes) VALUES (last_insert_rowid(), ?, ?, ?, ?)";
+/// The table of build profiles, which a record gains as a hub that
+/// writes them takes it, whatever its version (one of user_version 1
+/// keeps its own through carry): a hub that does not ignores it, and
+/// no fold reads it. A row per result row whose usage had one, by the
+/// result's at_ms and
+/// id; the others are JSON arrays of the profile's points, one column
+/// per list of BuildProfile in tribuchet.proto.
+const PROFILE: &str = "CREATE TABLE IF NOT EXISTS profile (at_ms INTEGER NOT NULL, \
+  id TEXT NOT NULL, running_usec TEXT NOT NULL, cpu_usec TEXT NOT NULL, runnable TEXT NOT NULL, \
+  memory TEXT NOT NULL);";
+/// A result row's profile row, sent with that result row in one send
+/// (Record::send), so committed with it.
+const INSERT_PROFILE: &str = "INSERT INTO profile (at_ms, id, running_usec, cpu_usec, \
+    runnable, memory) VALUES (?, ?, ?, ?, ?, ?)";
 
 /// The one table of a record of `user_version` 1 that an earlier hub
 /// wrote without row ids. Another hub wrote 1 with `result` and
@@ -145,14 +147,7 @@ fn carry(path: &Path, progress: &Arc<AtomicU64>) -> rusqlite::Result<Option<i64>
              INSERT INTO dispatch (at_ms, build, key, worker, name, {dispatch}) \
              SELECT at_ms, id, key, worker, drv, {dispatch} FROM dispatch_v1 ORDER BY rowid;"
         );
-        // 1's profile table (by at_ms and id) is set aside too: 4's is
-        // by the result row's id.
-        let aside = if count(table, "profile")? == 1 {
-            "ALTER TABLE dispatch RENAME TO dispatch_v1; ALTER TABLE profile RENAME TO profile_v1;"
-        } else {
-            "ALTER TABLE dispatch RENAME TO dispatch_v1;"
-        };
-        (aside, copy)
+        ("ALTER TABLE dispatch RENAME TO dispatch_v1;", copy)
     } else if (entries, plain) == (1, 1) {
         let copy = format!(
             "INSERT INTO result ({columns}) SELECT {columns} FROM result_v1 ORDER BY rowid;"
@@ -234,13 +229,16 @@ fn out_path(req: &BuildRequest) -> Option<String> {
         .map(|(_, p)| p.clone())
 }
 
-/// The values of the `profile` row (INSERT_PROFILE) of a result row.
-fn profile_values(p: &BuildProfile) -> Vec<Value> {
+/// The values of the `profile` row (INSERT_PROFILE) of the result row
+/// at `at_ms` of build `id`.
+fn profile_values(at_ms: i64, id: &str, p: &BuildProfile) -> Vec<Value> {
     fn json<T: ToString>(xs: &[T]) -> Value {
         let xs: Vec<_> = xs.iter().map(T::to_string).collect();
         format!("[{}]", xs.join(",")).into()
     }
     vec![
+        Value::Integer(at_ms),
+        id.to_owned().into(),
         json(&p.running_usec),
         json(&p.cpu_usec),
         json(&p.runnable_milli),
@@ -422,7 +420,7 @@ fn take(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<(Connection, Fi
         let schema = format!("BEGIN; {tables} PRAGMA user_version = {VERSION}; COMMIT;");
         conn.execute_batch(&schema)?;
     }
-    conn.execute(PROFILE, [])?;
+    conn.execute_batch(PROFILE)?;
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     Ok(Some((conn, lock, folded.unwrap_or_default())))
@@ -542,8 +540,9 @@ impl Record {
         let Some(name) = name_of(req) else {
             return;
         };
+        let at_ms = now_ms();
         let values = vec![
-            now_ms().into(),
+            at_ms.into(),
             req.system.clone().into(),
             name.to_owned().into(),
             exit_code.into(),
@@ -566,7 +565,7 @@ impl Record {
         if let Some(p) = &usage.profile {
             rows.push(Row {
                 sql: INSERT_PROFILE,
-                values: profile_values(p),
+                values: profile_values(at_ms, of.build, p),
             });
         }
         self.send(writer.as_ref(), rows);

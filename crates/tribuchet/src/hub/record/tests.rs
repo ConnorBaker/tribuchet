@@ -602,12 +602,12 @@ fn a_lock_file_this_user_cannot_write_still_locks() {
     closed(&first);
 }
 
-/// A result whose usage has a profile gets a `profile` row, keyed by its
-/// result row's `id`, each list a JSON array; one without gets none. A
-/// record written before the table is folded as before and gains it as
-/// this hub opens it.
+/// A result whose usage has a profile gets a `profile` row, by its
+/// result row's at_ms and build id, each list a JSON array; one without
+/// gets none. A record written before the table is folded as before and
+/// gains it as this hub opens it.
 #[test]
-fn a_profile_is_a_row_by_its_results_id_and_an_older_record_gains_its_table() {
+fn a_profile_is_a_row_by_its_results_at_ms_and_id_and_an_older_record_gains_its_table() {
     let (_dir, path) = nowhere();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     run(&path, &format!("{TABLE}; PRAGMA user_version = 2;"));
@@ -634,12 +634,12 @@ fn a_profile_is_a_row_by_its_results_id_and_an_older_record_gains_its_table() {
         .query_row("SELECT count(*) FROM profile", [], |r| r.get(0))
         .unwrap();
     assert_eq!(count, 1, "profile rows");
-    let sql = "SELECT r.id, r.cpu_usec, p.running_usec || ' ' || p.cpu_usec || ' ' || \
-               p.runnable_milli || ' ' || p.memory_bytes \
-               FROM profile p JOIN result r ON r.id = p.result";
-    let got: (i64, i64, String) = conn
-        .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let sql = "SELECT p.at_ms = r.at_ms AND p.id = r.build, p.running_usec || ' ' || \
+               p.cpu_usec || ' ' || p.runnable || ' ' || p.memory \
+               FROM profile p, result r WHERE r.id = 9 AND r.cpu_usec = 3000000";
+    let got: (bool, String) = conn
+        .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap();
     let lists = "[200000,61000] [400000,1921500] [1000,31500] [1073741824,7]";
-    assert_eq!(got, (9, 3_000_000, lists.to_owned()));
+    assert_eq!(got, (true, lists.to_owned()));
 }
