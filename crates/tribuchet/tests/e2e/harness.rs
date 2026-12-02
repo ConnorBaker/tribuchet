@@ -194,6 +194,14 @@ pub fn succeed(node: Node, cmd: &str) -> String {
     succeed_t(node, cmd, 900)
 }
 
+/// Whether `cmd` exits 0 on `node`; a timeout or an ssh transport failure is
+/// a harness error, not a no.
+pub fn succeeds(node: Node, cmd: &str) -> bool {
+    let o = run(node, cmd);
+    check_transport(&o, node, cmd);
+    o.code == 0
+}
+
 /// Run `cmd`, asserting a non-zero *command* exit, returning combined output.
 pub fn fail(node: Node, cmd: &str) -> String {
     let o = run(node, cmd);
@@ -301,6 +309,26 @@ pub fn build_usage(id: &str) -> (i64, i64) {
         v.and_then(|v| v.parse().ok()).unwrap_or(-1)
     };
     (n("frozen_ms="), n("wall_ms="))
+}
+
+/// Runs `cmd` on the hub in the background as the unit `unit`: its output
+/// in /tmp/`unit`.out, its pid in .pid, its exit status in .rc.
+pub fn submit(unit: &str, cmd: &str) {
+    succeed(
+        Node::Hub,
+        &format!(
+            "systemd-run --unit={unit} bash -lc '{cmd} > /tmp/{unit}.out 2>&1 & echo $! > /tmp/{unit}.pid; \
+             rc=0; wait $! || rc=$?; echo $rc > /tmp/{unit}.rc'"
+        ),
+    );
+}
+
+/// The exit status of `submit`'s `unit`, once it ended, within `secs`.
+pub fn ended(unit: &str, secs: u64) -> String {
+    wait_until_succeeds(Node::Hub, &format!("test -s /tmp/{unit}.rc"), secs);
+    succeed(Node::Hub, &format!("cat /tmp/{unit}.rc"))
+        .trim()
+        .to_owned()
 }
 
 pub fn write_file(node: Node, path: &str, content: &str) {

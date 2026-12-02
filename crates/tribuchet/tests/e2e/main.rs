@@ -29,6 +29,7 @@ mod harness;
 mod syscalls;
 mod limits;
 mod spread;
+mod pairs;
 
 use std::thread;
 use std::time::{Duration, Instant};

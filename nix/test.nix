@@ -11,7 +11,12 @@
   # into the VM stores.
   phase,
 }:
-{ pkgs, lib, ... }:
+{
+  pkgs,
+  lib,
+  nodes,
+  ...
+}:
 let
   upstreamPhase = lib.elem phase [
     "builds"
@@ -23,6 +28,10 @@ let
       f = ./tests + "/phase-${phase}.nix";
     in
     if builtins.pathExists f then import f { inherit pkgs lib tribuchet; } else { };
+  # one agent socket per core with agents = "auto", else the phase's count
+  inherit (nodes.worker.virtualisation) cores;
+  auto = nodes.worker.services.tribuchet-worker.agents == "auto";
+  agents = if auto then cores else nodes.worker.services.tribuchet-worker.agents;
   # A phase whose filter matches no test fails before any VM boots,
   # instead of passing with "0 passed".
   listed = lib.optionalString (!upstreamPhase) ''
@@ -437,18 +446,18 @@ in
             "ProtectSystem=strict",
             "RemoveIPC=yes",
         ], confined
-        # the generator made one agent socket per core, or the lifecycle
-        # phase's count of 2
+        # the generator made one agent socket per core, or the phase's
+        # count (the lifecycle phase's 2)
         worker.succeed(
             # one unit per call: with several, is-active succeeds if any is
-            "systemctl is-active tribuchet-agent@1.socket && systemctl is-active tribuchet-agent@2.socket"
+            "systemctl is-active tribuchet-agent@1.socket && systemctl is-active tribuchet-agent@${toString agents}.socket"
         )
-        worker.fail("systemctl is-active tribuchet-agent@3.socket")
+        worker.fail("systemctl is-active tribuchet-agent@${toString (agents + 1)}.socket")
         hub.wait_until_succeeds(
             "journalctl -u tribuchet-hub | grep -q 'worker registered'"
         )
-        # the worker reports this VM's two cores
-        hub.succeed("journalctl -u tribuchet-hub | grep 'worker registered' | grep -cw 'cores=2'")
+        # the worker reports this VM's cores
+        hub.succeed("journalctl -u tribuchet-hub | grep 'worker registered' | grep -cw 'cores=${toString cores}'")
         # The startup sweep activates every agent. Idle ones exit again so
         # they do not pin the binary they were started with.
         worker.wait_until_succeeds(
