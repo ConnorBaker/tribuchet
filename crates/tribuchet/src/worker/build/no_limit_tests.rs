@@ -12,7 +12,7 @@ fn a_build_with_no_limit_never_runs_out_its_time() {
     let none = deadline_at(1000, None);
     assert_eq!(none, None, "a deadline without a limit");
     assert!(!ran_out(none, u64::MAX), "ran out without a deadline");
-    assert_eq!(packing_time(none, u64::MAX), None, "packing");
+    assert_eq!(packing_time(none, u64::MAX, Duration::ZERO), None, "packing");
 }
 
 /// With a limit of an hour a build started at 1000 runs out its time
@@ -25,9 +25,10 @@ fn a_build_with_a_limit_runs_out_its_time_at_its_deadline() {
     assert_eq!(set, Some(4600));
     assert!(!ran_out(set, 4599), "before its deadline");
     assert!(ran_out(set, 4600), "at its deadline");
-    assert_eq!(packing_time(set, 1000), Some(secs(3600)), "what is left");
-    assert_eq!(packing_time(set, 4300), Some(secs(600)), "ten minutes");
-    assert_eq!(packing_time(set, 9000), Some(secs(600)), "past it");
+    let pack = |now| packing_time(set, now, Duration::ZERO);
+    assert_eq!(pack(1000), Some(secs(3600)), "what is left");
+    assert_eq!(pack(4300), Some(secs(600)), "ten minutes");
+    assert_eq!(pack(9000), Some(secs(600)), "past it");
 }
 
 /// An orphaned build's Cleanup is bounded only where the worker sets a
