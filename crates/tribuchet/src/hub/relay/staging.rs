@@ -6,7 +6,6 @@ mod bulk_tests;
 
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
-use std::mem;
 use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::Relaxed;
@@ -26,6 +25,7 @@ use crate::chunker::parse_hashes;
 use crate::chunkio;
 use crate::chunkstore::Hash;
 use crate::errors::{Result, err_msg};
+use crate::hub::Admission;
 use crate::hub::chunkcache::Recipe;
 use crate::hub::state::{HubState, Job};
 use crate::proto::{
@@ -50,6 +50,10 @@ pub(in crate::hub) struct WorkerSession {
     sends: Semaphore,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
+    /// The session's id in `worker_caps`: its slots go into a report.
+    session: u64,
+    /// What the hub may still send it: its idle slots go into a report.
+    admission: Arc<Mutex<Admission>>,
     /// The name the hub knows the worker by, for log lines.
     pub(in crate::hub) worker: String,
     /// The session's channel for chunk frames and tmp dirs.
@@ -61,10 +65,22 @@ pub(in crate::hub) struct WorkerSession {
 }
 
 impl WorkerSession {
+    /// A session of an id no worker gets: they count up from 0.
+    #[cfg(test)]
     pub(in crate::hub) fn new(bulk: chunkio::Bulk<Result<HubMessage, Status>>) -> Self {
+        Self::of(u64::MAX, Arc::default(), bulk)
+    }
+
+    pub(in crate::hub) fn of(
+        session: u64,
+        admission: Arc<Mutex<Admission>>,
+        bulk: chunkio::Bulk<Result<HubMessage, Status>>,
+    ) -> Self {
         Self {
             sends: Semaphore::new(1),
             known: Mutex::new(HashSet::new()),
+            session,
+            admission,
             worker: String::new(),
             bulk,
             wanted: AtomicBool::new(false),

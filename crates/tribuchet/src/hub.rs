@@ -546,7 +546,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
         out_tx.clone(),
     ));
     let mut bulk = tokio::spawn(route_bulk(bulk_rx, router.clone(), bulk_tx.clone()));
-    let mut sess = WorkerSession::new(chunkio::Bulk(bulk_tx));
+    let mut sess = WorkerSession::of(worker_id, admission.clone(), chunkio::Bulk(bulk_tx));
     sess.worker.clone_from(&register.worker_name);
     sess.worker_id = Some(worker_id);
     let sess = Arc::new(sess);

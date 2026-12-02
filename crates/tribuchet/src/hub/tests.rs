@@ -563,3 +563,31 @@ fn a_declaration_is_logged_with_what_is_left_of_it() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("1 passed"), "{text}");
 }
+
+/// A build its worker has not said it started is reported with the
+/// session's idle slots: three of four free, one since sent.
+#[tokio::test(start_paused = true)]
+async fn a_report_names_the_sessions_idle_slots() {
+    testlog::capture();
+    let mut s = session(queued(1), &[]).await;
+    let declared = RequestJob {
+        capacity: 4,
+        assignments: Some(0),
+        free_slots: Some(3),
+    };
+    let msg = Some(worker_message::Msg::RequestJob(declared));
+    s.to_hub.send(WorkerMessage { msg }).await.unwrap();
+    assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 1);
+    // Past one report, heard from within the silence timeout.
+    for _ in 0..5 {
+        let msg = Some(worker_message::Msg::Heartbeat(Heartbeat::default()));
+        s.to_hub.send(WorkerMessage { msg }).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(150)).await;
+    }
+    let line = testlog::line("worker has not said the build started");
+    assert!(line.contains("idle=Some(2)"), "{line}");
+    // Its two slots as it registered, so some agent is free.
+    for field in ["slots=Some(2)", r#"worker_agents="some_free""#] {
+        assert!(line.contains(field), "{field} in {line}");
+    }
+}
