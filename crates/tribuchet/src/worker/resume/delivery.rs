@@ -349,8 +349,7 @@ pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: F
     {
         let mut map = ctx.resumable.lock().unwrap();
         match map.get_mut(key) {
-            // A run killed for a Cancel whose key an assignment took
-            // (adopt_assignment): no result, its dir goes.
+            // A run killed for a cancel, its key since run anew.
             Some(e) if e.dir != fin.dir => {
                 drop(map);
                 remove_build_dir(&fin.dir);

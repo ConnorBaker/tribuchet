@@ -22,7 +22,7 @@ use super::lease::Lease;
 use super::resume::{
     ResumableBuild, ack_delivery, execute_to_finished, record_finished, serve_chunks, try_deliver,
 };
-use super::{CANCELLED, WorkerCtx, hostname, loadavg1, msg};
+use super::{CANCELLED, WorkerCtx, hostname, loadavg1, msg, remove_build_dir};
 use crate::chunkio;
 use crate::config::{Auth, WorkerConfig};
 use crate::errors::{Error, Result, chain, err_ctx, err_msg};
@@ -469,7 +469,7 @@ fn launch_build(
     let ctx = ctx.clone();
     let out_tx = out_tx.clone();
     let key = build.assignment.dedupe_key.clone();
-    ctx.resumable.lock().unwrap().insert(
+    let old = ctx.resumable.lock().unwrap().insert(
         key.clone(),
         ResumableBuild {
             build_id: build.assignment.build_id.clone(),
@@ -493,6 +493,11 @@ fn launch_build(
             worker_name: build.assignment.worker_name.clone(),
         },
     );
+    // A finished run it replaces (one killed for a Cancel) is no result:
+    // its dir goes. An unfinished one's goes as its kill records it.
+    if let Some(old) = old.filter(|o| o.finished.is_some()) {
+        tokio::task::spawn_blocking(move || remove_build_dir(&old.dir));
+    }
     // A producer's attach, told at Started, waits for its listener.
     if let Some(h) = &ctx.handoffs {
         h.expect(&key, &build.assignment.handoff_token, &build.dir);
