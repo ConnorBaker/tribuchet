@@ -81,6 +81,12 @@ impl HubState {
         self.clientless.dispatched.lock().unwrap()
     }
 
+    /// The keys of the builds dispatched now, which strays counts as
+    /// wanted.
+    pub(in crate::hub) fn dispatched_keys(&self) -> Vec<String> {
+        self.dispatched().values().map(|d| d.key.clone()).collect()
+    }
+
     /// List `job` as dispatched to worker session `session` from now.
     /// `resumed`: taken back by key by a worker that holds it, which goes
     /// on with the same run. A given-up build of the same key there is
