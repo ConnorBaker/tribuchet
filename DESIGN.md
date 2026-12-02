@@ -288,7 +288,9 @@ builds it adopts all count, also those past that bound: it starts no
 new build until fewer run. The cleanup of an orphaned agent build
 counts in the same way while it runs. An agent that takes the Adopt
 call and does not answer it within 7 s does not hold up the worker's
-start: its build is dropped like one its agent no longer has.
+start. A build with a deadline keeps its key, its slot and its agent
+until the agent answers or the deadline passes; one without is dropped
+like a build its agent no longer has.
 The hub covers the
 session gap by requeueing instead of failing jobs whose worker
 session died; the attached client sees a pause, not an error. For
