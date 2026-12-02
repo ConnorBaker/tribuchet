@@ -1,6 +1,7 @@
 use super::*;
 use std::collections::HashMap;
 use std::os::fd::IntoRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::mpsc;
 #[cfg(target_os = "linux")]
@@ -203,18 +204,40 @@ fn a_supervised_build_outlasts_its_deadlines_second() {
     let req = start_request(build_id, "sleep 600; exit 3".into(), vec![]);
     let log_w = fs::File::create(dir.path().join("build.log")).unwrap();
     let pack = fs::File::open(&pack_path).unwrap();
-    let build = AgentBuild::start(&socket, &req, &pack, &log_w).unwrap();
+    let mut build = AgentBuild::start(&socket, &req, &pack, &log_w).unwrap();
+    // This agent's builds have no cgroup, so it sent no handle.
+    build.freeze = Some(log_w.try_clone().unwrap());
     let st = ResumeState {
         dedupe_key: String::new(),
         build_id: build_id.into(),
         pid: build.pid,
         spec: sandbox::SandboxSpec::default(),
+        started_unix: unix_now(),
         deadline_unix: Some(unix_now() + 1),
         max_silent_secs: 0,
         agent_socket: socket.clone(),
     };
     let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
-    let fin = build::supervise_agent(&ctx, &st, dir.path().into(), &socket, build);
+    // Whether the arbiter had the build and its handle at some point
+    // of its supervision; the clock only ends a watch nothing ended.
+    let done = AtomicBool::new(false);
+    let until = st.deadline_unix.unwrap() + 600;
+    let (fin, tracked) = thread::scope(|s| {
+        let watch = s.spawn(|| {
+            while !done.load(Ordering::Relaxed) && unix_now() < until {
+                if ctx.arbiter.tracks(&st.dedupe_key) == Some(true) {
+                    return true;
+                }
+                thread::yield_now();
+            }
+            false
+        });
+        let fin = build::supervise_agent(&ctx, &st, dir.path().into(), &socket, build);
+        done.store(true, Ordering::Relaxed);
+        (fin, watch.join().unwrap())
+    });
+    assert!(tracked, "the arbiter never had the build and its handle");
+    assert_eq!(ctx.arbiter.tracks(&st.dedupe_key), None);
     assert_eq!(fin.error, "build timed out");
     assert!(
         Some(unix_now()) > st.deadline_unix,

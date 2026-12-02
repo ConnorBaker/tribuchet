@@ -14,6 +14,7 @@ pub mod agent;
 #[cfg(target_os = "linux")]
 pub(crate) mod agent_spawn;
 mod agents;
+mod arbiter;
 pub mod binfmt;
 mod build;
 mod caps;
@@ -105,6 +106,9 @@ struct WorkerCtx {
     pub(super) recursive_nix: bool,
     /// The per-uid build agents, one leased per build.
     agents: agents::AgentPool,
+    /// Freezes parallel builds behind the oldest one while that one
+    /// keeps every CPU busy.
+    arbiter: Arc<arbiter::Arbiter>,
     /// Dedupe keys of builds the hub cancelled; the supervising loops
     /// abort them. Keyed like the registry, since a resumed build's
     /// build_id changes while it runs.
@@ -461,6 +465,7 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         build_memory_max_bytes: opts.build_memory_max_bytes,
         recursive_nix: opts.recursive_nix,
         agents: agents::AgentPool::new(opts.agent_sockets.clone()),
+        arbiter: arbiter::Arbiter::new(),
     });
 
     // Ready once local setup is done, not once the hub answers: the
@@ -553,6 +558,7 @@ mod tests {
                 claims: build::Claims::default(),
                 import_jobs: 1,
                 chunks: Arc::new(Mutex::new(chunks)),
+                arbiter: arbiter::Arbiter::off(),
             }))
         }
     }

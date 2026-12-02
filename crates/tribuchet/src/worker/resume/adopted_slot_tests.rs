@@ -27,6 +27,7 @@ fn running_build(root: &Path, socket: &Path, id: &str) -> Result<mpsc::Receiver<
         build_id: id.into(),
         pid: 1,
         spec: sandbox::SandboxSpec::default(),
+        started_unix: 0,
         deadline_unix: Some(u64::MAX),
         max_silent_secs: 0,
         agent_socket: socket.to_path_buf(),
