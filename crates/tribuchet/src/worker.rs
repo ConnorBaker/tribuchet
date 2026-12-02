@@ -19,6 +19,7 @@ pub mod binfmt;
 mod build;
 mod caps;
 mod frozen;
+mod handoff;
 mod lease;
 #[cfg(target_os = "linux")]
 mod listening;
@@ -123,6 +124,8 @@ struct WorkerCtx {
     /// Parallel daemon connections importing input NARs per build.
     import_jobs: usize,
     chunks: Arc<Mutex<ChunkStore>>,
+    /// Producers' listeners, where this worker serves the handoff socket.
+    handoffs: Option<Arc<handoff::Handoffs>>,
 }
 
 impl WorkerCtx {
@@ -221,6 +224,9 @@ impl WorkerCtx {
                     return None;
                 }
                 e.cancelled = false;
+                if let Some(h) = &self.handoffs {
+                    h.retoken(&a.dedupe_key, &a.handoff_token);
+                }
                 // No result goes to the new session before it asks.
                 e.adoption = ADOPTIONS.fetch_add(1, Ordering::Relaxed);
                 (e.resuming, e.delivered) = (true, false);
@@ -486,6 +492,7 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         build_memory_max_bytes: opts.build_memory_max_bytes,
         agents: lease::Pool::new(opts.agent_sockets.clone(), opts.max_jobs.max(1) as usize),
         arbiter: arbiter::Arbiter::new(),
+        handoffs: handoff::start(&opts)?,
     });
 
     // Ready once local setup is done, not once the hub answers: the
@@ -577,6 +584,7 @@ mod tests {
                 claims: build::Claims::default(),
                 import_jobs: 1,
                 chunks: Arc::new(Mutex::new(chunks)),
+                handoffs: None,
             }))
         }
     }

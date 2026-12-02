@@ -13,6 +13,7 @@ fn finished(dir: PathBuf) -> FinishedBuild {
         outputs: vec![],
         dir,
         finished_at: Instant::now(),
+        handoff_expired: false,
     }
 }
 

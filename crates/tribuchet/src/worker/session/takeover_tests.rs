@@ -49,6 +49,7 @@ fn ended(dir: &Path, exit_code: i32) -> FinishedBuild {
         outputs: vec![],
         dir: dir.into(),
         finished_at: Instant::now(),
+        handoff_expired: false,
     }
 }
 

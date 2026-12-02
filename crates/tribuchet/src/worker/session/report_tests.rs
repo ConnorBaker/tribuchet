@@ -197,6 +197,7 @@ async fn a_register_reports_held_and_lost_runs_and_forgets_those_told() {
         outputs: vec![],
         dir: dir.path().into(),
         finished_at: Instant::now(),
+        handoff_expired: false,
     };
     let ids = ("b".to_owned(), Some(held));
     ResumableBuild::insert_run(&ctx, "k".into(), ids, dir.path().into(), Some(fin));

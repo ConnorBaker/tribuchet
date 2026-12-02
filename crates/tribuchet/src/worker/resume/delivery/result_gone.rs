@@ -28,6 +28,7 @@ fn hold_result(ctx: &Arc<WorkerCtx>, state: &Path) -> PathBuf {
         outputs: vec![output],
         dir: dir.clone(),
         finished_at: Instant::now(),
+        handoff_expired: false,
     };
     ResumableBuild::insert(ctx, "k".into(), "b".into(), dir.clone(), Some(fin));
     dir

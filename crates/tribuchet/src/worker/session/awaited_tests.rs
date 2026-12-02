@@ -33,6 +33,7 @@ fn finished(state: &Path) -> FinishedBuild {
         outputs: vec![],
         dir,
         finished_at: six_minutes_ago.unwrap(),
+        handoff_expired: false,
     }
 }
 

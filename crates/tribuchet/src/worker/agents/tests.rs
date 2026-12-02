@@ -12,6 +12,7 @@ use crate::errors::chain;
 use crate::proto::BuildProfile;
 use crate::tmpdir::pack_zstd_dir;
 use crate::worker::build::supervise_agent;
+use crate::worker::handoff::{EXPIRED, Handoffs};
 use crate::worker::lease::{Lease, Pool};
 use crate::worker::resume::ResumeState;
 use crate::worker::{WorkerCtx, agent, build, sandbox, unix_now};
@@ -72,6 +73,7 @@ pub(in crate::worker) fn start_request(
         profile: String::new(),
         sandbox_json: None,
         outputs,
+        rpc_socket: None,
         memory_max_bytes: None,
     }
 }
@@ -308,6 +310,7 @@ fn a_supervised_build_outlasts_its_deadlines_second() {
         deadline_unix: Some(unix_now() + 1),
         max_silent_secs: 0,
         agent_socket: socket.clone(),
+        producer: false,
     };
     let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
     // Whether the arbiter had the build and its handle at some point
@@ -859,4 +862,38 @@ fn a_killed_build_that_exits_keeps_its_usage() {
     assert_eq!(fin.error, "build timed out");
     let used = (fin.usage.peak_memory_bytes, fin.usage.oom_killed);
     assert_eq!(used, (1 << 30, true), "the killed build's usage was lost");
+}
+
+/// A producer's run whose listener reached no attach (here that of a
+/// restarted worker, with no record of a handoff) is killed and reported
+/// handoff_expired, with a handoff socket or without; its builder would
+/// otherwise end by itself after 30 s, failing.
+#[test]
+fn a_producer_whose_listener_reached_no_attach_is_killed_as_expired() {
+    for handoffs in [None, Some(Arc::new(Handoffs::default()))] {
+        let dir = tempfile::tempdir().unwrap();
+        let (socket, pack_path) = spawn_test_agent(dir.path()).unwrap();
+        let build_id = "00000000000000000000000000000006";
+        let req = start_request(build_id, "sleep 30; exit 3".into(), vec![]);
+        let log_w = fs::File::create(dir.path().join("build.log")).unwrap();
+        let pack = fs::File::open(&pack_path).unwrap();
+        let build = AgentBuild::start(&socket, &req, &pack, &log_w, None).unwrap();
+        let st = ResumeState {
+            dedupe_key: "k".into(),
+            build_id: build_id.into(),
+            run: None,
+            pid: build.pid,
+            spec: sandbox::SandboxSpec::default(),
+            started_unix: unix_now(),
+            deadline_unix: None,
+            max_silent_secs: 0,
+            agent_socket: socket.clone(),
+            producer: true,
+        };
+        let mut ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+        Arc::get_mut(&mut ctx).unwrap().handoffs = handoffs;
+        let fin = build::supervise_agent(&ctx, &st, dir.path().into(), &socket, build);
+        assert!(fin.handoff_expired, "not an expiry: {}", fin.error);
+        assert_eq!(fin.error, EXPIRED, "the run's error");
+    }
 }

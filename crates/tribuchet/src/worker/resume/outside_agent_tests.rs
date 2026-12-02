@@ -53,6 +53,7 @@ fn a_rescan_leaves_an_adopted_builds_outside_agent_alone() {
         deadline_unix: None,
         max_silent_secs: 0,
         agent_socket: socket.clone(),
+        producer: false,
     };
     st.persist(&dir).unwrap();
     let other = tmp.path().join("other.sock");

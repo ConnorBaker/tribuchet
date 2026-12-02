@@ -42,6 +42,8 @@ pub const CONNECTED_STATUS: &str = "connected to hub";
 mod bulk_tests;
 #[cfg(test)]
 mod connect_tests;
+#[cfg(test)]
+mod started_tests;
 
 pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result<()> {
     let mut endpoint = Endpoint::from_shared(opts.hub.clone())?;
@@ -490,9 +492,16 @@ fn launch_build(
             worker_name: build.assignment.worker_name.clone(),
         },
     );
+    // A producer's attach, told at Started, waits for its listener.
+    if let Some(h) = &ctx.handoffs {
+        h.expect(&key, &build.assignment.handoff_token, &build.dir);
+    }
     tokio::task::spawn_blocking(move || {
         let fin = execute_to_finished(&build, &mut lease, &out_tx, build_timeout);
         drop((build, lease));
+        if let Some(h) = &ctx.handoffs {
+            h.forget(&key);
+        }
         record_finished(&ctx, &key, fin);
     });
 }
@@ -528,6 +537,7 @@ async fn fail_build(
             error: err,
             usage: None,
             run,
+            handoff_expired: false,
         })))
         .await?;
     Ok(())

@@ -80,6 +80,7 @@ fn worker_taking(tmp: &Path, deadline_unix: u64, conns: usize) -> (Arc<WorkerCtx
         deadline_unix: Some(deadline_unix),
         max_silent_secs: 0,
         agent_socket: socket.clone(),
+        producer: false,
     };
     st.persist(&dir).unwrap();
     let ctx = WorkerCtx::for_test(tmp, 1, vec![socket.clone()]).unwrap();
@@ -391,6 +392,7 @@ fn every_agent_is_asked_at_once() {
             deadline_unix: Some(unix_now() + 3600),
             max_silent_secs: 0,
             agent_socket: socket.clone(),
+            producer: false,
         };
         st.persist(&dir).unwrap();
         calls.push(agent(&socket, usize::MAX));

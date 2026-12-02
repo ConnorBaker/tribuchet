@@ -8,7 +8,7 @@ use std::thread;
 
 use super::WorkerCtx;
 use crate::config::WorkerConfig;
-use crate::proto::{BuildAssignment, CLIENT_LIMITS, NETWORK, SystemCaps};
+use crate::proto::{BUILDER_RPC, BuildAssignment, CLIENT_LIMITS, NETWORK, SystemCaps};
 
 /// Nix's `uid-range` system feature: a full 65536-uid range with the
 /// builder as in-namespace root (containers, systemd-nspawn).
@@ -21,8 +21,10 @@ pub(super) fn requires_uid_range(a: &BuildAssignment) -> bool {
 /// baseline: kvm is an x86 device to an emulated guest, and uid-range
 /// under emulation is untested. uid-range needs the delegated cgroup
 /// that spawned agents lack. The builder opens /dev/kvm as a groupless
-/// block uid, so the node must be 0666.
-fn local_features(native: bool, opts: &WorkerConfig) -> Vec<String> {
+/// block uid, so the node must be 0666. Whatever the system: NETWORK
+/// where a build with network gets a network of its own
+/// (`fod_isolation`).
+fn local_features(native: bool, opts: &WorkerConfig, ctx: &WorkerCtx) -> Vec<String> {
     let mut features = vec![
         "nixos-test".to_owned(),
         "benchmark".to_owned(),
@@ -30,12 +32,19 @@ fn local_features(native: bool, opts: &WorkerConfig) -> Vec<String> {
         // Not Nix's: a client's limits are applied on every system.
         CLIENT_LIMITS.to_owned(),
     ];
+    if ctx.fod_isolation {
+        features.push(NETWORK.to_owned());
+    }
     if cfg!(target_os = "linux") && native {
         if kvm_usable(Path::new("/dev/kvm")) {
             features.push("kvm".to_owned());
         }
         if opts.spawn_agents == 0 {
             features.push("uid-range".to_owned());
+        }
+        // A producer's listener reaches only an attach on this host.
+        if ctx.handoffs.is_some() {
+            features.push(BUILDER_RPC.to_owned());
         }
     }
     features
@@ -49,30 +58,14 @@ fn kvm_usable(dev: &Path) -> bool {
 /// Per-system capability list for Register; native systems get the
 /// full feature set, emulated ones only the baseline.
 pub(super) fn system_caps(opts: &WorkerConfig, ctx: &WorkerCtx) -> Vec<SystemCaps> {
-    caps_of(opts, &|s| ctx.emulators.contains_key(s), ctx.fod_isolation)
-}
-
-/// system_caps of a worker that emulates the systems `emulated` says,
-/// and, whatever the system, NETWORK where a build with network gets a
-/// network of its own (`fod_isolation`).
-fn caps_of(
-    opts: &WorkerConfig,
-    emulated: &dyn Fn(&str) -> bool,
-    fod_isolation: bool,
-) -> Vec<SystemCaps> {
-    let [native, foreign] = [true, false].map(|is_native| {
-        let mut features = local_features(is_native, opts);
-        if fod_isolation {
-            features.push(NETWORK.to_owned());
-        }
-        features
-    });
+    let native = local_features(true, opts, ctx);
+    let emulated = local_features(false, opts, ctx);
     opts.systems
         .iter()
         .map(|s| SystemCaps {
             system: s.clone(),
-            features: if emulated(s.as_str()) {
-                foreign.clone()
+            features: if ctx.emulators.contains_key(s) {
+                emulated.clone()
             } else {
                 native.clone()
             },
@@ -112,6 +105,8 @@ pub fn host_system() -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     /// NETWORK is advertised for every system, emulated or not, just
@@ -121,9 +116,14 @@ mod tests {
         let opts: WorkerConfig =
             toml::from_str("hub = \"x\"\nsystems = [\"x86_64-linux\", \"aarch64-linux\"]").unwrap();
         let advertised = |fod_isolation| {
-            let caps = caps_of(&opts, &|s| s == "aarch64-linux", fod_isolation);
-            caps.iter()
-                .map(|c| c.features.contains(&NETWORK.to_owned()))
+            let dir = tempfile::tempdir().unwrap();
+            let mut ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+            let c = Arc::get_mut(&mut ctx).unwrap();
+            c.fod_isolation = fod_isolation;
+            c.emulators.insert("aarch64-linux".into(), "/qemu".into());
+            system_caps(&opts, &ctx)
+                .iter()
+                .map(|c| c.features.iter().any(|f| f == NETWORK))
                 .collect::<Vec<_>>()
         };
         assert_eq!(advertised(true), [true, true]);
@@ -143,8 +143,10 @@ mod tests {
     #[test]
     fn client_limits_are_advertised_for_every_system() {
         let opts: WorkerConfig = toml::from_str("hub = \"x\"").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
         for native in [true, false] {
-            assert!(local_features(native, &opts).contains(&CLIENT_LIMITS.to_owned()));
+            assert!(local_features(native, &opts, &ctx).contains(&CLIENT_LIMITS.to_owned()));
         }
     }
 
@@ -175,5 +177,25 @@ mod tests {
             fs::write(dir.path().join("memory.max"), max).unwrap();
             assert_eq!(memory(), Some(want), "memory.max {max:?}");
         }
+    }
+
+    /// builder-rpc-v0 is advertised where, and only where, the worker
+    /// serves the handoff socket, for its native system.
+    #[test]
+    fn builder_rpc_v0_only_with_the_handoff_socket() {
+        let opts: WorkerConfig =
+            toml::from_str("hub = \"x\"\nsystems = [\"x86_64-linux\", \"aarch64-linux\"]").unwrap();
+        let advertised = |handoff: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+            let c = Arc::get_mut(&mut ctx).unwrap();
+            c.handoffs = handoff.then(Arc::default);
+            c.emulators.insert("aarch64-linux".into(), "/qemu".into());
+            (system_caps(&opts, &ctx).iter())
+                .map(|c| c.features.iter().any(|f| f == BUILDER_RPC))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(advertised(true), [cfg!(target_os = "linux"), false]);
+        assert_eq!(advertised(false), [false, false]);
     }
 }

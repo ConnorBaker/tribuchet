@@ -43,6 +43,7 @@ fn finished(ctx: &Arc<WorkerCtx>, id_len: usize) -> PathBuf {
         outputs: vec![],
         dir: dir.clone(),
         finished_at: Instant::now(),
+        handoff_expired: false,
     };
     ResumableBuild::insert(ctx, "k".into(), String::new(), dir.clone(), Some(fin));
     dir
@@ -246,6 +247,7 @@ fn an_ack_acts_only_for_the_latest_adoption_of_its_key() {
         outputs: vec![],
         dir: dir.clone(),
         finished_at: Instant::now(),
+        handoff_expired: false,
     };
     ResumableBuild::insert(&ctx, "k".into(), "second".into(), dir, Some(fin));
     ack_delivery(&ctx, "k", "first");

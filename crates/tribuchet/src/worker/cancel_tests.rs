@@ -40,6 +40,7 @@ fn holding(state: &Path, cancelled: bool) -> (Arc<WorkerCtx>, PathBuf) {
             outputs: vec![],
             dir: dir.clone(),
             finished_at: Instant::now(),
+            handoff_expired: false,
         }
     });
     ResumableBuild::insert(&ctx, KEY.into(), "first".into(), dir.clone(), finished);
@@ -81,6 +82,7 @@ fn another_job_adopts_a_result_that_is_not_a_cancel() {
             outputs: vec![],
             dir: dir.clone(),
             finished_at: Instant::now(),
+            handoff_expired: false,
         };
         ResumableBuild::insert(
             &ctx,

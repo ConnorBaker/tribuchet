@@ -34,6 +34,17 @@ impl Confinement {
     pub(super) fn kill_block(&self) {}
 }
 
+/// Producers (builder-rpc-v0) run on Linux workers only.
+pub(super) fn rpc_listener(
+    _confinement: &Confinement,
+    _build_dir: &Path,
+    _name: &str,
+) -> io::Result<OwnedFd> {
+    Err(io::Error::other(
+        "producers (builder-rpc-v0) are built on Linux workers only",
+    ))
+}
+
 /// macOS has no cgroup freezer.
 pub(super) fn freeze_handle(
     _confinement: &Confinement,

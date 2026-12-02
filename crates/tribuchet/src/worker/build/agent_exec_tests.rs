@@ -79,6 +79,7 @@ fn supervise(
         deadline_unix: Some(u64::from(u32::MAX)),
         max_silent_secs: 0,
         agent_socket: socket.clone(),
+        producer: false,
     };
     st.persist(&dir).unwrap();
     let (build, _) = agents::AgentBuild::adopt(&socket, "b").unwrap();

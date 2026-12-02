@@ -27,6 +27,7 @@ fn the_reaper_removes_files_off_the_runtime() {
         outputs: vec![],
         dir: dir.clone(),
         finished_at: six_minutes_ago.unwrap(),
+        handoff_expired: false,
     };
     ResumableBuild::insert(&ctx, "k".into(), String::new(), dir, Some(fin));
     let (tx, rx) = mpsc::channel();
@@ -77,6 +78,7 @@ fn a_reaped_result_whose_state_stays_keeps_its_key() {
             outputs: vec![],
             dir: dir.clone(),
             finished_at: six_minutes_ago.unwrap(),
+            handoff_expired: false,
         };
         ResumableBuild::insert(&ctx, key.into(), String::new(), dir, Some(fin));
     }

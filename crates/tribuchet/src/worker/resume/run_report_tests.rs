@@ -30,9 +30,9 @@ fn finished(dir: &Path, exit_code: i32, error: &str) -> FinishedBuild {
         usage: Usage::default(),
         error: error.into(),
         outputs: vec![],
-        extras: vec![],
         dir: dir.into(),
         finished_at: Instant::now(),
+        handoff_expired: false,
     }
 }
 
@@ -120,6 +120,7 @@ fn a_run_its_agent_no_longer_has_is_reported_lost() {
             deadline_unix: None,
             max_silent_secs: 0,
             agent_socket: agent.clone(),
+            producer: false,
         };
         st.persist(&dir).unwrap();
     }
@@ -154,6 +155,7 @@ fn a_started_build_keeps_its_run_in_its_state() {
         let started = reply::Reply::Start(StartReply {
             pid: 1,
             scratch_dir: String::new(),
+            rpc_listener: false,
         });
         framing::send_reply(&conn, started, &[]).unwrap();
         let exit = reply::Reply::Exit(ExitNotice {

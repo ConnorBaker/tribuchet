@@ -95,6 +95,7 @@ fn finished(ctx: &Arc<WorkerCtx>, dir: &Path) -> Vec<u8> {
         }],
         dir: dir.into(),
         finished_at: Instant::now(),
+        handoff_expired: false,
     };
     ResumableBuild::insert(ctx, "k".into(), "held".into(), dir.into(), Some(finished));
     hashes
