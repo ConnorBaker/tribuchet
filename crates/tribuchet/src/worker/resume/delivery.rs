@@ -17,7 +17,6 @@ use std::os::unix::net::UnixStream;
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -29,8 +28,7 @@ use crate::chunkstore::Hash;
 use crate::errors::{Error, Result, chain, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::{
-    BuildProfile, BuildResult, BuildUsage, ChunkFrame, Manifest, ResultGone, RunId, Started,
-    WorkerMessage, worker_message,
+    BuildResult, ChunkFrame, Manifest, ResultGone, RunId, Started, WorkerMessage, worker_message,
 };
 use crate::worker::build::ActiveBuild;
 use crate::worker::lease::Lease;

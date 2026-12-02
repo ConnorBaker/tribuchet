@@ -35,8 +35,6 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
-use super::naming::drv_name;
-use super::record::{Dispatched, cores};
 use super::state::Replay;
 use super::{Admission, Job, Router, WorkerCaps};
 

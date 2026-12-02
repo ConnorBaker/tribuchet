@@ -11,26 +11,26 @@
 #[cfg(test)]
 mod bulk_tests;
 
-use std::collections::{HashMap, HashSet};
-use std::mem;
+use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
-use tonic::transport::server::TcpConnectInfo;
-use tonic::{Request, Response, Status, Streaming};
+use tonic::Status;
+#[cfg(test)]
+use tonic::Streaming;
 
 use crate::chunkio;
-use crate::proto::worker_hub_server::WorkerHub;
-use crate::tailscale;
 
 use crate::proto::{
-    CancelBuild, HubMessage, Register, RequestJob, WorkerMessage, attach_event, hub_message,
-    worker_message,
+    CancelBuild, HubMessage, RequestJob, attach_event, hub_message, worker_message,
 };
+#[cfg(test)]
+use crate::proto::{Register, WorkerMessage};
 
 #[cfg(test)]
 mod abandon_tests;
@@ -84,11 +84,12 @@ mod known;
 
 use crate::errors::{Error, Result, chain};
 use crate::proto::DECLINE_EXIT_CODE;
-use link::{Half, Pending, beat, route_bulk};
+use link::Pending;
 use losses::Dispatch;
 use metrics::Metrics;
-use placement::{Room, Used, hand_over, log_dispatch, placed, quiet, share, wake_all};
-use record::{Dispatched, Of};
+#[cfg(test)]
+use placement::hand_over;
+use placement::{Room, quiet, wake_all};
 use relay::{Inbox, WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
 

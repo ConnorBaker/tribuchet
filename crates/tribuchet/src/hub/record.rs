@@ -12,14 +12,13 @@ use std::iter;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use tokio::sync::oneshot;
 
-use super::placement::{Expected, Used, declared, name_of};
+use super::placement::{Expected, Used};
 use super::state::Job;
 use crate::errors::{Result, err_msg};
 use crate::proto::{BuildProfile, BuildRequest, BuildUsage};

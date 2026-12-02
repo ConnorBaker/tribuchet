@@ -1,7 +1,17 @@
 //! A delivery claimed once per adoption, and the ack that drops its
 //! result.
 
-use super::*;
+use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use tokio::sync::mpsc;
+
+use super::{ResumableBuild, deliver};
+use crate::errors::chain;
+use crate::proto::{RunId, WorkerMessage};
+use crate::worker::logtail::LogTail;
+use crate::worker::{WorkerCtx, remove_build_dir};
 
 /// Numbers the names acked results' dirs move to: each gets its own.
 static ACKED: AtomicU64 = AtomicU64::new(0);

@@ -1,7 +1,20 @@
 //! What the hub asks of its record: open it, hand it results and
 //! dispatches, and stop it.
 
-use super::*;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::thread;
+
+use rusqlite::types::Value;
+use tokio::sync::oneshot;
+
+use super::super::placement::{Used, declared, name_of};
+use super::{
+    Dispatched, INSERT_DISPATCH, INSERT_PROFILE, INSERT_RESULT, Of, Record, Row, Writer, cores,
+    fold, int, now_ms, out_path, profile_values, release, take, write,
+};
+use crate::proto::{BuildRequest, BuildUsage};
 
 impl Record {
     /// Fold the record at `path` into `used` and start its writer.

@@ -1,7 +1,8 @@
 //! A build's usage and profile as the agent tells them and as the hub
 //! is told them.
 
-use super::*;
+use super::{Profile, Usage};
+use crate::proto::{BuildProfile, BuildUsage};
 
 impl From<BuildProfile> for Profile {
     fn from(p: BuildProfile) -> Self {

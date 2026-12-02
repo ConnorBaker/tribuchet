@@ -1,6 +1,11 @@
 //! The log line of a build's dispatch.
 
-use super::*;
+use std::time::Instant;
+
+use super::super::naming::drv_name;
+use super::super::record::{Dispatched, cores};
+use super::super::state::Job;
+use super::{Priority, Used};
 
 /// Log `job`'s dispatch to `worker`: the session's admission, what the
 /// build is taken to use and from which runs, how many other sessions

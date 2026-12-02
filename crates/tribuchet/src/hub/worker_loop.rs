@@ -1,7 +1,33 @@
 //! A worker's session at the hub: its Control and Session streams, the
 //! loop that demuxes what it sends, and the loop that dispatches to it.
 
-use super::*;
+use std::collections::HashSet;
+use std::mem;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::transport::server::TcpConnectInfo;
+use tonic::{Request, Response, Status, Streaming};
+
+use super::link::{Half, beat, route_bulk};
+use super::metrics::Metrics;
+use super::placement::{Room, Used, hand_over, log_dispatch, placed, share, wake_all};
+use super::record::{Dispatched, Of};
+use super::relay::{self, WorkerSession};
+use super::state::{HubState, WorkerCaps};
+use super::{
+    Admission, CapsGuard, PeerAuth, Router, WORKER_SILENCE_TIMEOUT, WorkerSvc, losses,
+    supervise_job,
+};
+use crate::chunkio;
+use crate::errors::{Result, chain};
+use crate::proto::worker_hub_server::WorkerHub;
+use crate::proto::{
+    HubMessage, Register, WorkerMessage, attach_event, hub_message, worker_message,
+};
+use crate::tailscale;
 
 /// Demux worker messages to their builds and enforce the session-wide
 /// silence deadline; closes every build channel on the way out.
