@@ -5,8 +5,8 @@
 //! known, the one whose builds, by the cores and the memory builds of
 //! their names used, weigh least on its cores or on its memory,
 //! whichever they fill more. A short build goes to the slowest workers
-//! it fits on. A session whose worker declared a running-time limit
-//! takes only builds it has the memory for (DESIGN.md, Scale & state).
+//! it fits on. A session takes only builds its worker has the memory
+//! for, where it reported its memory (DESIGN.md, Scale & state).
 
 mod follows;
 mod order;
@@ -231,8 +231,6 @@ struct Seat {
     /// decider may give up weigh.
     clientless: u64,
     clientless_bytes: u64,
-    /// Its worker declared a running-time limit: it admits by memory.
-    limited: bool,
     /// It holds a build, routed or left it by this scan.
     holds: bool,
     /// Each routed build's expected end and bytes.
@@ -251,12 +249,11 @@ fn finish(unit: f64, speed: f64, (load, size): (u64, u64)) -> f64 {
 impl Seat {
     /// Whether it admits a build of `bytes`: its builds' bytes and these
     /// fit its memory, or it holds nothing and is the largest of the
-    /// limited seats serving the build. One with no limit or no memory
-    /// reported admits any.
+    /// seats serving the build. One with no memory reported admits any.
     fn admits(&self, bytes: u64, largest: Option<u64>) -> bool {
         let fits = |m: u64| self.bytes.saturating_add(bytes) <= m;
         let alone = |m: u64| !self.holds && largest.is_none_or(|l| m >= l);
-        !self.limited || self.room.memory.is_none_or(|m| fits(m) || alone(m))
+        self.room.memory.is_none_or(|m| fits(m) || alone(m))
     }
 
     /// When it is expected to have room for `bytes`, from `now`: as its
@@ -322,14 +319,12 @@ pub(super) struct Scan<'a> {
 
 impl<'a> Scan<'a> {
     /// `open`: the builds the clientless decider may give up now.
-    /// `limits`: each session's declared running-time limit.
     pub(super) fn new(
         rooms: &Rooms,
         used: &'a Used,
         asker: u64,
         own: Option<&'a HashSet<String>>,
         open: &HashSet<String>,
-        limits: &HashMap<u64, Option<Duration>>,
         now: Instant,
     ) -> Self {
         let rooms = rooms.lock().unwrap();
@@ -353,7 +348,6 @@ impl<'a> Scan<'a> {
                         speed: used.speed(&room.caps.name),
                         clientless,
                         clientless_bytes,
-                        limited: limits.get(id).is_some_and(Option::is_some),
                         holds: !builds.is_empty(),
                         ends: builds.values().map(|b| (b.ends, b.bytes)).collect(),
                     });
@@ -377,7 +371,7 @@ impl<'a> Scan<'a> {
     /// session with an idle slot that would take it were its builds with
     /// no client given up, and does not, wants it. Where no seat with an
     /// idle slot admits it (Seat::admits) nor the asker, it waits. Past
-    /// AGE it keeps the limited seat serving it that has room for it
+    /// AGE it keeps the seat serving it that has room for it
     /// soonest (frees; a tie, the oldest), one build to a seat, which
     /// takes later builds of this scan only as EASY's backfill (Mu'alem
     /// and Feitelson, 2001).
@@ -389,8 +383,8 @@ impl<'a> Scan<'a> {
         let bytes = self.used.peak(&job.req);
         let secs = self.used.expected(&job.req).secs;
         let serves = |s: &Seat| s.room.caps.serves(&job.req.system, &job.features);
-        // The largest of the seats serving it that admit by memory.
-        let serving = self.seats.iter().filter(|s| s.limited && serves(s));
+        // The largest of the seats serving it that reported memory.
+        let serving = self.seats.iter().filter(|s| serves(s));
         let largest = serving.filter_map(|s| s.room.memory).max();
         let asker = self.seats.iter().position(|s| s.asks);
         let kept = asker.and_then(|i| self.kept.get(&i));
@@ -465,7 +459,7 @@ impl<'a> Scan<'a> {
             let aged = self.now.saturating_duration_since(job.queued_at) >= AGE;
             if aged {
                 let fit = |m: u64| bytes <= m || Some(m) == largest;
-                let fits = |s: &Seat| s.limited && serves(s) && s.room.memory.is_some_and(fit);
+                let fits = |s: &Seat| serves(s) && s.room.memory.is_some_and(fit);
                 let soonest = (self.seats.iter().enumerate())
                     .filter(|(i, s)| fits(s) && !self.kept.contains_key(i))
                     .map(|(i, s)| (s.frees(bytes, self.now), i))

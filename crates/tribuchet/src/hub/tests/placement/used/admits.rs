@@ -76,11 +76,11 @@ async fn a_worker_with_a_limit_takes_a_build_only_with_memory_for_it() {
     assert_eq!(taken, Some(format!("{:032x}", 1)), "taken short of memory");
 }
 
-/// The same course with no limit declared takes as before.
+/// The same course with no limit declared: it admits by memory as well.
 #[tokio::test]
-async fn a_worker_without_a_limit_takes_as_before() {
+async fn a_worker_without_a_limit_admits_by_memory_too() {
     let taken = short_of_memory(false).await;
-    assert_eq!(taken, Some(format!("{:032x}", 0)), "a wait without a limit");
+    assert_eq!(taken, Some(format!("{:032x}", 1)), "no limit took it short of memory");
 }
 
 /// The asker short of memory leaves a build to a worker with room for
@@ -165,9 +165,8 @@ fn reserve() -> Reserve {
 impl Reserve {
     fn scan(&self, asker: &CapsGuard, now: Instant) -> Scan<'_> {
         let s = &self.state;
-        let limits = s.build_timeouts.lock().unwrap().clone();
         let open = HashSet::new();
-        Scan::new(&s.rooms, &s.used, asker.id, None, &open, &limits, now)
+        Scan::new(&s.rooms, &s.used, asker.id, None, &open, now)
     }
 }
 
@@ -194,31 +193,31 @@ fn a_build_that_waited_age_keeps_the_worker_with_room_soonest() {
     assert!(at_a.keeps(&mid, true), "the worker kept was not the soonest");
 }
 
-/// A worker that declared no limit is kept for no build: with b's limit
-/// unset, a is kept, though b has room sooner, and a later build that
-/// outlasts a's room and fits nowhere beside it waits there.
+/// A worker that declared no limit is kept as one with: with b's limit
+/// unset, b, with room soonest, is still kept, so a takes a later build
+/// that outlasts b's room.
 #[test]
-fn a_worker_without_a_limit_is_kept_for_none() {
+fn a_worker_without_a_limit_is_kept_as_one_with() {
     let r = reserve();
     r.state.build_timeouts.lock().unwrap().insert(r.b.id, None);
     let mid = named_job(3, "mid-1");
     let mut at_a = r.scan(&r.a, r.now);
     assert!(!at_a.keeps(&r.big, true));
-    assert!(!at_a.keeps(&mid, true), "a worker without a limit was kept");
+    assert!(at_a.keeps(&mid, true), "a kept, not b without a limit");
 }
 
 /// The largest is the largest of the workers serving the build that
-/// admit by memory: a busy 64 GiB worker without a limit does not make an
-/// empty 16 GiB limited one keep a 32 GiB build waiting.
+/// reported memory: a busy 64 GiB worker without a limit keeps an empty
+/// 16 GiB one from taking a 32 GiB build.
 #[tokio::test]
-async fn a_worker_without_a_limit_is_never_the_largest() {
+async fn a_worker_without_a_limit_may_be_the_largest() {
     let state = hub();
     state.used.learn(&named("huge-1"), &peaked(32, 1));
     let x = ending(&state, 1, (8, 16), &[]);
     let big = ending(&state, 0, (8, 64), &[(8, None)]);
     state.build_timeouts.lock().unwrap().insert(big.id, None);
     let _client = queue_named(&state, 0, "huge-1").await;
-    assert!(take(&state, &x).await.is_some(), "largest unlimited");
+    assert!(take(&state, &x).await.is_none(), "taken by a smaller one");
 }
 
 /// A routed build is expected to end its expected seconds after it is
