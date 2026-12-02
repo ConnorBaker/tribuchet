@@ -16,8 +16,9 @@ pub(super) use speed::quiet;
 pub(super) use used::{Expected, Used, declared, name_of};
 
 use std::cmp;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::poll_fn;
+use std::mem;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,7 @@ use std::task::Poll;
 
 use tokio::sync::Notify;
 
+use super::state::Replay;
 use super::{Admission, Job, Router, WorkerCaps};
 
 /// The seconds at factor 1 under which a build is short: it is left
@@ -52,6 +54,10 @@ pub(super) struct Room {
     handing: AtomicBool,
     /// Stored, so that a wake sent while its loop is busy is not lost.
     pub(super) wake: Notify,
+    /// The builds with a client a scan left away from it, or kept from
+    /// it, only for its builds with no client, by id, until the
+    /// clientless decider takes them.
+    wants: Mutex<HashMap<String, Arc<Replay>>>,
 }
 
 /// The connected sessions by id: the oldest comes first.
@@ -73,7 +79,19 @@ impl Room {
             memory: memory.filter(|m| *m > 0),
             handing: AtomicBool::new(false),
             wake: Notify::new(),
+            wants: Mutex::default(),
         }
+    }
+
+    /// Whether its worker's last declaration left it a build to take.
+    pub(super) fn has_free(&self) -> bool {
+        self.admission.lock().unwrap().free > 0
+    }
+
+    /// The builds with a client that its builds with no client kept from
+    /// it since the last call.
+    pub(super) fn take_wants(&self) -> HashMap<String, Arc<Replay>> {
+        mem::take(&mut *self.wants.lock().unwrap())
     }
 }
 
@@ -117,6 +135,10 @@ struct Seat {
     bytes: u64,
     /// Its worker's speed factor, where it was compared with another.
     speed: Option<f64>,
+    /// Of its builds' milli-cores and bytes, what those the clientless
+    /// decider may give up weigh.
+    clientless: u64,
+    clientless_bytes: u64,
 }
 
 /// How long a build of `unit` seconds at factor 1 takes on a worker
@@ -146,11 +168,13 @@ pub(super) struct Scan<'a> {
 }
 
 impl<'a> Scan<'a> {
+    /// `open`: the builds the clientless decider may give up now.
     pub(super) fn new(
         rooms: &Rooms,
         used: &'a Used,
         asker: u64,
         own: Option<&'a HashSet<String>>,
+        open: &HashSet<String>,
     ) -> Self {
         let rooms = rooms.lock().unwrap();
         let idle_of = |r: &Room| r.admission.lock().unwrap().idle();
@@ -160,6 +184,10 @@ impl<'a> Scan<'a> {
                 if !room.handing.load(Ordering::SeqCst) {
                     let builds = room.router.builds.lock().unwrap();
                     let bytes = builds.values().map(|b| b.bytes);
+                    let open = builds.iter().filter(|(b, _)| open.contains(*b));
+                    let (clientless, clientless_bytes) = open.fold((0, 0), |(w, m), (_, b)| {
+                        (w + b.weight, u64::saturating_add(m, b.bytes))
+                    });
                     seats.push(Seat {
                         room: room.clone(),
                         asks: *id == asker,
@@ -167,6 +195,8 @@ impl<'a> Scan<'a> {
                         builds: builds.values().map(|b| b.weight).sum(),
                         bytes: bytes.fold(0, u64::saturating_add),
                         speed: used.speed(&room.caps.name),
+                        clientless,
+                        clientless_bytes,
                     });
                 }
             }
@@ -181,7 +211,8 @@ impl<'a> Scan<'a> {
 
     /// Whether the asking session takes `job` if it comes to it. If
     /// not, the session it is left to is woken and has a slot less
-    /// and a build more.
+    /// and a build more. A session with an idle slot that would take it
+    /// were its builds with no client given up, and does not, wants it.
     pub(super) fn keeps(&mut self, job: &Job) -> bool {
         if self.own.is_some_and(|keys| keys.contains(&job.key)) {
             return true;
@@ -234,6 +265,25 @@ impl<'a> Scan<'a> {
         // Of equals the asker, then the first, which is the oldest.
         let seats = self.seats.iter().enumerate().filter(|(_, s)| free(s));
         let least = seats.min_by(|(_, a), (_, b)| order(a, b).then(b.asks.cmp(&a.asks)));
+        // A seat with an idle slot that would take the build were its
+        // builds with no client given up, and does not, wants them given
+        // up (as integration's Rooms::passes, rank.rs lost_only_to_them).
+        if let Some((won, win)) = least {
+            for (i, s) in self.seats.iter().enumerate().filter(|(_, s)| free(s)) {
+                let freed = Seat {
+                    room: s.room.clone(),
+                    builds: s.builds.saturating_sub(s.clientless),
+                    bytes: s.bytes.saturating_sub(s.clientless_bytes),
+                    clientless: 0,
+                    clientless_bytes: 0,
+                    ..*s
+                };
+                if i != won && order(&freed, win).is_lt() && !order(s, win).is_lt() {
+                    let mut wants = s.room.wants.lock().unwrap();
+                    wants.insert(job.id.clone(), job.replay.clone());
+                }
+            }
+        }
         let Some((at, seat)) = least.filter(|(_, s)| !s.asks) else {
             return true;
         };

@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
@@ -48,6 +49,15 @@ pub(in crate::hub) struct Replay {
     told_waiting: AtomicU8,
     /// The build was left to a better room before (`first_left`).
     left: AtomicBool,
+    /// Since when it has had no client, and when its current run
+    /// started: kept across its dispatches (state/clientless.rs).
+    hold: StdMutex<Hold>,
+}
+
+#[derive(Default)]
+struct Hold {
+    clientless: Option<Instant>,
+    run: Option<Instant>,
 }
 
 /// What a Replay shares with its subscribers' readers.
@@ -275,6 +285,7 @@ impl Replay {
         if inner.closed {
             return None;
         }
+        self.hold.lock().unwrap().clientless = None;
         let late = inner.base > 0;
         if late {
             let (tx, rx) = mpsc::channel(SUB_CHANNEL_SLACK);
@@ -404,6 +415,33 @@ impl Drop for Replay {
     fn drop(&mut self) {
         self.shared.dropped.store(true, Ordering::Relaxed);
         self.shared.grew.notify_waiters();
+    }
+
+    /// Note whether the build has a client at the check at `now`: it has
+    /// had none since the first check that found none, across
+    /// dispatches, until a client subscribes again (clientless).
+    pub(in crate::hub) fn checked(&self, has_client: bool, now: Instant) {
+        let mut h = self.hold.lock().unwrap();
+        if has_client {
+            h.clientless = None;
+        } else {
+            h.clientless.get_or_insert(now);
+        }
+    }
+
+    /// Since when the build has had no client, as of the latest check.
+    pub(in crate::hub) fn clientless(&self) -> Option<Instant> {
+        self.hold.lock().unwrap().clientless
+    }
+
+    /// When the build's current run started, as of its dispatch at `now`:
+    /// a resume keeps the run, a fresh dispatch starts one.
+    pub(in crate::hub) fn run_since(&self, resumed: bool, now: Instant) -> Instant {
+        let mut h = self.hold.lock().unwrap();
+        match h.run {
+            Some(run) if resumed => run,
+            _ => *h.run.insert(now),
+        }
     }
 }
 

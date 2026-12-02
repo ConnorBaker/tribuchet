@@ -406,7 +406,8 @@ fn the_speeds_are_each_workers_factor_and_weight() {
 /// Why `asker` leaves the build queued first to another session.
 async fn why(state: &Arc<HubState>, asker: &CapsGuard) -> &'static str {
     let queue = state.queue.lock().await;
-    let mut scan = Scan::new(&state.rooms, &state.used, asker.id, None);
+    let none = HashSet::new();
+    let mut scan = Scan::new(&state.rooms, &state.used, asker.id, None, &none);
     assert!(!scan.keeps(&queue[0]), "kept");
     scan.why
 }

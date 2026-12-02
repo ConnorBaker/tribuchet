@@ -27,6 +27,8 @@ use crate::fsutil::io_ctx;
 use super::strays::Run;
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
+#[path = "state/clientless.rs"]
+pub(super) mod clientless;
 #[path = "state/demand.rs"]
 mod demand;
 #[path = "state/inflight.rs"]
@@ -145,6 +147,7 @@ pub(super) struct HubState {
     /// Held by the one `FragmentWrite` that writes the fragment at a time.
     nix_writers: StdMutex<()>,
     pub(super) chunks: Arc<ChunkCache>,
+    pub(super) clientless: clientless::Clientless,
     /// `for_test`'s directory, removed with the state.
     #[cfg(test)]
     scratch: Option<tempfile::TempDir>,
@@ -245,6 +248,7 @@ impl HubState {
             nix_config,
             nix_writers: StdMutex::default(),
             chunks,
+            clientless: clientless::Clientless::default(),
             #[cfg(test)]
             scratch: None,
         }
@@ -315,11 +319,14 @@ impl HubState {
 
     pub(super) async fn take_job(&self, caps: &WorkerCaps, worker: u64) -> Option<Job> {
         loop {
+            // Read before the queue lock, afresh on each pass.
+            let open = self.open_clientless();
             let job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
                 let all = self.worker_caps.lock().unwrap();
-                let mut scan = Scan::new(&self.rooms, &self.used, worker, held.get(&worker));
+                let own = held.get(&worker);
+                let mut scan = Scan::new(&self.rooms, &self.used, worker, own, &open);
                 let pos = queue
                     .iter()
                     .position(|j| may_take(caps, &held, &all, worker, j) && scan.keeps(j))?;

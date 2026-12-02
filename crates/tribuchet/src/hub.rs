@@ -36,6 +36,8 @@ use crate::proto::{
 mod abandon_tests;
 mod chunkcache;
 #[cfg(test)]
+mod clientless_tests;
+#[cfg(test)]
 mod departure;
 mod link;
 #[cfg(test)]
@@ -532,7 +534,6 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
     let mut bulk = tokio::spawn(route_bulk(bulk_rx, router.clone(), bulk_tx.clone()));
     let mut sess = WorkerSession::of(worker_id, admission.clone(), chunkio::Bulk(bulk_tx));
     sess.worker.clone_from(&register.worker_name);
-    sess.worker_id = Some(worker_id);
     let sess = Arc::new(sess);
 
     'outer: loop {
@@ -565,10 +566,6 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
                 a.sent += 1;
                 break (job, false, *a, register.cores);
             }
-            // Took nothing: whether a client's build waits here decides
-            // if this session's builds with no client are given up.
-            sess.wanted
-                .store(state.waits(&caps, worker_id).await, Ordering::Relaxed);
             // notify_waiters() wakes only current waiters; the timeout
             // closes the race between checking the queue and awaiting.
             tokio::select! {
@@ -631,7 +628,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             out_tx.clone(),
             in_rx,
             sess.clone(),
-            (worker_id, register.worker_name.clone()),
+            (worker_id, register.worker_name.clone(), resumed),
             admission.clone(),
         ));
     }
@@ -728,7 +725,8 @@ async fn decline(state: &HubState, job: &Job, why: &str, keep: bool) -> usize {
 }
 
 /// Run one dispatched job and settle it: finish, requeue, decline or fail.
-/// `worker` is the session's id and worker name.
+/// `worker` is the session's id, its worker name, and whether it took the
+/// job back by key.
 async fn supervise_job(
     state: Arc<HubState>,
     mut job: Job,
@@ -736,14 +734,17 @@ async fn supervise_job(
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: Inbox,
     sess: Arc<WorkerSession>,
-    worker: (u64, String),
+    worker: (u64, String, bool),
     admission: Arc<Mutex<Admission>>,
 ) {
     let running = state.metrics.running(&job.req.system);
+    let listed = state.list_dispatch(&job, worker.0, worker.2);
     let mut dispatch = Dispatch::default();
     let bulk = sess.bulk.0.clone();
     let quiet = router.runs_quiet(&job.id);
     let res = run_job(&state, &job, &out_tx, in_rx, sess, quiet, &mut dispatch).await;
+    // Before a requeue lists the build again elsewhere.
+    drop(listed);
     router.unregister(&job.id);
     let dispatched = dispatch.sent;
     if !dispatched {

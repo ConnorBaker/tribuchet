@@ -515,6 +515,19 @@ path, is therefore set aside and returned at every rescan. One whose
 path holds whitespace, which the table prints raw, is left to the
 build started on it.
 
+A build with no attach client is kept while no waiting build wants its
+slot, however long. Under demand, one whose clients have
+all been gone 14 s is given up, the one with the least work sunk (its
+run time) first, and no more than the waiting builds can use, counted
+hub-wide (`hub/state/clientless.rs`); and one of a worker's, for each
+build with a client that placement left away from that worker's idle
+slot, or kept from it, only for its builds with no client (gone 14 s;
+`hub/placement.rs`); and one that, as its worker's CPU arbiter's
+leader, keeps a build with a client frozen (gone 14 s). None that a
+worker holds from
+before a hub restart and no dispatch claims is given up: it runs to
+completion.
+
 ## Known limitations (MVP)
 
 * Workers run up to `max-jobs` concurrent builds over one session; a
@@ -536,11 +549,8 @@ build started on it.
   runs.
 * An output delivery fails its build when the hub's chunk cache cannot
   store or read back a chunk of it.
-* Cancellation is lazy: a dispatched build whose attach clients are
-  all gone is killed only after a grace period, and then only once a
-  client's queued build waits for a slot of its worker or the clients
-  have been gone for five minutes; an abandoned queued job is dropped
-  when a worker would have picked it up, not immediately.
+* An abandoned queued job is dropped when a worker would have picked
+  it up, not immediately.
 * A build's timeout and max-silent-time count the time it runs: the
   time its cgroup was frozen (`frozen_usec` in `cgroup.stat.local`,
   Linux 6.18 or later; zero where there is no such count) is left

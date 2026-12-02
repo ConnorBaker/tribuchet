@@ -23,25 +23,24 @@
 //! for crashes: the journal is read by time, so one crash of another
 //! client's worker can read as the hub's; three in a row of the same
 //! request make that rare. A wait ends too, failing the build, once the
-//! build has had no attach client for CANCEL_GRACE, the rule run_job
-//! applies to a dispatched build (relay.rs), which cannot run while the
-//! build waits here.
+//! clientless decider gives the build up (state/clientless.rs), the rule
+//! run_job follows for a dispatched build (relay.rs), which cannot run
+//! while the build waits here.
 
 mod evidence;
 
 use std::collections::HashSet;
 use std::io::ErrorKind;
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use harmonia_store_remote::{
     ConnectionPool, DaemonError, DaemonErrorKind, DaemonResult, PooledConnectionGuard,
 };
-use tokio::time::{Instant, interval, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
+use tokio_util::sync::CancellationToken;
 
 pub(in crate::hub) use evidence::Evidence;
 
-use super::CANCEL_GRACE;
 use crate::errors::{Result, err_msg};
 use crate::hub::state::{HubState, Job, Wait};
 use crate::worker::unix_now;
@@ -59,8 +58,6 @@ const RETRY_MAX: Duration = Duration::from_secs(30);
 /// The wait for a free connection has no bound: past ANSWER the clients
 /// are told, and the build keeps its place in the pool's queue.
 pub(in crate::hub) const ANSWER: Duration = Duration::from_mins(1);
-/// How often a wait checks for its clients: as often as run_job does.
-const ABANDON_CHECK: Duration = Duration::from_secs(2);
 /// The handshake, the request every attempt makes on a new connection.
 const CONNECT: &str = "the handshake";
 
@@ -158,9 +155,8 @@ pub(in crate::hub) struct DaemonWait<'a> {
     /// run(c, r): the class and request of the failures in a row that
     /// end the attempts so far, and how many there are.
     run: Option<(Failure, String, u32)>,
-    /// Since when the build has had no attach client, as seen by the
-    /// checks of every wait so far.
-    unheard: Mutex<Option<Instant>>,
+    /// Cancelled when the clientless decider gives the build up.
+    given_up: CancellationToken,
     /// The journal's crash lines counted so far: an attempt reads the
     /// journal from the second it began, which can reach a crash an
     /// earlier attempt counted.
@@ -175,7 +171,7 @@ impl<'a> DaemonWait<'a> {
             delay: RETRY_FIRST,
             failures: 0,
             run: None,
-            unheard: Mutex::new(None),
+            given_up: state.given_up(&job.id),
             crashes: HashSet::new(),
         }
     }
@@ -230,28 +226,15 @@ impl<'a> DaemonWait<'a> {
         })
     }
 
-    /// The outcome of `op`, unless the build is abandoned first: it has
-    /// had no attach client for CANCEL_GRACE, checked every ABANDON_CHECK
-    /// as run_job does, the time counted across the wait's attempts and
-    /// backoffs. Its error fails the build, which cancels it on a
-    /// worker that has it (hub.rs supervise_job).
+    /// The outcome of `op`, unless the clientless decider gives the build
+    /// up first, as run_job follows it. Its error fails the build, which
+    /// cancels it on a worker that has it (hub.rs supervise_job).
     async fn heed<T>(&self, op: impl Future<Output = T>) -> Result<T> {
-        let abandoned = async {
-            let mut check = interval(ABANDON_CHECK);
-            loop {
-                check.tick().await;
-                let heard = self.job.replay.has_subscribers().await;
-                let mut since = self.unheard.lock().unwrap_or_else(PoisonError::into_inner);
-                if heard {
-                    *since = None;
-                } else if since.get_or_insert_with(Instant::now).elapsed() > CANCEL_GRACE {
-                    return;
-                }
-            }
-        };
         tokio::select! {
             out = op => Ok(out),
-            () = abandoned => Err(err_msg("no attach client left; cancelling build")),
+            () = self.given_up.cancelled() => {
+                Err(err_msg("no attach client left; cancelling build"))
+            }
         }
     }
 

@@ -15,11 +15,9 @@ use staging::Staging;
 pub(super) use staging::WorkerSession;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tokio::time::Instant;
 use tonic::Status;
 
 use super::WORKER_SILENCE_TIMEOUT;
@@ -34,48 +32,9 @@ use crate::proto::{
     attach_event, hub_message, worker_message,
 };
 
-/// How long a dispatched build may run with no attach client listening
-/// before the hub may cancel it on the worker for a build that waits.
+/// How long a run a worker holds may go unwanted before the hub cancels
+/// it as a stray (strays.rs).
 pub(super) const CANCEL_GRACE: Duration = Duration::from_secs(10);
-
-/// How long such a build is kept for a client that may come back while
-/// no build waits for its slot: as long as a worker keeps a finished
-/// build nobody resumed.
-pub(super) const KEEP: Duration = Duration::from_mins(5);
-
-/// Whether a build whose clients have been gone for `gone` is given up;
-/// `wanted`: a client's queued build waits for a slot of its session.
-pub(super) fn given_up(gone: Duration, wanted: bool) -> bool {
-    gone > CANCEL_GRACE && (wanted || gone > KEEP)
-}
-
-impl WorkerSession {
-    /// Whether this session's build keyed `key`, its clients gone, is
-    /// wanted given up past the grace: a client's queued build waits for
-    /// a slot here, or, by this worker's last heartbeat, it leads its CPU
-    /// arbiter while a build with a client is held frozen.
-    async fn wants_gone(&self, state: &HubState, key: &str) -> bool {
-        if self.wanted.load(Ordering::Relaxed) {
-            return true;
-        }
-        let frozen: Vec<Arc<Replay>> = {
-            let frozen_by = state.frozen_by.lock().unwrap();
-            let inflight = state.inflight.lock().unwrap();
-            let own = self.worker_id.and_then(|w| frozen_by.get(&w));
-            own.filter(|(leader, _)| leader == key)
-                .into_iter()
-                .flat_map(|(_, keys)| keys)
-                .filter_map(|k| inflight.by_key.get(k).cloned())
-                .collect()
-        };
-        for replay in frozen {
-            if replay.has_subscribers().await {
-                return true;
-            }
-        }
-        false
-    }
-}
 
 /// Send `msg` on a stream of the worker's session: bounded, as the
 /// worker's silence is (WORKER_SILENCE_TIMEOUT).
@@ -131,10 +90,11 @@ pub(super) async fn run_job(
     .await?;
     dispatch.sent = true;
 
-    let mut abandoned_since: Option<Instant> = None;
     let mut cancel_sent = false;
+    // Cancelled when the clientless decider gives the build up.
+    let given_up = state.given_up(&job.id);
     // An interval, not a per-iteration sleep: a build that logs
-    // continuously must not starve the abandonment check.
+    // continuously must not starve the check for a later dispatch.
     let mut abandon_check = tokio::time::interval(Duration::from_secs(2));
     abandon_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -144,25 +104,29 @@ pub(super) async fn run_job(
                 r?;
                 continue;
             }
-            _ = abandon_check.tick(), if !cancel_sent => {
-                staging.report_if_due();
-                if job.replay.has_subscribers().await {
-                    abandoned_since = None;
-                } else if given_up(
-                    abandoned_since.get_or_insert_with(Instant::now).elapsed(),
-                    sess.wants_gone(state, &job.key).await,
-                ) {
-                    tracing::info!(id = job.id, "no attach client left; cancelling build");
-                    job.unlist();
-                    send(
-                        out_tx,
-                        hub_message::Msg::Cancel(CancelBuild {
-                            build_id: job.id.clone(),
-                            dedupe_key: job.key.clone(),
-                        }),
-                    )
-                    .await?;
-                    cancel_sent = true;
+            () = given_up.cancelled(), if !cancel_sent => {
+                tracing::info!(id = job.id, "no attach client left; cancelling build");
+                job.unlist();
+                send(
+                    out_tx,
+                    hub_message::Msg::Cancel(CancelBuild {
+                        build_id: job.id.clone(),
+                        dedupe_key: job.key.clone(),
+                    }),
+                )
+                .await?;
+                cancel_sent = true;
+                continue;
+            }
+            _ = abandon_check.tick() => {
+                if !cancel_sent {
+                    staging.report_if_due();
+                }
+                // Its worker delivers to the dispatch that took its key
+                // over: nothing more comes for this one.
+                if cancel_sent && state.superseded(&job.id) {
+                    tracing::info!(id = job.id, "taken over by a later dispatch of its key");
+                    return Ok(None);
                 }
                 continue;
             }

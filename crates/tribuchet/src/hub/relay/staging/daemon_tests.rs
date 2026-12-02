@@ -151,15 +151,24 @@ async fn a_silent_daemon_and_a_refused_handshake_are_waited_on() {
     }
 }
 
-/// A build whose clients all left while it waits on the daemon fails
-/// within CANCEL_GRACE and a check, as run_job cancels a dispatched one,
-/// instead of holding its worker for the outage.
+/// A build whose clients all left while it waits on the daemon is kept
+/// while no build wants its slot, as run_job keeps a dispatched one, and
+/// its wait fails once the clientless decider gives it up for a queued
+/// build with a client, instead of holding its worker for the outage.
 #[tokio::test(start_paused = true)]
 async fn a_wait_ends_once_its_clients_left() {
     let dir = tempfile::tempdir().unwrap();
-    let state = hub_with(dir.path(), Daemon::Drops, 1);
+    let state = std::sync::Arc::new(hub_with(dir.path(), Daemon::Drops, 1));
+    let caps = crate::hub::state::WorkerCaps {
+        name: "w".into(),
+        connected_at: std::time::Instant::now(),
+        systems: [(String::new(), std::collections::HashSet::new())].into(),
+        max_jobs: 1,
+    };
+    state.worker_caps.lock().unwrap().insert(0, caps);
     let j = job(0);
     let mut client = j.replay.subscribe().await;
+    let _listed = state.list_dispatch(&j, 0, false);
     let paths = [PATH.to_owned()];
     let query = query_path_infos(&state, &j, &paths);
     tokio::pin!(query);
@@ -172,6 +181,11 @@ async fn a_wait_ends_once_its_clients_left() {
         } => {}
     }
     drop(client);
+    let kept = timeout(Duration::from_mins(1), &mut query).await;
+    assert!(kept.is_err(), "ended with no build waiting for its slot");
+    let waiting = job(1);
+    let _waits = waiting.replay.subscribe().await;
+    state.queue.lock().await.push_back(waiting);
     let ended = timeout(Duration::from_secs(20), query).await;
     let failed = error(ended.expect("the wait outlived its clients"));
     assert!(failed.contains("no attach client left"), "{failed}");
