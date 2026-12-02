@@ -16,6 +16,7 @@ impl Replay {
         Self {
             shared: shared.into(),
             told_waiting: Default::default(),
+            left: Default::default(),
         }
     }
 }

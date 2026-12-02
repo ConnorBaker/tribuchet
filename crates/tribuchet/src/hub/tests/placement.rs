@@ -197,6 +197,20 @@ async fn the_session_left_a_build_takes_it_and_a_free_asker_keeps() {
     assert!(take(&state, &x).await.is_some());
 }
 
+/// A build that waits for the session it was left to is passed over at
+/// each look at the queue; only the first pass is logged.
+#[tokio::test]
+async fn a_build_left_again_is_logged_once() {
+    let state = hub();
+    let (a, _x) = (full(&state), idle(&state, 1));
+    let _client = queue(&state, 0).await;
+    crate::hub::testlog::capture();
+    assert!(take(&state, &a).await.is_none());
+    assert!(take(&state, &a).await.is_none());
+    let left = crate::hub::testlog::count("leaving a build to a better room");
+    assert_eq!(left, 1, "logged at each pass");
+}
+
 /// A build the asker holds from before a hub restart is its own: no
 /// other session may take it, so it is not left to one.
 #[tokio::test]

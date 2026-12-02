@@ -67,6 +67,12 @@ fn capture_with(registered: impl FnOnce() -> Dispatch) {
     SINK.with(|s| s.borrow_mut().clear());
 }
 
+/// How many lines this thread captured contain `needle`.
+pub(super) fn count(needle: &str) -> usize {
+    let log = SINK.with(|s| String::from_utf8(s.borrow().clone()).unwrap());
+    log.lines().filter(|l| l.contains(needle)).count()
+}
+
 /// The first line this thread captured that contains `needle`.
 pub(super) fn line(needle: &str) -> String {
     let log = SINK.with(|s| String::from_utf8(s.borrow().clone()).unwrap());

@@ -257,12 +257,16 @@ impl<'a> Scan<'a> {
                 _ => "less full",
             },
         };
-        tracing::info!(
-            id = job.id,
-            to = seat.room.caps.name,
-            why = self.why,
-            "leaving a build to a better room"
-        );
+        // Logged on the first pass only: a build waiting for its room is
+        // passed over at every look at the queue.
+        if job.replay.first_left() {
+            tracing::info!(
+                id = job.id,
+                to = seat.room.caps.name,
+                why = self.why,
+                "leaving a build to a better room"
+            );
+        }
         let seat = &mut self.seats[at];
         seat.idle -= 1;
         seat.builds += more;
