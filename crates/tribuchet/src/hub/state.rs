@@ -63,6 +63,9 @@ pub(super) struct Job {
     /// Requeues counted against MAX_JOB_ATTEMPTS (supervise_job counts);
     /// capped so a crash-looping build cannot bounce forever.
     pub(super) attempts: u32,
+    /// Those of them where the session died before a run of the job
+    /// started: counted here instead, with a cap of their own.
+    pub(super) transport_losses: u32,
     /// When the job last entered the queue: its place, and its wait.
     pub(super) queued_at: Instant,
     /// The loss of the build with its worker's session, when that is

@@ -318,6 +318,7 @@ impl AttachSvc {
                 replay,
                 listing: Mutex::new(Some(listing)),
                 attempts: 0,
+                transport_losses: 0,
                 queued_at: Instant::now(),
                 loss: None,
             };

@@ -38,6 +38,8 @@ mod chunkcache;
 #[cfg(test)]
 mod departure;
 mod link;
+#[cfg(test)]
+mod loss_tests;
 mod metrics;
 mod naming;
 mod placement;
@@ -80,6 +82,9 @@ pub(crate) const WORKER_SILENCE_TIMEOUT: Duration = chunkio::SILENCE_TIMEOUT;
 /// A job is requeued at most this many times, not counting a session
 /// that died before the job's assignment was sent.
 const MAX_JOB_ATTEMPTS: u32 = 3;
+/// A session lost before the worker said a run of the job started says
+/// nothing about the build: such losses are counted apart, to this cap.
+const MAX_TRANSPORT_LOSSES: u32 = 12;
 
 /// `testlog` for a test outside `hub`: the first line containing
 /// `needle` that `f` logs on this thread.
@@ -327,6 +332,7 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
         worker_message::Msg::Chunk(c) => Some(&c.build_id),
         worker_message::Msg::Resumed(r) => Some(&r.build_id),
         worker_message::Msg::Need(n) => Some(&n.build_id),
+        worker_message::Msg::Started(s) => Some(&s.build_id),
         worker_message::Msg::ResultGone(g) => Some(&g.build_id),
         worker_message::Msg::Register(_)
         | worker_message::Msg::Heartbeat(_)
@@ -673,6 +679,15 @@ impl Loss {
     }
 }
 
+/// The count a lost dispatch of `job` goes to, and that count's cap.
+fn loss_count(job: &mut Job, session_dead: bool, started: bool) -> (&mut u32, u32) {
+    if session_dead && !started {
+        (&mut job.transport_losses, MAX_TRANSPORT_LOSSES)
+    } else {
+        (&mut job.attempts, MAX_JOB_ATTEMPTS)
+    }
+}
+
 /// Run one dispatched job and settle it: finish, requeue or fail.
 /// `worker` is the session's id and worker name.
 async fn supervise_job(
@@ -687,9 +702,20 @@ async fn supervise_job(
 ) {
     let running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
+    let mut started = false;
     let bulk = sess.bulk.0.clone();
     let quiet = router.runs_quiet(&job.id);
-    let res = run_job(&state, &job, &out_tx, in_rx, sess, quiet, &mut dispatched).await;
+    let res = run_job(
+        &state,
+        &job,
+        &out_tx,
+        in_rx,
+        sess,
+        quiet,
+        &mut dispatched,
+        &mut started,
+    )
+    .await;
     router.unregister(&job.id);
     if !dispatched {
         // The worker will never count an assignment that was not sent.
@@ -710,30 +736,34 @@ async fn supervise_job(
         }
         Err(err) => err,
     };
-    // No finished result under the build's id: the run is lost.
+    // No finished result under the build's id: its run had an outcome,
+    // which the farm lost, as a dead session would. A loss in transport.
     let gone = matches!(err, Error::ResultGone);
+    started &= !gone;
     let silent = matches!(err, Error::Silent);
     let err = chain(&err);
-    // Neither a dead session nor a lost result is a build verdict:
-    // requeue so this worker (by dedupe key) or another one picks it
-    // up. A live session's error is the hub's own: one before the send,
-    // the hub failing to prepare the assignment (an input it lacks, or
-    // its daemon refused), is never the worker's loss, and fails the
-    // build at once. Either half of the session failing is its death,
-    // as is a worker that takes nothing sent to it.
-    let session_dead = silent || router.is_closed() || out_tx.is_closed() || bulk.is_closed();
+    // Neither a dead session nor a lost result (a transport loss) is a
+    // build verdict: requeue so this worker (by dedupe key) or another
+    // one picks it up. A live session's error is the hub's own: one
+    // before the send, the hub failing to prepare the assignment (an
+    // input it lacks, or its daemon refused), is never the worker's
+    // loss, and fails the build at once. Either half of the session
+    // failing is its death, as is a worker that takes nothing sent to it.
+    let dead = silent || router.is_closed() || out_tx.is_closed() || bulk.is_closed();
+    let session_dead = gone || dead;
     // A session that died before the assignment was sent lost nothing
     // its worker ever had: that requeue is not counted.
-    let counted = dispatched || !session_dead;
-    if !counted || ((session_dead || gone) && job.attempts < MAX_JOB_ATTEMPTS) {
+    let counted = dispatched || !dead;
+    let (count, cap) = loss_count(&mut job, session_dead, started);
+    if !counted || (session_dead && *count < cap) {
+        *count += u32::from(counted);
         tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
         Metrics::inc(&state.metrics.requeued);
-        job.attempts += u32::from(counted);
         // A worker restart drops the session but not the build: keep
         // it for that worker until it re-registers, or the grace ends,
         // instead of running it a second time elsewhere.
         let (session, worker) = worker;
-        job.loss = (session_dead && dispatched).then(|| Loss {
+        job.loss = (dead && dispatched).then(|| Loss {
             worker,
             session,
             until: tokio::time::Instant::now().into_std() + state.worker_grace,

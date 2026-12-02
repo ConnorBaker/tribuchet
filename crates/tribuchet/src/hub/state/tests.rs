@@ -24,6 +24,7 @@ pub(super) fn queued(system: &str, replay: Arc<Replay>) -> Job {
         replay,
         listing: StdMutex::default(),
         attempts: 0,
+        transport_losses: 0,
         queued_at: Instant::now(),
         loss: None,
     }

@@ -23,7 +23,7 @@ use crate::errors::{Error, Result, chain, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::{
     BuildProfile, BuildResult, BuildUsage, ChunkFrame, Manifest, PathInfoMsg, ResultGone,
-    WorkerMessage, worker_message,
+    Started, WorkerMessage, worker_message,
 };
 use crate::worker::build::ActiveBuild;
 use crate::worker::logtail::LogTail;
@@ -31,6 +31,9 @@ use crate::worker::{CANCELLED, WorkerCtx, msg, remove_build_dir};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod started_tests;
 
 /// Forget finished builds nobody resumed. Without a client
 /// resubmitting (it gave up or died), the result has no taker; the
@@ -342,6 +345,19 @@ pub(in crate::worker) fn persist_finished(key: &str, build_id: &str, fin: &Finis
     }
 }
 
+/// Tell the hub a run of the build starts, then run it.
+fn start_run<T>(
+    build_id: &str,
+    out_tx: &mpsc::Sender<WorkerMessage>,
+    run: impl FnOnce() -> T,
+) -> T {
+    let build_id = build_id.into();
+    let started = msg(worker_message::Msg::Started(Started { build_id }));
+    // A session gone by now misses it; the build runs on.
+    drop(out_tx.blocking_send(started));
+    run()
+}
+
 /// Run a build to a FinishedBuild, whatever happens: errors and even
 /// panics become a failed result. Nothing else reports it -- the
 /// JoinHandle is dropped, so a leaked panic would leave the registry
@@ -351,7 +367,8 @@ pub(in crate::worker) fn execute_to_finished(
     out_tx: &mpsc::Sender<WorkerMessage>,
     timeout: Option<Duration>,
 ) -> FinishedBuild {
-    panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)))
+    let run = || panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)));
+    start_run(&build.assignment.build_id, out_tx, run)
         .unwrap_or_else(|_| Err(err_msg("build execution panicked")))
         .unwrap_or_else(|e| {
             let e = chain(&e);
@@ -500,10 +517,10 @@ pub(in crate::worker) fn serve_chunks(
 }
 
 /// Send the chunks of `held` on `bulk`, or ResultGone on `out_tx` where
-/// there is no result or its frames cannot be read. A result that cannot
-/// be read is forgotten first, so no later assignment of its key adopts
-/// it again. Any other failure leaves the result and is answered on
-/// `out_tx` as a failed build, as before.
+/// there is no result or it cannot be served (its frames unreadable, a
+/// hash outside its recipes). A result that cannot be served is
+/// forgotten first, so no later assignment of its key adopts it again.
+/// One whose session closed meanwhile stays, for the next.
 fn answer_need(
     ctx: &WorkerCtx,
     held: Option<(String, Arc<FinishedBuild>)>,
@@ -515,23 +532,12 @@ fn answer_need(
         let res = parse_hashes(hashes)
             .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), bulk));
         match res {
-            Ok(()) => return,
-            Err(Error::Io(e)) => {
-                tracing::warn!(id = build_id, "sending output chunks failed: {e}");
-                forget(ctx, &key, &fin);
-            }
-            // The request is at fault, or the session closed: the
-            // result is sound and stays, answered as before.
+            // A closed session: the result stays for the next.
+            Ok(()) | Err(Error::Send(_)) => return,
             Err(e) => {
                 let err = chain(&e);
                 tracing::warn!(id = build_id, "sending output chunks failed: {err}");
-                let _ = out_tx.blocking_send(msg(worker_message::Msg::Result(BuildResult {
-                    build_id,
-                    exit_code: 1,
-                    error: format!("worker could not serve output chunks: {err}"),
-                    ..Default::default()
-                })));
-                return;
+                forget(ctx, &key, &fin);
             }
         }
     } else {
