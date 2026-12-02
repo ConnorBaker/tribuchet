@@ -6,6 +6,7 @@ mod bulk_tests;
 
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
+use std::mem;
 use std::pin::Pin;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
@@ -92,35 +93,22 @@ pub(super) struct Staging<'a> {
     serving: Option<Serving<'a>>,
     /// Needs that named chunks and were served whole, the chunks sent
     /// for them and what those chunks' frames waited for, logged once,
-    /// as the staging ends: a worker sends a Need for each late manifest.
+    /// when the worker says the build starts or resumes it, else as the
+    /// staging ends: a worker sends a Need for each late manifest.
     needs: usize,
     chunks: usize,
     /// How its chunks were served, logged with those.
     served: Arc<Served>,
     waits: Waits,
+    summed: bool,
     first_need: bool,
+    /// Whether the build's tmp dir goes with its first Need.
+    tmp_dir: bool,
 }
 
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
-        let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
-        let s = &*self.served;
-        let permit_ms = u64::try_from(self.waits.permit.as_millis()).unwrap_or(u64::MAX);
-        let stream_ms = u64::try_from(self.waits.stream.as_millis()).unwrap_or(u64::MAX);
-        tracing::info!(
-            id,
-            worker = self.sess.worker.as_str(),
-            needs,
-            chunks,
-            cached = s.cached.load(Relaxed),
-            repacked = s.repacked.load(Relaxed),
-            plain_bytes = s.plain_bytes.load(Relaxed),
-            wire_bytes = s.wire_bytes.load(Relaxed),
-            serve_us = s.serve_us.load(Relaxed),
-            permit_ms,
-            stream_ms,
-            "needs served"
-        );
+        self.summarize();
     }
 }
 
@@ -141,8 +129,41 @@ impl<'a> Staging<'a> {
             chunks: 0,
             served: Arc::default(),
             waits: Waits::default(),
+            summed: false,
             first_need: true,
+            tmp_dir: false,
         }
+    }
+
+    /// The staging of a build whose tmp dir goes with its first Need.
+    pub(super) fn with_tmp_dir(mut self) -> Self {
+        self.tmp_dir = true;
+        self
+    }
+
+    /// Log what the Needs were served so far, the first time it is asked.
+    pub(super) fn summarize(&mut self) {
+        if mem::replace(&mut self.summed, true) {
+            return;
+        }
+        let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
+        let s = &*self.served;
+        let permit_ms = u64::try_from(self.waits.permit.as_millis()).unwrap_or(u64::MAX);
+        let stream_ms = u64::try_from(self.waits.stream.as_millis()).unwrap_or(u64::MAX);
+        tracing::info!(
+            id,
+            worker = self.sess.worker.as_str(),
+            needs,
+            chunks,
+            cached = s.cached.load(Relaxed),
+            repacked = s.repacked.load(Relaxed),
+            plain_bytes = s.plain_bytes.load(Relaxed),
+            wire_bytes = s.wire_bytes.load(Relaxed),
+            serve_us = s.serve_us.load(Relaxed),
+            permit_ms,
+            stream_ms,
+            "needs served"
+        );
     }
 
     /// Inputs for the assignment: a manifest where the recipe is
@@ -218,13 +239,13 @@ impl<'a> Staging<'a> {
                 self.needs += 1;
                 self.waits.permit += waits.permit;
                 self.waits.stream += waits.stream;
-                self.serve_next();
+                self.serve_next(out_tx);
                 Ok(())
             }
         }
     }
 
-    fn serve_next(&mut self) {
+    fn serve_next(&mut self, out_tx: &mpsc::Sender<Result<HubMessage, Status>>) {
         let Some(needed) = self.queued.pop_front() else {
             return;
         };
@@ -234,7 +255,7 @@ impl<'a> Staging<'a> {
         // Snapshot suffices: a Need only names chunks of manifests
         // sent before it.
         let sent = self.sent.clone();
-        let out_tx = sess.bulk.0.clone();
+        let out_tx = out_tx.clone();
         let served = self.served.clone();
         self.serving = Some(Box::pin(async move {
             let to = (sess, &*served);
@@ -272,11 +293,14 @@ impl<'a> Staging<'a> {
                 missing = n.paths.len(),
                 "input path negotiation done"
             );
-            // The build's bulk goes on the session's other connection once
-            // the worker has answered its assignment, its tmp dir first:
-            // none of it can overtake the assignment then.
+        }
+        // The build's bulk goes on the channel run_job hands it, the
+        // session's other connection, once the worker has answered its
+        // assignment, its tmp dir first: none of it can overtake the
+        // assignment then.
+        if first && self.tmp_dir {
             let job = self.job;
-            stream_tmp_dir(&job.id, &job.tmp_dir_pack, &self.sess.bulk.0).await?;
+            stream_tmp_dir(&job.id, &job.tmp_dir_pack, out_tx).await?;
         }
         // A path asked for again (deferred to another build's import
         // that failed) gets its manifest re-sent.
@@ -304,7 +328,7 @@ impl<'a> Staging<'a> {
         self.queued
             .push_back(parse_hashes(&n.hashes)?.into_iter().collect());
         if self.serving.is_none() {
-            self.serve_next();
+            self.serve_next(out_tx);
         }
         Ok(())
     }

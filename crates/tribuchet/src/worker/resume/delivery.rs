@@ -36,6 +36,9 @@ mod tests;
 #[cfg(test)]
 mod started_tests;
 
+#[cfg(test)]
+mod started_tests;
+
 /// Forget finished builds nobody resumed. Without a client
 /// resubmitting (it gave up or died), the result has no taker; the
 /// entry would otherwise pin the build dir forever. A result the hub

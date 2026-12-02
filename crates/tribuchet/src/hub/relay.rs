@@ -64,7 +64,7 @@ pub(super) async fn run_job(
     started: &mut bool,
 ) -> Result<Option<BuildUsage>> {
     let req = &job.req;
-    let mut staging = Staging::new(state, job, &sess);
+    let mut staging = Staging::new(state, job, &sess).with_tmp_dir();
     let inputs = staging.assignment_inputs().await?;
     send_assignment(
         out_tx,
@@ -133,8 +133,12 @@ pub(super) async fn run_job(
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
                 *started = true;
                 quiet = false;
+                staging.summarize();
             }
-            worker_message::Msg::Started(_) => *started = true,
+            worker_message::Msg::Started(_) => {
+                *started = true;
+                staging.summarize();
+            }
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }

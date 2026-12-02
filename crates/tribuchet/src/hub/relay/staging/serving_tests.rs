@@ -2,9 +2,11 @@
 
 use std::fs;
 use std::ops::Range;
+use std::panic::catch_unwind;
 use std::time::Duration;
 
 use futures_util::future::{join, join_all};
+use prost::Message as _;
 use tokio::sync::Notify;
 use tokio::task::spawn_blocking;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout};
@@ -12,7 +14,8 @@ use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, tim
 use super::tests::{info, test_job};
 use super::*;
 use crate::hub::link::one_stream;
-use crate::hub::{testlog, worker_loop};
+use crate::hub::relay::run_job;
+use crate::hub::{Router, route_loop, testlog, worker_loop};
 use crate::proto::{BuildResult, Register, WorkerMessage, worker_message};
 
 fn job_with_id(id: &str) -> Job {
@@ -109,7 +112,7 @@ fn end(frames: &[(String, bool)], id: &str) -> usize {
 #[tokio::test(start_paused = true)]
 async fn a_small_need_does_not_wait_for_a_large_one() {
     let state = HubState::for_test(Duration::from_secs(1));
-    let sess = WorkerSession::new();
+    let sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
     let big_job = job_with_id("0000000000000000000000000000000a");
     let small_job = job_with_id("0000000000000000000000000000000b");
     let mut big = staged(
@@ -146,7 +149,10 @@ async fn a_small_need_does_not_wait_for_a_large_one() {
 async fn a_staging_logs_what_its_needs_were_served_as_it_ends() {
     testlog::capture();
     let state = HubState::for_test(Duration::from_secs(1));
-    let (job, sess) = (test_job(), WorkerSession::new());
+    let (job, sess) = (
+        test_job(),
+        WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)),
+    );
     let path = "/nix/store/00000000000000000000000000000000-x";
     let mut staging = staged(&state, &job, &sess, path, 0..5).await;
     let (out_tx, mut out_rx) = mpsc::channel(1);
@@ -176,7 +182,10 @@ async fn a_staging_logs_what_its_needs_were_served_as_it_ends() {
 async fn a_need_that_fails_is_not_in_the_sums() {
     testlog::capture();
     let state = HubState::for_test(Duration::from_secs(1));
-    let (job, sess) = (test_job(), WorkerSession::new());
+    let (job, sess) = (
+        test_job(),
+        WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)),
+    );
     let path = "/nix/store/00000000000000000000000000000000-x";
     let mut staging = staged(&state, &job, &sess, path, 0..5).await;
     let (out_tx, out_rx) = mpsc::channel(1);
@@ -408,6 +417,63 @@ async fn a_staging_logs_what_repacked_frames_waited_for() {
     assert!(line.ends_with(" permit_ms=1200 stream_ms=1100"), "{line}");
 }
 
+/// A worker message as it comes off the wire with arm 9 of its oneof
+/// set to a message whose field 1 is `id`: a `Started`.
+fn started_on_the_wire(id: &str) -> WorkerMessage {
+    let len = u8::try_from(id.len()).unwrap();
+    let mut wire = vec![0x4a, len + 2, 0x0a, len];
+    wire.extend_from_slice(id.as_bytes());
+    WorkerMessage::decode(wire.as_slice()).unwrap()
+}
+
+/// The worker says the build starts: the hub logs what the staging's
+/// Needs were served then, while run_job still runs.
+#[tokio::test(start_paused = true)]
+async fn the_needs_line_comes_when_the_worker_says_the_build_starts() {
+    testlog::capture();
+    let state = Arc::new(HubState::for_test(Duration::from_secs(1)));
+    let job = test_job();
+    let router = Router::default();
+    let in_rx = router.register(&job.id, (0, 0), None);
+    let (worker_tx, worker_rx) = mpsc::channel(1);
+    worker_tx.send(started_on_the_wire(&job.id)).await.unwrap();
+    let (out_tx, _out_rx) = mpsc::channel(8);
+    let (name, to) = (String::new(), out_tx.clone());
+    let route = route_loop(worker_rx, router, Arc::default(), state.clone(), 1, name, to);
+    tokio::spawn(route);
+    // run_job sends the staging's traffic on the session's bulk: held open.
+    let (bulk, _bulk_rx) = mpsc::channel(8);
+    let sess = Arc::new(WorkerSession::new(chunkio::Bulk(bulk)));
+    let (mut dispatched, mut started) = (false, false);
+    let marks = (&mut dispatched, &mut started);
+    let run = run_job(&state, &job, &out_tx, in_rx, sess, false, marks.0, marks.1);
+    // Pinned here and not dropped below: the staging has not ended.
+    tokio::pin!(run);
+    let ended = timeout(Duration::from_secs(3), &mut run).await;
+    assert!(ended.is_err(), "run_job ended");
+    let line = testlog::line("needs served");
+    assert!(line.contains(&job.id), "{line}");
+}
+
+/// A staging that logged what its Needs were served when the build
+/// started logs nothing more as it ends.
+#[test]
+fn a_staging_that_logged_at_the_start_logs_nothing_as_it_ends() {
+    testlog::capture();
+    let state = HubState::for_test(Duration::from_secs(1));
+    let (job, sess) = (
+        test_job(),
+        WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)),
+    );
+    let mut staging = Staging::new(&state, &job, &sess);
+    staging.summarize();
+    testlog::line("needs served");
+    testlog::capture();
+    drop(staging);
+    let second = catch_unwind(|| testlog::line("needs served"));
+    assert!(second.is_err(), "the staging's end logged a second line");
+}
+
 /// One build's relay in the shape of run_job's loop: every two seconds
 /// its tick drops a pending `progress`, and with it the place a late
 /// manifest had among those waiting for room on the channel.
@@ -458,7 +524,7 @@ const CHUNKS: u8 = 16;
 #[tokio::test(start_paused = true)]
 async fn a_late_manifest_does_not_wait_for_the_needs_in_service() {
     let state = HubState::for_test(Duration::from_secs(1));
-    let sess = WorkerSession::new();
+    let sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
     let jobs: Vec<Job> = (0..=NEEDS)
         .map(|i| job_with_id(&format!("{i:032x}")))
         .collect();
