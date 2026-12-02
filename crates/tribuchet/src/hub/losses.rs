@@ -102,9 +102,10 @@ async fn charge(state: &HubState, mut job: Job, transport: bool) -> Option<Job> 
 }
 
 /// Count the loss of a sent dispatch whose session died, or whose worker
-/// dropped its result (`gone`), on `worker`'s session (its id and name),
-/// by what the dispatch said. The job comes back with the loss pending,
-/// unless this loss was one too many.
+/// dropped its result or said it no longer has the build (`gone`), on
+/// `worker`'s session (its id and name), by what the dispatch said. The
+/// job comes back with the loss pending, unless this loss was one too
+/// many.
 pub(super) async fn lost(
     state: &HubState,
     mut job: Job,
@@ -118,19 +119,23 @@ pub(super) async fn lost(
         job = charge(state, job, false).await?;
     }
     let run = dispatch.run(before);
+    // Its worker says it no longer has the started run: it ended, a
+    // genuine loss.
+    let ended = gone && run == Run::Started;
     // A run started here may go on, or ended without an outcome: the
-    // next dispatch settles which. A dropped result is a loss in
-    // transport: its run had an outcome, which the farm lost.
+    // next dispatch settles which. A finished run's dropped result is a
+    // loss in transport: its run had an outcome, which the farm lost.
     let pending =
         !gone && run == Run::Started && dispatch.reached == Run::Started && !dispatch.resumed;
     if !pending {
-        job = charge(state, job, true).await?;
+        job = charge(state, job, !ended).await?;
     }
     let charged = !pending;
     // A worker restart drops the session but not the build: keep it for
     // that worker until it re-registers, or the grace ends, instead of
-    // running it a second time elsewhere. One that dropped the result is
-    // waited for no longer; its next dispatch starts the build over.
+    // running it a second time elsewhere. One that dropped the result,
+    // or that said it no longer has the build, is waited for no longer;
+    // its next dispatch starts the build over.
     let (run, grace) = if gone {
         (Run::Unstarted, Duration::ZERO)
     } else {

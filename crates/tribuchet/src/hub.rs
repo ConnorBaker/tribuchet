@@ -170,6 +170,7 @@ impl Drop for CapsGuard {
         wake_all(&self.state.rooms);
         self.state.held.lock().unwrap().remove(&self.id);
         self.state.frozen_by.lock().unwrap().remove(&self.id);
+        self.state.listed.lock().unwrap().remove(&self.id);
         self.state.regen_nix_config();
     }
 }
@@ -387,6 +388,7 @@ async fn route_loop(
         }
         if let worker_message::Msg::Heartbeat(h) = &m {
             let keys: HashSet<String> = h.resumable_keys.iter().cloned().collect();
+            state.beat(worker, keys.clone());
             state.held.lock().unwrap().insert(worker, keys);
             let changed = h.max_jobs.is_some_and(|jobs| {
                 let mut caps = state.worker_caps.lock().unwrap();
@@ -728,7 +730,7 @@ async fn supervise_job(
     let mut dispatch = Dispatch::default();
     let bulk = sess.bulk.0.clone();
     let quiet = router.runs_quiet(&job.id);
-    let res = run_job(&state, &job, &out_tx, in_rx, sess, quiet, &mut dispatch).await;
+    let res = run_job(&state, &job, &out_tx, worker.0, in_rx, sess, quiet, &mut dispatch).await;
     // Before a requeue lists the build again elsewhere.
     drop(listed);
     router.unregister(&job.id);
@@ -753,8 +755,10 @@ async fn supervise_job(
         Err(err) => err,
     };
     // No finished result under the build's id: its run had an outcome,
-    // which the farm lost, as a dead session would. A loss in transport.
-    let gone = matches!(err, Error::ResultGone);
+    // which the farm lost, as a dead session would. A worker that no
+    // longer lists a build it resumed lost it as much as one whose
+    // session died, though the session lives on.
+    let gone = matches!(err, Error::ResultGone | Error::Unlisted);
     let silent = matches!(err, Error::Silent);
     let err = chain(&err);
     // Neither a dead session nor a lost result (a transport loss) is a

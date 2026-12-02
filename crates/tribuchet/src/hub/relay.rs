@@ -49,15 +49,16 @@ pub(super) async fn send(
     }
 }
 
-/// Drive one dispatched build to its verdict. A failed build is not an
-/// `Err`; a delivered one gives what its worker measured of it.
-/// `dispatch` gets what the worker said of the build's run, which settles
-/// a loss of the session (hub/losses.rs).
+/// Drive one dispatched build to its verdict on worker session `session`.
+/// A failed build is not an `Err`; a delivered one gives what its worker
+/// measured of it. `dispatch` gets what the worker said of the build's
+/// run, which settles a loss of the session (hub/losses.rs).
 #[allow(clippy::too_many_lines)]
 pub(super) async fn run_job(
     state: &HubState,
     job: &Job,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
+    session: u64,
     mut in_rx: Inbox,
     sess: Arc<WorkerSession>,
     mut quiet: bool,
@@ -93,6 +94,8 @@ pub(super) async fn run_job(
     let mut cancel_sent = false;
     // Cancelled when the clientless decider gives the build up.
     let given_up = state.given_up(&job.id);
+    // The worker's heartbeats when it said it holds the build already.
+    let mut resumed_after = None;
     // An interval, not a per-iteration sleep: a build that logs
     // continuously must not starve the check for a later dispatch.
     let mut abandon_check = tokio::time::interval(Duration::from_secs(2));
@@ -122,6 +125,10 @@ pub(super) async fn run_job(
                 if !cancel_sent {
                     staging.report_if_due();
                 }
+                if resumed_after.is_some_and(|n| state.unlisted(session, &job.key, n)) {
+                    tracing::warn!(id = job.id, "the worker no longer lists the build it resumed");
+                    return Err(Error::Unlisted);
+                }
                 // Its worker delivers to the dispatch that took its key
                 // over: nothing more comes for this one.
                 if cancel_sent && state.superseded(&job.id) {
@@ -144,6 +151,7 @@ pub(super) async fn run_job(
                     Run::Started
                 };
                 (dispatch.reached, dispatch.resumed) = (dispatch.reached.max(run), true);
+                resumed_after = Some(state.heartbeats(session));
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
                 quiet = false;
                 staging.summarize();
