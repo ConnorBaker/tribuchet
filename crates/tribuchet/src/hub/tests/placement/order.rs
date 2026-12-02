@@ -40,13 +40,13 @@ fn took(secs: u64) -> BuildUsage {
 /// A build named `name` succeeded after `secs` seconds, with the
 /// outputs of the builds named in `inputs` in its closure.
 fn ran(used: &Used, name: &str, secs: u64, inputs: &[&str]) {
-    used.learned(&request(name, inputs), &took(secs), None);
+    used.learned(&request(name, inputs), &took(secs), "w", None);
 }
 
 /// As `ran`, by a build that consumed the content-addressed inputs
 /// whose digest is `sources`.
 fn read(used: &Used, name: &str, sources: &str, secs: u64, inputs: &[&str]) {
-    used.learned(&request(name, inputs), &took(secs), Some(sources));
+    used.learned(&request(name, inputs), &took(secs), "w", Some(sources));
 }
 
 /// The seconds learned to follow a build named `name`.
@@ -187,10 +187,10 @@ fn a_path_of_more_time_than_is_counted_is_the_most_that_is() {
         ..Default::default()
     };
     ran(&used, "a-1", 1, &[]);
-    used.learned(&request("b-1", &["a-1"]), &most, None);
-    used.learned(&request("c-1", &["b-1"]), &most, None);
+    used.learned(&request("b-1", &["a-1"]), &most, "w", None);
+    used.learned(&request("c-1", &["b-1"]), &most, "w", None);
     ran(&used, "a-1", 1, &[]);
-    used.learned(&request("b-1", &["a-1"]), &most, None);
+    used.learned(&request("b-1", &["a-1"]), &most, "w", None);
     let path = used.path(&request("a-1", &[]));
     assert_eq!(path, Duration::from_millis(u64::MAX));
 }
@@ -220,6 +220,34 @@ fn the_same_files_under_another_name_are_other_runs() {
     ran(&used, "tool-1", 1, &[]);
     read(&used, "fast", "file", 2, &["tool-1"]);
     assert_eq!(follows(&used, "tool-1"), 2, "the other name's 600 s");
+}
+
+/// What follows a build is learned in a worker of factor 1's time: wb
+/// runs k twice as fast as wa; d, made from a's output, runs 50 s on wb
+/// or 100 s on wa, and what follows a is d's seconds at factor 1, the
+/// same either way (within 1 %, the fit's shortfall of 2x by its
+/// prior) and between the two.
+#[test]
+fn a_path_is_the_builds_not_its_workers() {
+    let after_a = |worker: &str, secs: u64| {
+        let used = Used::default();
+        for _ in 0..500 {
+            used.ran(&request("k-1", &[]), Some(&took(100)), "wa", true);
+            used.ran(&request("k-1", &[]), Some(&took(50)), "wb", true);
+        }
+        ran(&used, "a-1", 10, &[]);
+        used.learned(&request("d-1", &["a-1"]), &took(secs), worker, None);
+        let unit = used.secs(&request("d-1", &[])).unwrap();
+        let path = used.path(&request("a-1", &[])).as_secs_f64();
+        assert!((path - unit).abs() < 0.002, "{path} against {unit}");
+        path
+    };
+    let (fast, slow) = (after_a("wb", 50), after_a("wa", 100));
+    assert!(fast > 50.0 && fast < 100.0, "after a: {fast}");
+    assert!(
+        (fast / slow - 1.0).abs() < 0.01,
+        "{fast} on wb, {slow} on wa"
+    );
 }
 
 /// Nothing follows a build whose name cannot be read.

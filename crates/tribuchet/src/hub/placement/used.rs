@@ -191,23 +191,34 @@ impl Used {
         *self.speed.lock().unwrap() = folded.speed.into_inner().unwrap();
     }
 
-    /// A run that succeeded and was delivered, which `result` or `ran`
-    /// already took: what follows a build, learned from its wall time,
-    /// its outputs and inputs, and `sources`, the digest of the
-    /// content-addressed inputs it consumed. One without wall time
+    /// A run that succeeded on the worker named `on` and was delivered,
+    /// which `ran` already took: what follows a build is learned from
+    /// its running seconds (wall time less frozen time) in a worker of
+    /// factor 1's time, not longer for having run on a slow worker; from
+    /// its outputs and inputs; and from `sources`, the digest of the
+    /// content-addressed inputs it consumed. One without running time
     /// measured nothing.
     pub(in crate::hub) fn follow(
         &self,
         req: &BuildRequest,
         usage: &BuildUsage,
+        on: &str,
         sources: Option<&str>,
     ) {
-        let Some(key) = key(req).filter(|_| usage.wall_ms > 0) else {
+        let running = usage.wall_ms.saturating_sub(usage.frozen_ms);
+        let (Some(key), true) = (key(req), running > 0) else {
             return;
         };
+        let secs = Duration::from_millis(running).as_secs_f64();
+        let mut speed = self.speed.lock().unwrap();
+        let worker = speed.worker(on);
+        let unit = Duration::try_from_secs_f64(secs * speed.factor(worker));
+        drop(speed);
+        let ms = unit.ok().and_then(|d| u64::try_from(d.as_millis()).ok());
         let outputs = req.outputs.values().cloned().collect();
         let mut follows = self.follows.lock().unwrap();
-        follows.learn(&key, sources, usage.wall_ms, outputs, &req.input_paths);
+        let inputs = &req.input_paths;
+        follows.learn(&key, sources, ms.unwrap_or(u64::MAX), outputs, inputs);
     }
 
     /// The running time learned to follow a build of `req`'s name.
@@ -227,17 +238,19 @@ impl Used {
         self.result(req, 0, usage);
     }
 
-    /// A run that succeeded and was delivered, as the hub takes it:
-    /// `result`, then `follow` with its `sources`.
+    /// A run that succeeded on the worker named `on`, not quiet, and was
+    /// delivered, as the hub takes it: `ran`, then `follow` with its
+    /// `sources`.
     #[cfg(test)]
     pub(in crate::hub) fn learned(
         &self,
         req: &BuildRequest,
         usage: &BuildUsage,
+        on: &str,
         sources: Option<&str>,
     ) {
-        self.result(req, 0, usage);
-        self.follow(req, usage, sources);
+        self.ran(req, Some(usage), on, false);
+        self.follow(req, usage, on, sources);
     }
 
     /// A result of `req` with usage. A run that succeeded teaches its
@@ -273,7 +286,8 @@ impl Used {
     /// told what it used: it is learned as `result` takes it, its
     /// running seconds (wall time less frozen time) are kept, and one
     /// whose dispatch was quiet is compared with the name's runs on
-    /// other workers.
+    /// other workers. What follows a build is learned once it is
+    /// delivered (`follow`).
     pub(in crate::hub) fn ran(
         &self,
         req: &BuildRequest,

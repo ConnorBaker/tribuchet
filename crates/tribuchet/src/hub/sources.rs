@@ -106,12 +106,18 @@ impl Store for Daemon {
     }
 }
 
-/// A run of `req` that succeeded and was delivered, measured as
-/// `usage`: learned by the digest of its sources from the hub's
+/// A run of `req` that succeeded on the worker named `on` and was
+/// delivered, measured as `usage`: what follows it is learned
+/// (Used::follow) by the digest of its sources from the hub's
 /// daemon, which it waits on as staging's queries do.
-pub(in crate::hub) async fn learn(state: &HubState, req: &BuildRequest, usage: &BuildUsage) {
+pub(in crate::hub) async fn learn(
+    state: &HubState,
+    req: &BuildRequest,
+    usage: &BuildUsage,
+    on: &str,
+) {
     let sources = of(state, req).await;
-    state.used.follow(req, usage, sources.as_deref());
+    state.used.follow(req, usage, on, sources.as_deref());
 }
 
 /// `req`'s sources digest: None where it has none, or the daemon
