@@ -288,7 +288,8 @@ impl Router {
 /// that a declaration had not counted yet.
 #[derive(Default, Clone, Copy)]
 struct Admission {
-    /// The worker's last declaration as it was sent, for the log.
+    /// The worker's last declaration as it was sent, for the log and
+    /// the record.
     capacity: u32,
     assignments: Option<u64>,
     /// Left of the worker's last declaration.
@@ -298,9 +299,6 @@ struct Admission {
     /// The one build `free` held beyond the worker's free slots at its
     /// last declaration. A worker that does not tell them has none.
     lookahead: Option<u32>,
-    /// The last declaration's capacity and assignments, for the record.
-    capacity: u32,
-    assignments: Option<u64>,
 }
 
 impl Admission {
@@ -317,7 +315,6 @@ impl Admission {
             .capacity
             .saturating_sub(u32::try_from(unseen).unwrap_or(u32::MAX));
         self.lookahead = r.free_slots.map(|free| r.capacity.saturating_sub(free));
-        (self.capacity, self.assignments) = (r.capacity, r.assignments);
     }
 
     /// Build slots with no build in them or on its way to them.
