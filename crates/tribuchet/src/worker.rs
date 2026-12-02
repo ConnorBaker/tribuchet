@@ -56,6 +56,9 @@ use crate::netpolicy::NetPolicy;
 use crate::proto::{BuildAssignment, LogChunk, WorkerMessage, worker_message};
 use crate::{fsutil, rt, sd};
 
+#[cfg(test)]
+mod cancel_tests;
+
 /// The error of a run that ended because the hub cancelled the build.
 const CANCELLED: &str = "build cancelled";
 
@@ -155,7 +158,9 @@ impl WorkerCtx {
     /// Re-point an already-held build (same dedupe key) at the
     /// assignment's new build_id and session; true if one existed.
     /// A tailer streams the log to the new session from the persisted
-    /// offset and keeps following it.
+    /// offset and keeps following it. A cancel belongs to the job it
+    /// was sent for: its kept result is no other job's (the build is
+    /// dropped: false), and one not yet acted on ends with the adoption.
     fn adopt_assignment(
         self: &Arc<Self>,
         a: &BuildAssignment,
