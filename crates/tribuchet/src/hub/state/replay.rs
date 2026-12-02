@@ -52,6 +52,16 @@ pub(in crate::hub) struct Replay {
     /// Since when it has had no client, and when its current run
     /// started: kept across its dispatches (state/clientless.rs).
     hold: StdMutex<Hold>,
+    /// A producer's run as its attach relays it (hub/producer.rs).
+    pub(in crate::hub) relay: StdMutex<RelayRun>,
+}
+
+/// A producer's run as its attach relays it.
+#[derive(Default)]
+pub(in crate::hub) struct RelayRun {
+    /// The handoff tokens of the run current now, from its fresh start
+    /// through each resume; none once it was lost.
+    pub(in crate::hub) tokens: Vec<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -155,6 +165,8 @@ fn event_size(ev: &attach_event::Event) -> usize {
         attach_event::Event::Output(o) => o.zstd_nar_chunk.len(),
         attach_event::Event::OutputRestart(p) | attach_event::Event::Dispatched(p) => p.len(),
         attach_event::Event::Error(e) => e.len(),
+        attach_event::Event::RelayReady(r) => r.handoff_token.len(),
+        attach_event::Event::RelayStartedAck(t) => t.len(),
         attach_event::Event::ExitCode(_) => 0,
     }
     .saturating_add(64)
