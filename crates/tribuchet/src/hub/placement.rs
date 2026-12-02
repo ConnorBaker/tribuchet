@@ -1,9 +1,10 @@
 //! Which session a queued build is left to: one with a build slot
 //! free takes it before a worker with every slot busy stages it ahead,
-//! and of those with a free slot the one where it would finish first
-//! by its name's runs and the workers' speeds; where those are not
-//! known, the one whose builds, by the cores and the memory builds of
-//! their names used, weigh least on its cores or on its memory,
+//! and of those with a free slot the one where it would finish first:
+//! its seconds by its name's runs and the worker's speed, times one
+//! plus how full the worker would be; where those are not known, the
+//! least full. Full is what its builds, by the cores and the memory
+//! builds of their names used, weigh on its cores or on its memory,
 //! whichever they fill more. A short build goes to the slowest workers
 //! it fits on. A session whose worker declared a running-time limit
 //! takes only builds it has the memory for (DESIGN.md, Scale & state).
