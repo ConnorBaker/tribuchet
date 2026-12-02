@@ -92,10 +92,10 @@ async fn unlisted(finished: bool, cancelled: bool, taker: &str) -> [(u32, u32); 
     let queue = state.queue.lock().await;
     let lost = queue.front().map(|j| (j.attempts, j.transport_losses));
     // Waited for no longer: its grace is over at once.
-    let loss = queue.front().and_then(|j| j.loss.as_ref());
+    let front_loss = queue.front().and_then(|j| j.loss.as_ref());
     let waited = |l: &losses::Loss| l.awaited(&HashMap::new(), &HashMap::new());
     assert!(
-        loss.is_some_and(|l| !waited(l)),
+        front_loss.is_some_and(|l| !waited(l)),
         "waited for (cancelled: {cancelled})"
     );
     drop(queue);

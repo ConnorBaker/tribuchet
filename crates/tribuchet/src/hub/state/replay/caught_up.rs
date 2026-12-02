@@ -1,6 +1,9 @@
 //! The build a replay's log lines name, and when a client behind its
 //! log caught up.
 
+use std::sync::Mutex;
+use std::sync::atomic::AtomicU8;
+
 use tokio::time::Instant;
 
 use super::{Replay, Shared};
@@ -15,9 +18,9 @@ impl Replay {
         };
         Self {
             shared: shared.into(),
-            told_waiting: Default::default(),
-            hold: Default::default(),
-            relay: Default::default(),
+            told_waiting: AtomicU8::default(),
+            hold: Mutex::default(),
+            relay: Mutex::default(),
         }
     }
 }
@@ -78,10 +81,8 @@ mod tests {
             }
         };
         bounded(test).await;
-        for needle in ["replay buffer cap reached"] {
-            let line = testlog::line(needle);
-            assert!(line.contains(r#"id="b1""#), "{line}");
-        }
+        let line = testlog::line("replay buffer cap reached");
+        assert!(line.contains(r#"id="b1""#), "{line}");
     }
 
     /// A client that attaches 5 minutes after its build ended is sent the
