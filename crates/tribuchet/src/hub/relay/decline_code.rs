@@ -31,7 +31,7 @@ async fn client_sees(exit_code: i32) -> (String, i32) {
         exit_code,
         ..Default::default()
     };
-    publish_worker_failure(&state, &out_tx, &job, &res, true)
+    publish_worker_failure(&state, &out_tx, &job, &res)
         .await
         .unwrap();
     let mut log = Vec::new();

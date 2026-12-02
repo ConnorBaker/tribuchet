@@ -411,10 +411,10 @@ async fn a_result_after_the_give_up_is_not_delivered() {
 
 /// A build given up while it runs ends with its worker's "build
 /// cancelled" result. A client attaching to it then gets no verdict, and
-/// one asking for it again within the worker's keep runs it anew. The
-/// worker plays its part as worker/session.rs does: it keeps a result
-/// until the hub acknowledges it, and answers an assignment of a key it
-/// keeps with that result.
+/// one asking for it again runs it anew. The hub acknowledges no result
+/// of a build it gave up (as integration). The worker plays its part as
+/// worker/session.rs does: a cancel's failure (fail_build) is not kept,
+/// so the build's next assignment runs.
 #[tokio::test(start_paused = true)]
 async fn a_build_asked_for_again_after_its_give_up_runs_anew() {
     let state = Arc::new(HubState::for_test(Duration::ZERO));
@@ -443,7 +443,8 @@ async fn a_build_asked_for_again_after_its_give_up_runs_anew() {
             }
         }
     };
-    let kept = timeout(Duration::from_secs(10), acked).await.is_err();
+    let unacked = timeout(Duration::from_secs(10), acked).await.is_err();
+    assert!(unacked, "the result of a build given up was acknowledged");
     let verdict = async {
         while let Some(Ok(e)) = late.recv().await {
             if let Some(attach_event::Event::ExitCode(c)) = e.event {
@@ -466,17 +467,13 @@ async fn a_build_asked_for_again_after_its_give_up_runs_anew() {
         if assigned(&mut w).await != "j3" {
             continue;
         }
-        if kept {
-            send(&w, worker_message::Msg::Result(cancel("j3"))).await;
-        } else {
-            succeeded(&w, "j3").await;
-            let eof = ChunkFrame {
-                build_id: "j3".into(),
-                eof: true,
-                ..Default::default()
-            };
-            send(&w, worker_message::Msg::Chunk(eof)).await;
-        }
+        succeeded(&w, "j3").await;
+        let eof = ChunkFrame {
+            build_id: "j3".into(),
+            eof: true,
+            ..Default::default()
+        };
+        send(&w, worker_message::Msg::Chunk(eof)).await;
     }
     let exit = async {
         loop {
@@ -491,5 +488,4 @@ async fn a_build_asked_for_again_after_its_give_up_runs_anew() {
     };
     let exit = timeout(Duration::from_mins(1), exit).await;
     assert_eq!(exit.ok(), Some(0), "it got the cancel");
-    assert!(!kept, "the cancel was not acknowledged");
 }

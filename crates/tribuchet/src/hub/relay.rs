@@ -196,13 +196,24 @@ pub(super) async fn run_job(
                         .record
                         .result(&state.used, req, res.exit_code, u, of, on);
                 }
-                // Given up before its outcome came, it is no longer ours.
-                let ours = state.outcome_in(&job.id);
-                if !ours || res.exit_code != 0 {
-                    if ours {
-                        state.lost.clear(&job.key); // An outcome lifts the mark.
+                if !state.outcome_in(&job.id) {
+                    // Given up before its result came: no longer ours. No
+                    // client is owed a verdict and none is acknowledged;
+                    // its worker is told to cancel, and keeps a finished
+                    // result only for a later dispatch, a while.
+                    tracing::info!(id = job.id, "no attach client left; giving the build up");
+                    if !cancel_sent {
+                        let cancel = CancelBuild {
+                            build_id: job.id.clone(),
+                            dedupe_key: job.key.clone(),
+                        };
+                        send(out_tx, hub_message::Msg::Cancel(cancel)).await?;
                     }
-                    publish_worker_failure(state, out_tx, job, &res, ours).await?;
+                    return Ok(None);
+                }
+                if res.exit_code != 0 {
+                    state.lost.clear(&job.key); // An outcome lifts the mark.
+                    publish_worker_failure(state, out_tx, job, &res).await?;
                     return Ok(None);
                 }
                 // The run succeeded: a loss from here on is its delivery's.
@@ -288,24 +299,13 @@ async fn finish_relay(
 
 /// Report a worker-side build failure to attached clients: forward
 /// the error text and exit code (the decline code as 1, after a note),
-/// count the failure, and ack so the worker can drop the build. A result
-/// of a build given up before it came (not `ours`) gets no verdict, as no
-/// client is owed one: a failure (its cancel) is acknowledged so that its
-/// worker drops it and a client asking again runs the build anew; a
-/// success its worker keeps for such a client.
+/// count the failure, and ack so the worker can drop the build.
 async fn publish_worker_failure(
     state: &HubState,
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     job: &Job,
     res: &BuildResult,
-    ours: bool,
 ) -> Result<()> {
-    if !ours {
-        if res.exit_code != 0 {
-            ack_result(out_tx, job).await;
-        }
-        return Ok(());
-    }
     // Unix exposes only the low 8 bits to the parent; a nonzero
     // multiple of 256 would look like success.
     if !(1..=255).contains(&res.exit_code) {

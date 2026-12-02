@@ -604,7 +604,8 @@ worker holds from
 before a hub restart and no dispatch claims is given up: it runs to
 completion. One whose result has come holds no slot and is weighed no
 more; a result that comes after its build was given up gets no
-verdict, and only a failure is acknowledged, so its worker drops it.
+verdict and no acknowledgement: its worker is told to cancel, and
+keeps a finished result only for a later dispatch of its key, a while.
 
 ## Known limitations (MVP)
 
