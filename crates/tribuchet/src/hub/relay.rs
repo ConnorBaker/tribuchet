@@ -22,6 +22,7 @@ use tonic::Status;
 use super::WORKER_SILENCE_TIMEOUT;
 use super::losses::{Dispatch, Run};
 use super::metrics::Metrics;
+use super::naming::{drv_name, named_output};
 use super::record::Of;
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Error, Result, err_msg};
@@ -309,10 +310,7 @@ async fn publish_worker_failure(
 /// first by name. Neither `id` nor `key` joins a usage line to a
 /// derivation; this path does.
 fn out_path(req: &BuildRequest) -> &str {
-    req.outputs
-        .get("out")
-        .or_else(|| req.outputs.values().next())
-        .map_or("", String::as_str)
+    named_output(req).map_or("", |(_, path)| path.as_str())
 }
 
 fn log_usage(job: &Job, worker: &str, exit_code: i32, u: &BuildUsage) {
@@ -320,6 +318,7 @@ fn log_usage(job: &Job, worker: &str, exit_code: i32, u: &BuildUsage) {
         id = job.id,
         key = job.key,
         system = job.req.system,
+        drv = drv_name(&job.req).unwrap_or_default(),
         out_path = out_path(&job.req),
         worker,
         exit_code,
@@ -466,5 +465,17 @@ mod tests {
         assert!(line.contains(r#"out_path="/nix/store/h-x-dev" "#), "{line}");
         let line = usage_line(&[]);
         assert!(line.contains(r#"out_path="" "#), "{line}");
+    }
+
+    #[test]
+    fn the_usage_line_names_the_derivation() {
+        let out = "/nix/store/00000000000000000000000000000000-hello-2.12";
+        let dev = "/nix/store/00000000000000000000000000000000-hello-2.12-dev";
+        let line = usage_line(&[("dev", dev), ("out", out)]);
+        assert!(line.contains(r#"drv="hello-2.12" "#), "{line}");
+        let line = usage_line(&[("dev", dev)]);
+        assert!(line.contains(r#"drv="hello-2.12" "#), "{line}");
+        let line = usage_line(&[]);
+        assert!(line.contains(r#"drv="" "#), "{line}");
     }
 }
