@@ -71,7 +71,9 @@ async fn an_assignment_the_hub_cannot_prepare_fails_the_build_at_once() {
         .store_recipe(input.clone(), vec![], Arc::default());
     let live = register(&state, "w2", &[]);
     let replay = Arc::new(Replay::default());
-    let mut client = replay.subscribe().await;
+    // A client whose own Nix would not build it: the hub's failure fails
+    // it (one whose Nix would is declined, canlocal.rs).
+    let mut client = replay.subscribe_as(false).await;
     let mut job = job(1, replay);
     job.req.input_paths = vec![input];
     let router = Router::default();
@@ -85,6 +87,16 @@ async fn an_assignment_the_hub_cannot_prepare_fails_the_build_at_once() {
     supervised.expect("the lack of an input did not end the preparation");
     let requeued = state.take_job(&caps("w2"), live.id).await;
     assert!(requeued.is_none(), "requeued after the hub's own failure");
-    let ev = client.recv().await.unwrap().unwrap().event;
+    // Its notes on the daemon come first; then its answer.
+    let answer = async {
+        loop {
+            let ev = client.recv().await.unwrap().unwrap().event;
+            if !matches!(ev, Some(attach_event::Event::Log(_))) {
+                return ev;
+            }
+        }
+    };
+    let ev = tokio::time::timeout(Duration::from_mins(1), answer).await;
+    let ev = ev.expect("no answer within a minute");
     assert!(matches!(ev, Some(attach_event::Event::Error(_))), "{ev:?}");
 }

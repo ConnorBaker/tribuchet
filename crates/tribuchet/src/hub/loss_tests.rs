@@ -145,7 +145,7 @@ async fn requeues(
         };
         state.held.lock().unwrap().insert(worker.id, keys);
         let Some(requeued) = take(&state, &worker, by_key).await else {
-            return (n, so_far(&mut client).await.pop());
+            return (n, to_end(&mut client).await.pop());
         };
         job = requeued;
     }
@@ -184,6 +184,22 @@ async fn so_far(
             return told;
         }
     }
+}
+
+/// Everything `client` is told until its stream ends, as a build's answer
+/// ends it, within a minute: its reader may wait between sends.
+async fn to_end(
+    client: &mut mpsc::Receiver<Result<crate::proto::AttachEvent, Status>>,
+) -> Vec<attach_event::Event> {
+    let mut told = Vec::new();
+    let all = async {
+        while let Some(Ok(e)) = client.recv().await {
+            told.extend(e.event);
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_mins(1), all).await;
+    ended.expect("the client's stream did not end");
+    told
 }
 
 fn failed(told: Option<&attach_event::Event>) -> bool {
@@ -232,7 +248,7 @@ async fn lose_at_the_cap(state: &Arc<HubState>, mut job: Job) -> Vec<attach_even
     let mut client = job.replay.subscribe().await;
     job.transport_losses = MAX_TRANSPORT_LOSSES;
     lose(state, job, None).await;
-    so_far(&mut client).await
+    to_end(&mut client).await
 }
 
 /// A decline says why, hands the build back and ends its clients'
@@ -250,7 +266,7 @@ async fn a_decline_says_why_and_ends_the_build() {
     );
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
     assert_eq!(told, [attach_event::Event::Log(why.into_bytes()), declined]);
-    so_far(&mut client).await;
+    to_end(&mut client).await;
     let ended = client.try_recv();
     let closed = matches!(ended, Err(mpsc::error::TryRecvError::Disconnected));
     assert!(closed, "the stream stayed open");
@@ -306,7 +322,7 @@ async fn an_error_on_a_live_session_declines_the_build() {
     let worker = (0, "w1".to_owned(), false);
     let adm = Arc::default();
     supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
-    let told = so_far(&mut client).await;
+    let told = to_end(&mut client).await;
     let restart = attach_event::Event::OutputRestart(out);
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
     let ends = [told.first(), told.last()];
@@ -445,7 +461,7 @@ async fn after_losses(lost: &[(Take, Said)], last: Take) -> Result<(u32, u32, bo
     if let Some((job, _)) = taken(&state, last).await {
         return Ok((job.attempts, job.transport_losses, job.loss.is_some()));
     }
-    let told = so_far(&mut client).await.pop();
+    let told = to_end(&mut client).await.pop();
     Err(format!("{told:?}"))
 }
 

@@ -27,7 +27,7 @@ async fn a_loss_cap_declines_only_the_clients_whose_nix_builds_it() {
     job.transport_losses = MAX_TRANSPORT_LOSSES;
     lose(&state, job, None).await;
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
-    assert_eq!(told(&mut local).await.last(), Some(&declined), "the local client");
+    assert_eq!(to_end(&mut local).await.last(), Some(&declined), "the local client");
     assert_eq!(
         told(&mut other).await,
         [],
@@ -57,7 +57,7 @@ async fn a_further_loss_past_the_cap_fails_the_waiting_client() {
     assert_eq!(told(&mut other).await, [], "told at the cap");
     let kept = state.queue.lock().await.pop_front();
     lose(&state, kept.expect("not kept at the cap"), None).await;
-    let other = told(&mut other).await;
+    let other = to_end(&mut other).await;
     assert!(failed(other.last()), "not failed: {other:?}");
     assert!(state.queue.lock().await.is_empty(), "kept again");
 }
@@ -153,7 +153,7 @@ async fn a_hub_error_on_a_kept_build_fails_the_waiting_client() {
     let sess = session();
     let (adm, worker) = (Arc::default(), (0, "w1".to_owned(), false));
     supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
-    let told = told(&mut other).await;
+    let told = to_end(&mut other).await;
     assert!(failed(told.last()), "not failed: {told:?}");
     assert!(state.queue.lock().await.is_empty(), "requeued");
 }
@@ -170,8 +170,8 @@ async fn the_hubs_error_fails_only_the_clients_whose_nix_would_not_build_it() {
     let job = job(replay);
     give_up(&state, job, "the hub's error".into(), false).await;
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
-    assert_eq!(told(&mut local).await.last(), Some(&declined), "the local client");
-    let other = told(&mut other).await;
+    assert_eq!(to_end(&mut local).await.last(), Some(&declined), "the local client");
+    let other = to_end(&mut other).await;
     assert!(failed(other.last()), "the other client: {other:?}");
     assert!(state.queue.lock().await.is_empty(), "kept");
 }
