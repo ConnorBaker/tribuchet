@@ -11,6 +11,8 @@ mod reaper_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod idle_agent_tests;
 #[cfg(test)]
+mod orphan_slot_tests;
+#[cfg(test)]
 mod silent_adopt_tests;
 
 use std::fs;
