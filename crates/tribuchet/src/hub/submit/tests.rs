@@ -156,7 +156,10 @@ async fn a_limit_is_declined_where_no_worker_applies_it() {
     let code = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
     // The decline's note for the build's log comes first (decline_note).
     let note = events.try_recv().unwrap().unwrap().event;
-    assert!(matches!(note, Some(attach_event::Event::Log(_))), "{note:?}");
+    assert!(
+        matches!(note, Some(attach_event::Event::Log(_))),
+        "{note:?}"
+    );
     assert_eq!(events.try_recv().unwrap().unwrap().event, Some(code));
     let _client = svc.admit(base_request(), Vec::new()).await.unwrap();
     assert!(svc.state.queue.lock().await[0].features.is_empty());

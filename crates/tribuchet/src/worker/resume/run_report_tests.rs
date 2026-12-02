@@ -184,7 +184,9 @@ fn a_started_build_keeps_its_run_in_its_state() {
     let path = build.dir.join("state.json");
     let mut lease = ctx.agents.lease().expect("a free slot");
     let ran = thread::spawn(move || {
-        build.execute(&mut lease, &mpsc::channel(64).0, None).unwrap();
+        build
+            .execute(&mut lease, &mpsc::channel(64).0, None)
+            .unwrap();
     });
     // Within 1000 x 10 ms (cef hub/tests.rs:128-135), once written whole.
     let mut state = String::new();

@@ -100,7 +100,14 @@ async fn routing_the_taken_build_ends_its_take() {
     let _first = queue_named(&state, 0, "fresh-1.0").await;
     let _second = queue_named(&state, 1, "fresh-1.1").await;
     let first = take(&state, &x).await.expect("taken");
-    drop(router.register(&first.id, (1000, 0), None, None, Used::key(&first.req), Vec::new()));
+    drop(router.register(
+        &first.id,
+        (1000, 0),
+        None,
+        None,
+        Used::key(&first.req),
+        Vec::new(),
+    ));
     router.unregister(&first.id);
     assert!(take(&state, &y).await.is_some(), "held after its run ended");
 }

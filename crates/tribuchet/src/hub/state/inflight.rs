@@ -63,8 +63,8 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::hub::state::tests::queued;
     use crate::hub::state::HubState;
+    use crate::hub::state::tests::queued;
 
     /// The sweep tells the clients of a build nothing will serve, and
     /// waits there for the build's busy log. The build is out of the

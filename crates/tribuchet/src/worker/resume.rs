@@ -8,8 +8,6 @@ mod adopted_slot_tests;
 mod delivery;
 mod held;
 #[cfg(test)]
-mod reaper_tests;
-#[cfg(test)]
 pub(super) mod held_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod idle_agent_tests;
@@ -17,6 +15,8 @@ mod idle_agent_tests;
 mod orphan_slot_tests;
 #[cfg(test)]
 mod outside_agent_tests;
+#[cfg(test)]
+mod reaper_tests;
 #[cfg(test)]
 mod run_report_tests;
 #[cfg(test)]
@@ -36,9 +36,9 @@ use harmonia_store_remote::{DaemonClient, DaemonStore};
 
 use super::build::orphan_cleanup_time;
 use super::build::supervise_agent;
+use super::lease::Lease;
 #[cfg(target_os = "linux")]
 use super::listening;
-use super::lease::Lease;
 use super::{DaemonConn, WorkerCtx, agent_sockets_in, agents, remove_build_dir, sandbox};
 use crate::errors::{Error, chain};
 use crate::fsutil::io_ctx;

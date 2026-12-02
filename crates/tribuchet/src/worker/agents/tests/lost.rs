@@ -155,7 +155,9 @@ fn next_build_gets_a_lost_agent(exit_code: i32, deadline: Option<u64>) -> bool {
     let req = start_request("b1", "true".into(), vec![]);
     let ctx = WorkerCtx::for_test(dir.path(), 1, vec![socket]).unwrap();
     let mut lease = ctx.agents.lease().unwrap();
-    let (leased, build) = lease.start(&req, &pack, &log, None, || false, || {}).unwrap();
+    let (leased, build) = lease
+        .start(&req, &pack, &log, None, || false, || {})
+        .unwrap();
     let st: ResumeState = serde_json::from_value(serde_json::json!({
         "dedupe_key": "key-b1",
         "build_id": "b1",

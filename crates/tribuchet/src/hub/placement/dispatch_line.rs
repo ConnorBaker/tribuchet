@@ -9,7 +9,13 @@ use super::*;
 /// least dominant share among its clients (`share`), and its path and
 /// wait (Priority). A load of more memory than the worker has is said so: nothing holds
 /// a build back for it.
-pub(in crate::hub) fn log_dispatch(job: &Job, worker: &str, d: &Dispatched, used: &Used, share: f64) {
+pub(in crate::hub) fn log_dispatch(
+    job: &Job,
+    worker: &str,
+    d: &Dispatched,
+    used: &Used,
+    share: f64,
+) {
     let (id, e) = (&job.id, &d.expected);
     let p = Priority::of(job, Instant::now());
     let (load_milli, load_mem) = d.load;

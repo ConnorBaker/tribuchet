@@ -31,7 +31,15 @@ fn routed(n: usize, router: &Router) -> (mpsc::Sender<WorkerMessage>, JoinHandle
     }
     let state = Arc::new(HubState::for_test(Duration::ZERO));
     let out_tx = mpsc::channel(1).0;
-    let route = route_loop(in_rx, router.clone(), Arc::default(), state, 0, String::new(), out_tx);
+    let route = route_loop(
+        in_rx,
+        router.clone(),
+        Arc::default(),
+        state,
+        0,
+        String::new(),
+        out_tx,
+    );
     (in_tx, tokio::spawn(route))
 }
 

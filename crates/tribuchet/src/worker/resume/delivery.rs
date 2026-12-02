@@ -65,7 +65,9 @@ pub(in crate::worker) fn spawn_resumable_reaper(ctx: Arc<WorkerCtx>) {
 fn expired(e: &ResumableBuild) -> Option<&PathBuf> {
     const TTL: Duration = Duration::from_mins(5);
     let fin = e.finished.as_ref()?;
-    let since = e.released.map_or(fin.finished_at, |r| r.max(fin.finished_at));
+    let since = e
+        .released
+        .map_or(fin.finished_at, |r| r.max(fin.finished_at));
     let idle = !e.delivering && !e.awaited && Arc::strong_count(fin) == 1;
     (idle && since.elapsed() > TTL).then_some(&fin.dir)
 }

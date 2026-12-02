@@ -63,7 +63,9 @@ fn finished_run(ctx: &Arc<WorkerCtx>, dir: &Path, exit_code: i32) {
 /// The held build adopted by the assignment `id` of the session `tx`:
 /// that adoption's number.
 fn adopt(ctx: &Arc<WorkerCtx>, id: &str, tx: &mpsc::Sender<WorkerMessage>) -> u64 {
-    ctx.adopt_assignment(&assignment(id), tx).expect("not held").0
+    ctx.adopt_assignment(&assignment(id), tx)
+        .expect("not held")
+        .0
 }
 
 /// As handle_assignment after Resumed: adoption `n`'s assignment asks

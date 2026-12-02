@@ -15,9 +15,9 @@ use crate::worker::build::supervise_agent;
 use crate::worker::handoff::{EXPIRED, Handoffs};
 use crate::worker::lease::{Lease, Pool};
 use crate::worker::resume::ResumeState;
-use crate::worker::{WorkerCtx, agent, build, sandbox, unix_now};
 #[cfg(target_os = "linux")]
 use crate::worker::sandbox::at_oom_score_1000;
+use crate::worker::{WorkerCtx, agent, build, sandbox, unix_now};
 
 #[cfg(target_os = "linux")]
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, listen};

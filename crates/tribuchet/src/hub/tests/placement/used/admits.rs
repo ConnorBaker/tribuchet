@@ -43,7 +43,14 @@ fn ending(
     };
     let router = Router::default();
     for (n, (b, end)) in builds.iter().enumerate() {
-        drop(router.register(&n.to_string(), (1000, b * GIB), None, None, None, Vec::new()));
+        drop(router.register(
+            &n.to_string(),
+            (1000, b * GIB),
+            None,
+            None,
+            None,
+            Vec::new(),
+        ));
         let mut table = router.builds.lock().unwrap();
         table.get_mut(&n.to_string()).unwrap().ends = *end;
     }
@@ -186,12 +193,18 @@ fn a_build_that_waited_age_keeps_the_worker_with_room_soonest() {
     assert!(before.keeps(&long, true), "held before AGE");
     let mut at_b = r.scan(&r.b, r.now);
     assert!(!at_b.keeps(&r.big, true));
-    assert!(!at_b.keeps(&long, true), "a backfill outlasting the kept room");
+    assert!(
+        !at_b.keeps(&long, true),
+        "a backfill outlasting the kept room"
+    );
     assert!(at_b.keeps(&short, true), "a backfill ending in time held");
     assert!(at_b.keeps(&tiny, true), "a backfill fitting beside held");
     let mut at_a = r.scan(&r.a, r.now);
     assert!(!at_a.keeps(&r.big, true));
-    assert!(at_a.keeps(&mid, true), "the worker kept was not the soonest");
+    assert!(
+        at_a.keeps(&mid, true),
+        "the worker kept was not the soonest"
+    );
 }
 
 /// A worker that declared no limit is kept for no build: with b's limit

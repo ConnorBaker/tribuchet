@@ -27,7 +27,11 @@ async fn a_loss_cap_declines_only_the_clients_whose_nix_builds_it() {
     job.transport_losses = MAX_TRANSPORT_LOSSES;
     lose(&state, job, None).await;
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
-    assert_eq!(to_end(&mut local).await.last(), Some(&declined), "the local client");
+    assert_eq!(
+        to_end(&mut local).await.last(),
+        Some(&declined),
+        "the local client"
+    );
     assert_eq!(
         told(&mut other).await,
         [],
@@ -170,7 +174,11 @@ async fn the_hubs_error_fails_only_the_clients_whose_nix_would_not_build_it() {
     let job = job(replay);
     give_up(&state, job, "the hub's error".into(), false).await;
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
-    assert_eq!(to_end(&mut local).await.last(), Some(&declined), "the local client");
+    assert_eq!(
+        to_end(&mut local).await.last(),
+        Some(&declined),
+        "the local client"
+    );
     let other = to_end(&mut other).await;
     assert!(failed(other.last()), "the other client: {other:?}");
     assert!(state.queue.lock().await.is_empty(), "kept");

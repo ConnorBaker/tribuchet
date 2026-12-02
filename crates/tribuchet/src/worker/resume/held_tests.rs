@@ -302,7 +302,10 @@ fn drop_assigned(tmp: &Path) -> (Arc<WorkerCtx>, PathBuf, Out, Arc<AtomicBool>) 
     };
     let _in_rt = runtime().enter();
     let adopted = ctx.adopt_assignment(&a, &out_tx);
-    assert!(matches!(adopted, Some((_, false))), "the held build not taken");
+    assert!(
+        matches!(adopted, Some((_, false))),
+        "the held build not taken"
+    );
     let tailing = {
         let map = ctx.resumable.lock().unwrap();
         map["k"].log_tail.as_ref().unwrap().done.clone()

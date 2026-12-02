@@ -93,7 +93,10 @@ async fn run(
         out_rx
     };
     let to = (&out_tx, "w", 1);
-    _ = tokio::join!(run_job(state, job, to, in_rx, sess, false, &mut dispatch), worker);
+    _ = tokio::join!(
+        run_job(state, job, to, in_rx, sess, false, &mut dispatch),
+        worker
+    );
 }
 
 fn started(run: &RunId) -> Msg {

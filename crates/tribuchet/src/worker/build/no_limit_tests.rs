@@ -15,7 +15,11 @@ fn a_build_with_no_limit_never_runs_out_its_time() {
         !ran_out(none, u64::MAX, Duration::ZERO),
         "ran out without a deadline"
     );
-    assert_eq!(packing_time(none, u64::MAX, Duration::ZERO), None, "packing");
+    assert_eq!(
+        packing_time(none, u64::MAX, Duration::ZERO),
+        None,
+        "packing"
+    );
 }
 
 /// A worker limit of zero seconds sets no deadline, as no limit does.

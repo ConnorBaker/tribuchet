@@ -170,9 +170,7 @@ pub(super) async fn deliver_outputs(
         }),
     )
     .await?;
-    job.replay
-        .deliver(delivery(state, pin, &outputs))
-        .await;
+    job.replay.deliver(delivery(state, pin, &outputs)).await;
     let mut src = ChunkSource {
         cache,
         needed,

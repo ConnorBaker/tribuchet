@@ -54,9 +54,9 @@ mod record;
 mod relay;
 #[cfg(test)]
 mod result_gone;
-mod runs;
 #[cfg(test)]
 mod route_wait_tests;
+mod runs;
 mod semantics;
 #[cfg(test)]
 mod send_wait_tests;
@@ -73,14 +73,14 @@ mod submit;
 #[cfg(test)]
 pub(crate) mod testlog;
 mod worker_loop;
+pub use serve::run;
 #[cfg(test)]
 use worker_loop::{route_loop, worker_loop};
-pub use serve::run;
 mod admin;
 pub use admin::decommission;
-mod known;
 #[cfg(test)]
 mod build_timeout_tests;
+mod known;
 
 use crate::errors::{Error, Result, chain};
 use crate::proto::DECLINE_EXIT_CODE;
@@ -267,7 +267,12 @@ impl Router {
             return true;
         };
         // clone outside the lock: a send must not block other routing
-        let inlet = self.builds.lock().unwrap().get(&id).map(|b| b.inlet.clone());
+        let inlet = self
+            .builds
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|b| b.inlet.clone());
         // send error = job already ended; drop the message
         match inlet {
             Some((_, bulk)) if matches!(m, worker_message::Msg::Chunk(_)) => {
@@ -515,7 +520,10 @@ async fn supervise_job(
     // longer lists a build it resumed lost it as much as one whose
     // session died, though the session lives on; so did one whose
     // producer's listener reached no attach.
-    let gone = matches!(err, Error::ResultGone | Error::Unlisted | Error::HandoffExpired);
+    let gone = matches!(
+        err,
+        Error::ResultGone | Error::Unlisted | Error::HandoffExpired
+    );
     let silent = matches!(err, Error::Silent);
     if matches!(err, Error::Relayed) {
         // A fresh run of a relayed producer: stopped before it staged.

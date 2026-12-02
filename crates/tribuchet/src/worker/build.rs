@@ -506,10 +506,10 @@ pub(super) use validate::validate_assignment;
 #[path = "build/import_pool.rs"]
 mod import_pool;
 mod outputs;
-#[cfg(test)]
-mod run_dir_tests;
 #[path = "build/report.rs"]
 mod report;
+#[cfg(test)]
+mod run_dir_tests;
 pub(super) use agent_exec::supervise_agent;
 pub(super) use outputs::pack_outputs;
 

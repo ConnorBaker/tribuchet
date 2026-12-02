@@ -36,7 +36,9 @@ fn holding(state: &Path, cancelled: bool) -> (Arc<WorkerCtx>, PathBuf) {
         FinishedBuild {
             exit_code: 1,
             usage: Usage::default(),
-            error: ctx.abort_reason(KEY, &dir.join("build.log"), None, None).unwrap(),
+            error: ctx
+                .abort_reason(KEY, &dir.join("build.log"), None, None)
+                .unwrap(),
             outputs: vec![],
             dir: dir.clone(),
             finished_at: Instant::now(),
@@ -65,7 +67,9 @@ fn another_job_does_not_adopt_a_cancelled_result() {
         ctx.resumable.lock().unwrap().contains_key(KEY),
         "the build went before its key ran anew"
     );
-    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
     let _in = rt.enter();
     let mut anew = ResumableBuild::default();
     (anew.build_id, anew.dir) = ("second".into(), state.path().join("builds/second"));

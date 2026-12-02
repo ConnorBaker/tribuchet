@@ -21,20 +21,20 @@
 // struct's `timed_out` field reads naturally despite the lint.
 #![allow(clippy::too_many_lines, clippy::struct_field_names)]
 
-mod daemon;
 mod arbiter;
 mod canlocal;
 mod client;
+mod daemon;
 mod fod;
 mod frozen;
 mod harness;
 mod held;
-mod oom;
-mod syscalls;
-mod limits;
-mod spread;
-mod pairs;
 mod history;
+mod limits;
+mod oom;
+mod pairs;
+mod spread;
+mod syscalls;
 
 use std::thread;
 use std::time::{Duration, Instant};

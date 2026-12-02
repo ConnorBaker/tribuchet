@@ -114,10 +114,7 @@ async fn one_worker_drains_at_a_time_until_its_session_ends() {
         session(&state, "a", LIMIT, &[]),
         session(&state, "c", LIMIT, &[]),
     );
-    let _busy = (
-        state.resident(a.id, &job(8)),
-        state.resident(c.id, &job(9)),
-    );
+    let _busy = (state.resident(a.id, &job(8)), state.resident(c.id, &job(9)));
     state.lost.mark("k1");
     let _c1 = queue(&state, &[1]).await;
     assert!(

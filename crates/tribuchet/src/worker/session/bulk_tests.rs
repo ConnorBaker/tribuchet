@@ -258,7 +258,10 @@ async fn a_launched_builds_result_takes_the_control() {
     let dir = tempfile::tempdir().unwrap();
     let down = ["a", "b"].map(|a| dir.path().join(format!("{a}.sock")));
     let ctx = WorkerCtx::for_test(dir.path(), 2, down.to_vec()).unwrap();
-    ctx.cancelled.lock().unwrap().extend(["staged".into(), "granted".into()]);
+    ctx.cancelled
+        .lock()
+        .unwrap()
+        .extend(["staged".into(), "granted".into()]);
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (_bulk, mut bulk_rx) = mpsc::channel(64);
     let env = LaunchEnv {

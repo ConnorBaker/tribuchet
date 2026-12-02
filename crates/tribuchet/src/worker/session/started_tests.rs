@@ -182,7 +182,9 @@ fn a_producers_run_holds_its_listener_for_its_attach() {
     // is written before its agent cleans up (agent_exec.rs
     // supervise_agent).
     let run = thread::spawn(move || {
-        build.execute(&mut lease, &mpsc::channel(64).0, None).unwrap();
+        build
+            .execute(&mut lease, &mpsc::channel(64).0, None)
+            .unwrap();
     });
     let state = running(&dir.join("state.json"));
     release.send(()).unwrap();
@@ -227,7 +229,9 @@ fn a_producer_started_without_its_listener_fails() {
     let wake = mpsc::unbounded_channel().0;
     let build = ActiveBuild::new(producer(), ctx.clone(), wake).unwrap();
     let mut lease = ctx.agents.lease().expect("a free slot");
-    let got = build.execute(&mut lease, &mpsc::channel(64).0, None).map(drop);
+    let got = build
+        .execute(&mut lease, &mpsc::channel(64).0, None)
+        .map(drop);
     let got = got.map_err(|e| chain(&e));
     let failed = got.as_ref().is_err_and(|e| e.contains("sent no listener"));
     assert!(failed, "{got:?}");

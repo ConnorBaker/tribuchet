@@ -421,7 +421,11 @@ impl Replay {
     ) -> (usize, usize) {
         let mut inner = self.shared.inner.lock().await;
         let builds_it = |s: &&Sub| local && s.can_local;
-        let waiting = inner.subs.iter().filter(|s| s.waits()).filter(|s| !builds_it(s));
+        let waiting = inner
+            .subs
+            .iter()
+            .filter(|s| s.waits())
+            .filter(|s| !builds_it(s));
         let waiting = waiting.count();
         let declined = inner.subs.iter().filter(|s| s.waits()).filter(builds_it);
         let declined: Vec<_> = declined.map(|s| s.client).collect();

@@ -268,8 +268,7 @@ pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: H
         let owners = job.replay.owners().await;
         // The worker's size is the one it registered; `cores` stays the
         // one this build's quiet is judged by.
-        let (idle_elsewhere, load, memory, size) =
-            placed(&state.rooms, worker_id, &job, &expected);
+        let (idle_elsewhere, load, memory, size) = placed(&state.rooms, worker_id, &job, &expected);
         // The session's admission as this build was counted, as logged.
         let dispatched = Dispatched {
             resumed,

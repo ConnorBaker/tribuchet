@@ -55,13 +55,7 @@ async fn a_limit_is_not_left_to_a_hub_predating_limits() {
             ..Default::default()
         };
         let mut written = HashSet::new();
-        let attempt = attempt_build(
-            &req,
-            b"",
-            Ok(channel.clone()),
-            &[],
-            &mut written,
-        );
+        let attempt = attempt_build(&req, b"", Ok(channel.clone()), &[], &mut written);
         let done = tokio::time::timeout(Duration::from_mins(1), attempt).await;
         let Ok(Ok(Outcome::Done(got))) = done else {
             panic!("no answer from the hub");

@@ -17,8 +17,8 @@ use tonic::{Request, Response, Status, Streaming};
 
 use super::*;
 use crate::proto::ChunkFrame;
-use crate::sockpath;
 use crate::proto::worker_hub_server::{WorkerHub, WorkerHubServer};
+use crate::sockpath;
 use crate::worker::resume::{FinishedBuild, Usage, spawn_resumable_reaper};
 
 mod killed;

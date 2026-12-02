@@ -94,7 +94,10 @@ async fn unlisted(finished: bool, cancelled: bool, taker: &str) -> [(u32, u32); 
     // Waited for no longer: its grace is over at once.
     let loss = queue.front().and_then(|j| j.loss.as_ref());
     let waited = |l: &losses::Loss| l.awaited(&HashMap::new(), &HashMap::new());
-    assert!(loss.is_some_and(|l| !waited(l)), "waited for (cancelled: {cancelled})");
+    assert!(
+        loss.is_some_and(|l| !waited(l)),
+        "waited for (cancelled: {cancelled})"
+    );
     drop(queue);
     let _client = replay.subscribe().await;
     let back = register(&state, taker, &[]);
@@ -113,8 +116,20 @@ async fn unlisted(finished: bool, cancelled: bool, taker: &str) -> [(u32, u32); 
 /// no longer, so another worker takes it fresh as well.
 #[tokio::test(start_paused = true)]
 async fn a_resumed_build_its_worker_stops_listing_is_requeued() {
-    assert_eq!(unlisted(false, false, "w1").await, [(1, 0); 2], "unfinished run");
-    assert_eq!(unlisted(true, false, "w1").await, [(0, 1); 2], "finished run");
+    assert_eq!(
+        unlisted(false, false, "w1").await,
+        [(1, 0); 2],
+        "unfinished run"
+    );
+    assert_eq!(
+        unlisted(true, false, "w1").await,
+        [(0, 1); 2],
+        "finished run"
+    );
     assert_eq!(unlisted(false, true, "w1").await, [(1, 0); 2], "cancelled");
-    assert_eq!(unlisted(false, false, "w2").await, [(1, 0); 2], "taken by w2");
+    assert_eq!(
+        unlisted(false, false, "w2").await,
+        [(1, 0); 2],
+        "taken by w2"
+    );
 }

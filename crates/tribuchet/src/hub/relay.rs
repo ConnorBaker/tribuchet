@@ -1,8 +1,8 @@
 //! Per-job protocol with a worker: input staging, output relay and verification.
 
+pub(super) mod daemon;
 #[cfg(test)]
 mod decline_code;
-pub(super) mod daemon;
 mod outputs;
 mod serve;
 #[cfg(test)]

@@ -469,7 +469,15 @@ async fn the_needs_line_comes_when_the_worker_says_the_build_starts() {
     worker_tx.send(started_on_the_wire(&job.id)).await.unwrap();
     let (out_tx, _out_rx) = mpsc::channel(8);
     let (name, to) = (String::new(), out_tx.clone());
-    let route = route_loop(worker_rx, router, Arc::default(), state.clone(), 1, name, to);
+    let route = route_loop(
+        worker_rx,
+        router,
+        Arc::default(),
+        state.clone(),
+        1,
+        name,
+        to,
+    );
     tokio::spawn(route);
     // run_job sends the staging's traffic on the session's bulk: held open.
     let (bulk, _bulk_rx) = mpsc::channel(8);

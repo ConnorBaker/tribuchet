@@ -238,7 +238,9 @@ fn with_a_short_name() -> Arc<HubState> {
         peak_memory_bytes: 1,
         ..took(2000)
     };
-    state.used.ran(&named("tool-1"), Some(&usage), "fast", false);
+    state
+        .used
+        .ran(&named("tool-1"), Some(&usage), "fast", false);
     state
 }
 

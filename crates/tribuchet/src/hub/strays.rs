@@ -31,7 +31,12 @@ impl HubState {
 
     /// The keys of the queued builds, which `strays` counts as wanted.
     pub(super) async fn queued_keys(&self) -> HashSet<String> {
-        self.queue.lock().await.iter().map(|j| j.key.clone()).collect()
+        self.queue
+            .lock()
+            .await
+            .iter()
+            .map(|j| j.key.clone())
+            .collect()
     }
 
     /// Hands `send` a Cancel for each run session `worker` of worker

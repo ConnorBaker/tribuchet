@@ -21,8 +21,7 @@ async fn a_needs_frames_reach_the_channel_it_is_handed() {
     let hash: Hash = [1; 32];
     let frame = compress(b"hello", 3).unwrap();
     // Off the async thread, as the chunk store is locked.
-    std::thread::scope(|s| s.spawn(|| state.chunks.admit(hash, &frame).unwrap()).join())
-        .unwrap();
+    std::thread::scope(|s| s.spawn(|| state.chunks.admit(hash, &frame).unwrap()).join()).unwrap();
     let path = "/nix/store/00000000000000000000000000000000-x";
     let recipe = Arc::new(vec![(hash, 5)]);
     staging.sent.push(Arc::new((info(path, &[]), recipe)));
