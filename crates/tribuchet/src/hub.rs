@@ -40,6 +40,8 @@ mod result_gone;
 #[cfg(test)]
 mod send_wait_tests;
 mod serve;
+#[cfg(test)]
+mod session_end_tests;
 mod state;
 mod submit;
 #[cfg(test)]
@@ -127,6 +129,27 @@ impl Drop for CapsGuard {
         self.state.rooms.lock().unwrap().remove(&self.id);
         wake_all(&self.state.rooms);
         self.state.held.lock().unwrap().remove(&self.id);
+        self.state.regen_nix_config();
+    }
+}
+
+/// Keeps a departed worker's systems in the nix.conf fragment until
+/// dropped: Nix hands the hub the builds that wait for the worker.
+struct Away {
+    state: Arc<HubState>,
+    id: u64,
+}
+
+impl Away {
+    fn new(state: Arc<HubState>, id: u64, caps: WorkerCaps) -> Self {
+        state.away.lock().unwrap().insert(id, caps);
+        Self { state, id }
+    }
+}
+
+impl Drop for Away {
+    fn drop(&mut self) {
+        self.state.away.lock().unwrap().remove(&self.id);
         self.state.regen_nix_config();
     }
 }
@@ -471,7 +494,15 @@ async fn worker_loop(
     // they read them, or while their assignment waits to be sent.
     route.abort();
     router.close_all();
+    // The worker is awaited for the grace, and listed that long. A hub
+    // that stops drops the task, and with it the listing.
+    let away = Away::new(state.clone(), worker_id, caps);
     drop(caps_guard);
+    let grace = state.worker_grace;
+    tokio::spawn(async move {
+        tokio::time::sleep(grace).await;
+        drop(away);
+    });
     state.fail_unservable().await;
     Metrics::inc(&state.metrics.disconnected);
     tracing::info!(worker = register.worker_name, "worker disconnected");

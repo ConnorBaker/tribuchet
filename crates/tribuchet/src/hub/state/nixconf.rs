@@ -23,7 +23,10 @@ impl Drop for FragmentWrite {
         // last one renders after every change that asked for a write, so
         // concurrent register/deregister never leave stale content behind.
         let _turn = self.0.nix_writers.lock().unwrap();
-        let content = render_nix_config(&self.0.worker_caps.lock().unwrap(), cfg);
+        let content = {
+            let caps = self.0.worker_caps.lock().unwrap();
+            render_nix_config([&caps, &self.0.away.lock().unwrap()], cfg)
+        };
         // Skip the write, and the daemon restart the watching path unit
         // would trigger, when nothing changed (e.g. a worker reconnects
         // with the same capabilities).
