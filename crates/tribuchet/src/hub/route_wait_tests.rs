@@ -42,7 +42,7 @@ fn routed(n: usize, router: &Router) -> (mpsc::Sender<WorkerMessage>, JoinHandle
 async fn a_session_whose_build_takes_nothing_ends() {
     let router = Router::default();
     // A build that never reads its channel of 64.
-    let _unread = router.register("b", 0, None);
+    let _unread = router.register("b", (0, 0), None);
     // 64 messages fill that channel, the next one waits for room.
     let (_in_tx, route) = routed(65, &router);
     let start = Instant::now();
@@ -61,7 +61,7 @@ async fn a_session_whose_build_takes_nothing_ends() {
 #[tokio::test(start_paused = true)]
 async fn a_slow_build_keeps_its_session() {
     let router = Router::default();
-    let mut slow = router.register("b", 0, None);
+    let mut slow = router.register("b", (0, 0), None);
     // 64 messages fill the channel, four more wait for room in turn.
     let (_in_tx, route) = routed(68, &router);
     let start = Instant::now();

@@ -2,14 +2,15 @@
 //! free takes it before a worker with every slot busy stages it ahead,
 //! and of those with a free slot the one where it would finish first
 //! by its name's runs and the workers' speeds; where those are not
-//! known, the one whose builds, by the cores builds of their names
-//! used, weigh least on its cores. A short build goes to the slowest
-//! workers it fits on.
+//! known, the one whose builds, by the cores and the memory builds of
+//! their names used, weigh least on its cores or on its memory,
+//! whichever they fill more. A short build goes to the slowest workers
+//! it fits on.
 
 mod speed;
 mod used;
 pub(super) use speed::quiet;
-pub(super) use used::{Used, name_of};
+pub(super) use used::{Expected, Used, declared, name_of};
 
 use std::cmp;
 use std::collections::{BTreeMap, HashSet};
@@ -42,6 +43,8 @@ pub(super) struct Room {
     router: Router,
     /// What its worker registered, where that is a number of cores.
     cores: Option<u32>,
+    /// And where that is a number of bytes its builds may use.
+    memory: Option<u64>,
     /// Its hand-over waits on a client: it takes nothing meanwhile.
     handing: AtomicBool,
     /// Stored, so that a wake sent while its loop is busy is not lost.
@@ -57,23 +60,25 @@ impl Room {
         caps: WorkerCaps,
         router: &Router,
         cores: Option<u32>,
+        memory: Option<u64>,
     ) -> Self {
         Self {
             admission,
             caps,
             router: router.clone(),
             cores: cores.filter(|c| *c > 0),
+            memory: memory.filter(|m| *m > 0),
             handing: AtomicBool::new(false),
             wake: Notify::new(),
         }
     }
 }
 
-/// How builds of `a` milli-cores on `a_cores` cores compare with
-/// builds of `b` on `b_cores`, in milli-cores per core.
-pub(super) fn fuller((a, a_cores): (u64, u32), (b, b_cores): (u64, u32)) -> cmp::Ordering {
-    let on = |builds: u64, cores: u32| u128::from(builds) * u128::from(cores);
-    on(a, b_cores).cmp(&on(b, a_cores))
+/// How builds of `a` on a size of `a_size` compare with builds of `b`
+/// on `b_size`: milli-cores on milli-cores, or bytes on bytes.
+pub(super) fn fuller((a, a_size): (u64, u64), (b, b_size): (u64, u64)) -> cmp::Ordering {
+    let on = |builds: u64, size: u64| u128::from(builds) * u128::from(size);
+    on(a, b_size).cmp(&on(b, a_size))
 }
 
 /// Every session looks at the queue again.
@@ -99,29 +104,34 @@ pub(super) async fn hand_over(rooms: &Rooms, room: &Room, publish: impl Future<O
 }
 
 /// A session as one scan counts it: its idle slots and what its
-/// builds weigh in milli-cores, with the builds this scan left it.
+/// builds weigh in milli-cores and in bytes, with the builds this
+/// scan left it.
 struct Seat {
     room: Arc<Room>,
     asks: bool,
     idle: u32,
     builds: u64,
+    bytes: u64,
     /// Its worker's speed factor, where it was compared with another.
     speed: Option<f64>,
 }
 
 /// How long a build of `unit` seconds at factor 1 takes on a worker
-/// of factor `speed` with `load` milli-cores on its cores: its
-/// seconds there, times one plus how full that makes the worker.
-fn finish(unit: f64, speed: f64, (load, cores): (u64, u32)) -> f64 {
-    let load = f64::from(u32::try_from(load).unwrap_or(u32::MAX));
-    unit / speed * (1.0 + load / (1000.0 * f64::from(cores)))
+/// of factor `speed` that its builds with it fill as `full` says (a
+/// load on a size, of cores or of memory): its seconds there, times
+/// one plus that fullness.
+#[allow(clippy::cast_precision_loss)]
+fn finish(unit: f64, speed: f64, (load, size): (u64, u64)) -> f64 {
+    unit / speed * (1.0 + load as f64 / size as f64)
 }
 
 /// One session's look at the queue. A session whose slots are all busy
 /// leaves a build to one with an idle slot, and one with an idle slot
 /// to one where it would finish sooner or whose builds weigh less per
-/// core (`keeps`), where all with an idle slot registered their cores.
-/// One whose worker does not tell its idle slots keeps what it finds.
+/// core, or less on its memory if that is the more (`keeps`), where
+/// all with an idle slot registered their cores (and, for memory, their
+/// memory). One whose worker does not tell its idle slots keeps what it
+/// finds.
 pub(super) struct Scan<'a> {
     /// Keys the asking session holds: those builds are its own.
     own: Option<&'a HashSet<String>>,
@@ -146,11 +156,13 @@ impl<'a> Scan<'a> {
             for (id, room) in &*rooms {
                 if !room.handing.load(Ordering::SeqCst) {
                     let builds = room.router.builds.lock().unwrap();
+                    let bytes = builds.values().map(|b| b.bytes);
                     seats.push(Seat {
                         room: room.clone(),
                         asks: *id == asker,
                         idle: idle_of(room).unwrap_or(0),
                         builds: builds.values().map(|b| b.weight).sum(),
+                        bytes: bytes.fold(0, u64::saturating_add),
                         speed: used.speed(&room.caps.name),
                     });
                 }
@@ -172,9 +184,21 @@ impl<'a> Scan<'a> {
             return true;
         }
         let more = self.used.expect(&job.req);
+        let bytes = self.used.peak(&job.req);
         let free = |s: &Seat| s.idle > 0 && s.room.caps.serves(&job.req.system, &job.features);
         let known = |s: &Seat| !free(s) || s.room.cores.is_some();
         let weigh = self.seats.iter().all(known);
+        let sized = |s: &Seat| !free(s) || s.room.memory.is_some();
+        let by_memory = self.seats.iter().all(sized);
+        // With the build: milli-cores on those of its cores, or its
+        // bytes on its memory where they are the larger part of it.
+        let full = |s: &Seat, cores: u32| {
+            let on_cores = (s.builds + more, u64::from(cores) * 1000);
+            let memory = s.room.memory.filter(|_| by_memory);
+            let on_memory = memory.map(|m| (s.bytes.saturating_add(bytes), m));
+            let larger = |m| cmp::max_by(on_cores, m, |a, b| fuller(*a, *b));
+            on_memory.map_or(on_cores, larger)
+        };
         // The build's seconds, where every free session's worker has a
         // factor: the order is then by where it would finish first.
         let timed = |s: &Seat| !free(s) || s.speed.is_some();
@@ -184,23 +208,22 @@ impl<'a> Scan<'a> {
         let slowest = self.seats.iter().filter_map(factor);
         let slowest = slowest.fold(f64::INFINITY, f64::min);
         // A short build: not where the worker's builds with it exceed
-        // its cores, not on a worker faster than the slowest tier.
-        let avoid = |speed: f64, (load, cores): (u64, u32)| {
-            (load > 1000 * u64::from(cores), speed > slowest * TIER)
-        };
+        // its cores or its memory, not on a worker faster than the
+        // slowest tier.
+        let avoid = |speed: f64, (load, size): (u64, u64)| (load > size, speed > slowest * TIER);
         let order = |a: &Seat, b: &Seat| match (a.room.cores, b.room.cores) {
             (Some(a_cores), Some(b_cores)) if weigh => {
-                let (a_load, b_load) = ((a.builds + more, a_cores), (b.builds + more, b_cores));
+                let (a_full, b_full) = (full(a, a_cores), full(b, b_cores));
                 match (unit, a.speed, b.speed) {
                     (Some(unit), Some(a_speed), Some(b_speed)) if unit < SHORT => {
-                        let a_avoid = avoid(a_speed, a_load);
-                        let b_avoid = avoid(b_speed, b_load);
-                        a_avoid.cmp(&b_avoid).then(fuller(a_load, b_load))
+                        let a_avoid = avoid(a_speed, a_full);
+                        let b_avoid = avoid(b_speed, b_full);
+                        a_avoid.cmp(&b_avoid).then(fuller(a_full, b_full))
                     }
                     (Some(unit), Some(a_speed), Some(b_speed)) => {
-                        finish(unit, a_speed, a_load).total_cmp(&finish(unit, b_speed, b_load))
+                        finish(unit, a_speed, a_full).total_cmp(&finish(unit, b_speed, b_full))
                     }
-                    _ => fuller(a_load, b_load),
+                    _ => fuller(a_full, b_full),
                 }
             }
             _ => cmp::Ordering::Equal,
@@ -217,8 +240,8 @@ impl<'a> Scan<'a> {
             None => "an idle agent",
             Some(mine) => match (unit, sized(seat), sized(mine)) {
                 (Some(unit), Some((its, cores)), Some((my, my_cores))) if unit < SHORT => {
-                    let it = avoid(its, (seat.builds + more, cores));
-                    let me = avoid(my, (mine.builds + more, my_cores));
+                    let it = avoid(its, full(seat, cores));
+                    let me = avoid(my, full(mine, my_cores));
                     if it.0 != me.0 {
                         "it fits"
                     } else if it.1 != me.1 {
@@ -240,6 +263,7 @@ impl<'a> Scan<'a> {
         let seat = &mut self.seats[at];
         seat.idle -= 1;
         seat.builds += more;
+        seat.bytes = seat.bytes.saturating_add(bytes);
         seat.room.wake.notify_one();
         false
     }

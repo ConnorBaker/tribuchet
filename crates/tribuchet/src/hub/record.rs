@@ -1,10 +1,10 @@
 //! The hub's build record: a SQLite file with a row for every build
 //! result that carries usage and for every dispatch, appended to and
-//! never changed. What the hub learned of builds' cores and workers'
-//! speeds (placement::Used) is its fold, taken as the hub starts. One
-//! writer thread commits the rows; handing it one never waits. A batch
-//! whose commit fails is kept and committed with the next; a crash
-//! loses the rows handed over and not yet committed.
+//! never changed. What the hub learned of builds' cores and memory and
+//! of workers' speeds (placement::Used) is its fold, taken as the hub
+//! starts. One writer thread commits the rows; handing it one never
+//! waits. A batch whose commit fails is kept and committed with the
+//! next; a crash loses the rows handed over and not yet committed.
 
 use std::fs::{self, File, TryLockError};
 use std::io;
@@ -19,7 +19,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use tokio::sync::oneshot;
 
-use super::placement::{Used, name_of};
+use super::placement::{Expected, Used, declared, name_of};
 use super::state::Job;
 use crate::errors::{Result, err_msg};
 use crate::proto::{BuildRequest, BuildUsage};
@@ -164,11 +164,11 @@ struct Row {
 }
 
 const INSERT_RESULT: &str = "INSERT INTO result (at_ms, system, name, exit_code, wall_ms, \
-    cpu_usec, peak_memory_bytes, oom_killed, build, key, declared, out_path, worker, quiet) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    cpu_usec, peak_memory_bytes, oom_killed, build, key, declared, out_path, worker, quiet, \
+    frozen_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 const INSERT_DISPATCH: &str = "INSERT INTO dispatch (at_ms, build, key, worker, name, resumed, \
-    capacity, assignments, free, sent, features, expect_cores, cores) \
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+    capacity, assignments, free, sent, features, learned, expect_mem, expect_cores, expect_secs, \
+    oom_runs, cores) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 /// Which build a row is of: its id, dedupe key and features.
 #[derive(Default)]
@@ -190,14 +190,14 @@ impl<'a> Of<'a> {
 
 /// A dispatch as its row tells it: whether the worker resumed it, the
 /// session's admission (its last declaration and what was sent since),
-/// the milli-cores the build is taken to use, the worker's cores.
+/// what the build is taken to use, the worker's cores.
 pub(in crate::hub) struct Dispatched {
     pub(in crate::hub) resumed: bool,
     pub(in crate::hub) capacity: u32,
     pub(in crate::hub) assignments: Option<u64>,
     pub(in crate::hub) free: u32,
     pub(in crate::hub) sent: u64,
-    pub(in crate::hub) expect: u64,
+    pub(in crate::hub) expected: Expected,
     pub(in crate::hub) cores: Option<u32>,
 }
 
@@ -260,11 +260,12 @@ fn release(conn: Connection, lock: File) {
 }
 
 /// What the rows of the record at `path` teach, in written order: each
-/// run that succeeded, as `Used::ran` took it (`Used::learn` where the
-/// row has no worker); None where the file holds nothing. A record of
-/// 2, or of either earlier hub's 3 (WORKERS; WIDEN and `dispatch`), is
-/// read as it is and told what it lacks. Reads only. `progress` counts
-/// its reading, every 1,000 of SQLite's steps.
+/// result, as `Used::result` took it from its request, exit code and
+/// usage, and a run that succeeded on a named worker as `Used::ran`
+/// took it; None where the file holds nothing. A record of 2, or of
+/// either earlier hub's 3 (WORKERS; WIDEN and `dispatch`), is read as
+/// it is and told what it lacks. Reads only. `progress` counts its
+/// reading, every 1,000 of SQLite's steps.
 fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>> {
     let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY;
     let conn = counted(Connection::open_with_flags(path, read_only)?, progress)?;
@@ -284,12 +285,13 @@ fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>> {
     let widened_3 = dispatch && result(&[WIDE_COLUMNS])?;
     let late = result(&[WIDE_COLUMNS, WORKER_COLUMNS])?;
     let both = result(&[WORKER_COLUMNS, WIDE_COLUMNS])? || late;
-    // What it lacks of version 4, and whether its rows name their worker.
-    let (lacks, workers) = match version {
-        2 if two => (format!("{WORKERS} {WIDEN} {DISPATCH_TABLE};"), false),
-        3 if workers_3 => (format!("{WIDEN} {DISPATCH_TABLE};"), true),
-        3 if widened_3 => (WORKERS.to_owned(), false),
-        VERSION if dispatch && both => (String::new(), true),
+    // What it lacks of version 4, whether its rows name their worker,
+    // and whether they say if they declared big-parallel or were frozen.
+    let (lacks, workers, wide) = match version {
+        2 if two => (format!("{WORKERS} {WIDEN} {DISPATCH_TABLE};"), false, false),
+        3 if workers_3 => (format!("{WIDEN} {DISPATCH_TABLE};"), true, false),
+        3 if widened_3 => (WORKERS.to_owned(), false, true),
+        VERSION if dispatch && both => (String::new(), true, true),
         0 if entries == 0 => return Ok(None),
         _ => {
             return Err(err_msg(format!(
@@ -303,9 +305,17 @@ fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>> {
         "NULL, NULL"
     };
     let (used, mut read) = (Used::default(), 0);
+    // Rows without WIDEN's columns do not say if they declared
+    // big-parallel or were frozen, nor rows written before frozen time
+    // was: not.
+    let wider = if wide {
+        "declared, coalesce(frozen_ms, 0)"
+    } else {
+        "NULL, 0"
+    };
     let mut rows = conn.prepare(&format!(
-        "SELECT system, name, wall_ms, cpu_usec, {ran} FROM result \
-         WHERE exit_code = 0 ORDER BY id"
+        "SELECT system, name, exit_code, wall_ms, cpu_usec, peak_memory_bytes, oom_killed, \
+         {wider}, {ran} FROM result ORDER BY id"
     ))?;
     let mut rows = rows.query([])?;
     while let Some(r) = rows.next()? {
@@ -314,20 +324,25 @@ fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>> {
             let x: i64 = r.get(i)?;
             u64::try_from(x).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(i, x))
         };
+        let declares = r.get::<_, Option<bool>>(7)?.unwrap_or_default();
+        let features = declares.then(|| "big-parallel".to_owned());
         let req = BuildRequest {
             system: r.get(0)?,
             outputs: [("out".to_owned(), format!("-{}", r.get::<_, String>(1)?))].into(),
+            required_features: features.into_iter().collect(),
             ..Default::default()
         };
         let usage = BuildUsage {
-            wall_ms: count(2)?,
-            cpu_usec: count(3)?,
-            ..Default::default()
+            wall_ms: count(3)?,
+            cpu_usec: count(4)?,
+            peak_memory_bytes: count(5)?,
+            oom_killed: r.get(6)?,
+            frozen_ms: count(8)?,
         };
-        if let Some(on) = r.get::<_, Option<String>>(4)? {
-            used.ran(&req, Some(&usage), &on, r.get(5)?);
-        } else {
-            used.learn(&req, &usage);
+        let exit_code: i32 = r.get(2)?;
+        match r.get::<_, Option<String>>(9)? {
+            Some(on) if exit_code == 0 => used.ran(&req, Some(&usage), &on, r.get(10)?),
+            _ => used.result(&req, exit_code, &usage),
         }
     }
     Ok(Some(Folded { used, lacks, read }))
@@ -469,9 +484,9 @@ impl Record {
     }
 
     /// A result of `req` with usage, from the worker named `on.0`:
-    /// `used` learns from a run that succeeded (its speed where its
-    /// dispatch was quiet, `on.1`), as the fold does, and the writer is
-    /// handed its row. Never waits: the channel is unbounded.
+    /// `used` learns from it as the fold does (from a run that succeeded
+    /// also its speed where its dispatch was quiet, `on.1`), and the
+    /// writer is handed its row. Never waits: the channel is unbounded.
     pub(in crate::hub) fn result(
         &self,
         used: &Used,
@@ -484,6 +499,8 @@ impl Record {
         let writer = self.writer.lock().unwrap();
         if exit_code == 0 {
             used.ran(req, Some(usage), on, quiet);
+        } else {
+            used.result(req, exit_code, usage);
         }
         let Some(name) = name_of(req) else {
             return;
@@ -499,10 +516,11 @@ impl Record {
             usage.oom_killed.into(),
             of.build.to_owned().into(),
             of.key.to_owned().into(),
-            of.features.iter().any(|f| f == "big-parallel").into(),
+            declared(req).into(),
             out_path(req).into(),
             on.to_owned().into(),
             quiet.into(),
+            int(usage.frozen_ms),
         ];
         self.send(writer.as_ref(), INSERT_RESULT, values);
     }
@@ -517,8 +535,9 @@ impl Record {
         d: &Dispatched,
     ) {
         let writer = self.writer.lock().unwrap();
+        let e = &d.expected;
         #[allow(clippy::cast_precision_loss)]
-        let expect_cores = d.expect as f64 / 1000.0;
+        let expect_cores = e.milli as f64 / 1000.0;
         let values = vec![
             now_ms().into(),
             of.build.to_owned().into(),
@@ -531,7 +550,11 @@ impl Record {
             d.free.into(),
             int(d.sent),
             of.features.join(",").into(),
+            e.level.name().to_owned().into(),
+            int(e.bytes),
             expect_cores.into(),
+            e.secs.into(),
+            e.oom.into(),
             d.cores.into(),
         ];
         self.send(writer.as_ref(), INSERT_DISPATCH, values);

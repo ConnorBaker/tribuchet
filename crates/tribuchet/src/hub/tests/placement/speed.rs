@@ -135,10 +135,10 @@ fn worker(state: &Arc<HubState>, name: &str, weights: &[u64]) -> CapsGuard {
     };
     let router = Router::default();
     for (n, weight) in weights.iter().enumerate() {
-        drop(router.register(&n.to_string(), *weight, None));
+        drop(router.register(&n.to_string(), (*weight, 0), None));
     }
     let admission = Arc::new(Mutex::new(declared(0, 2, Some(1))));
-    let room = Room::new(admission, caps.clone(), &router, Some(8));
+    let room = Room::new(admission, caps.clone(), &router, Some(8), None);
     CapsGuard::new(state.clone(), caps, room)
 }
 

@@ -9,7 +9,7 @@ async fn never_sent(state: &Arc<HubState>, job: Job) {
     let session = (w1.id, w1.caps.name.clone());
     drop(w1);
     let router = Router::default();
-    let in_rx = router.register(&job.id, 0, None);
+    let in_rx = router.register(&job.id, (0, 0), None);
     let (out_tx, out_rx) = mpsc::channel(64);
     drop(out_rx);
     router.close_all();
@@ -79,7 +79,7 @@ async fn an_assignment_the_hub_cannot_prepare_fails_the_build_at_once() {
     let mut job = job(1, replay);
     job.req.input_paths = vec![input];
     let router = Router::default();
-    let in_rx = router.register(&job.id, 0, None);
+    let in_rx = router.register(&job.id, (0, 0), None);
     let (out_tx, _out_rx) = mpsc::channel(64);
     let sess = Arc::new(WorkerSession::new());
     let session = (live.id, live.caps.name.clone());

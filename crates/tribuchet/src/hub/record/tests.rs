@@ -27,6 +27,7 @@ fn ran(milli: u64) -> BuildUsage {
         cpu_usec: milli * 1000,
         peak_memory_bytes: 7 << 20,
         oom_killed: milli == 64_000,
+        frozen_ms: 0,
     }
 }
 
@@ -128,6 +129,7 @@ fn row(name: &str) -> Row {
         Value::Null,
         text("w"),
         int(0),
+        Value::Null,
     ];
     Row {
         sql: INSERT_RESULT,
@@ -276,6 +278,7 @@ fn a_count_past_sqlites_integer_is_stored_as_the_largest() {
         cpu_usec: u64::MAX,
         peak_memory_bytes: u64::MAX,
         oom_killed: false,
+        frozen_ms: 0,
     };
     put(&record, &used, &named("hello-2.12"), 1, &usage);
     closed(&record);
@@ -407,6 +410,49 @@ fn the_next_open_folds_the_speeds_the_hub_learned() {
     closed(&next);
     let read = (folded.speed("a"), folded.speed("b"), folded.secs(&hello));
     assert_eq!(read, learned);
+}
+
+/// The next hub expects what this one learned: from every result, its
+/// peak too, one frozen, one killed for memory and one declaring
+/// big-parallel.
+#[test]
+fn the_fold_learns_what_the_hub_learned_live() {
+    let (_dir, path) = nowhere();
+    let (record, used) = opened(&path);
+    let big = BuildRequest {
+        required_features: vec!["big-parallel".into()],
+        ..named("big-1.0")
+    };
+    let killed = BuildUsage {
+        peak_memory_bytes: 9 << 30,
+        ..ran(64_000)
+    };
+    let frozen = BuildUsage {
+        frozen_ms: 500,
+        ..ran(4000)
+    };
+    let results = [
+        (named("hello-2.12"), 0, frozen),
+        (named("hello-2.12"), 137, killed),
+        (named("other-1.0"), 1, ran(2000)),
+        (big.clone(), 0, ran(9000)),
+    ];
+    for (req, exit_code, usage) in &results {
+        put(&record, &used, req, *exit_code, usage);
+    }
+    closed(&record);
+    let (again, folded) = opened(&path);
+    closed(&again);
+    let asked = [
+        named("hello-2.13"),
+        named("hello-x-1"),
+        named("other-1.0"),
+        big,
+    ];
+    for req in &asked {
+        assert_eq!(folded.expected(req), used.expected(req));
+    }
+    assert_eq!(folded.peak(&named("hello-2.13")), 9 << 30);
 }
 
 /// While one hub writes a record, another that opens it folds what it

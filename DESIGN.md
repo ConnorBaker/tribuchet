@@ -183,17 +183,19 @@ result that carries usage: the time, the system, the derivation's
 name, the exit code and the usage, the build's id, dedupe key and
 output, the worker that ran it and whether its dispatch was quiet; and
 a `dispatch` row for every dispatch, with the worker, the session's
-admission, the cores the build is taken to use and the worker's cores.
+admission, what the build is taken to use and from which runs (its
+name's, a prefix's, its class's or a prior) and the worker's cores.
 It is appended to and never changed, and what the hub learned of
-builds' cores and workers' speeds is its fold, taken at start. It is
-not a source of truth for scheduling: a hub whose record is unreadable
-or of another schema starts from nothing learned, as a hub without
-one, and does not write that file; one whose record another hub writes
-folds what it reads and records nothing. One thread commits the rows
-(WAL, every commit synced); a batch whose commit fails is kept and
-committed with the next rows, so the record stays the fold of what the
-hub learned. Alert on `tribuchet_hub_record_uncommitted_rows`: rows
-wait in memory while commits fail.
+builds' cores and memory and of workers' speeds is its fold, taken at
+start. It is not a source of truth for scheduling: a hub whose record
+is unreadable or of another schema starts from nothing learned, as a
+hub without one, and does not write that file; one whose record
+another hub writes folds what it reads and records nothing. One
+thread commits the rows (WAL, every commit synced); a batch whose
+commit fails is kept and committed with the next rows, so the record
+stays the fold of what the hub learned. Alert on
+`tribuchet_hub_record_uncommitted_rows`: rows wait in memory while
+commits fail.
 
 The hub's replay buffer is capped at 256 MiB per
 build; slow dedupe subscribers are left behind rather than buffered. A

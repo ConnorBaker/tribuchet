@@ -121,7 +121,7 @@ impl CapsGuard {
     /// before #224/#230 gave `new` its room (union-trial shape fix).
     #[cfg(test)]
     fn bare(state: Arc<HubState>, caps: WorkerCaps) -> Self {
-        let room = Room::new(Arc::default(), caps.clone(), &Router::default(), None);
+        let room = Room::new(Arc::default(), caps.clone(), &Router::default(), None, None);
         Self::new(state, caps, room)
     }
 
@@ -194,11 +194,12 @@ struct Router {
     closed: Arc<AtomicBool>,
 }
 
-/// A build a session routes: its channel, and the milli-cores it was
-/// taken to use when the session took it.
+/// A build a session routes: its channel, and the milli-cores and
+/// the bytes it was taken to use when the session took it.
 struct Routed {
     inlet: Inlet,
     weight: u64,
+    bytes: u64,
     /// It was not resumed, and the session's other builds then
     /// weighed little on the worker: its run teaches the worker's speed.
     quiet: bool,
@@ -206,14 +207,25 @@ struct Routed {
 
 impl Router {
     /// `cores`: the worker's, unless it held the build before.
-    fn register(&self, build_id: &str, weight: u64, cores: Option<u32>) -> Inbox {
+    fn register(
+        &self,
+        build_id: &str,
+        (weight, bytes): (u64, u64),
+        cores: Option<u32>,
+    ) -> Inbox {
         let (ctl_tx, ctl) = mpsc::unbounded_channel();
         let (bulk_tx, bulk) = mpsc::channel(64);
         let inlet = (ctl_tx, bulk_tx);
         let mut builds = self.builds.lock().unwrap();
         let load: u64 = builds.values().map(|b| b.weight).sum();
         let quiet = quiet(load, cores);
-        builds.insert(build_id.to_string(), Routed { inlet, weight, quiet });
+        let routed = Routed {
+            inlet,
+            weight,
+            bytes,
+            quiet,
+        };
+        builds.insert(build_id.to_string(), routed);
         Inbox { ctl, bulk }
     }
 
@@ -499,7 +511,8 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
     };
     let admission = Arc::new(Mutex::new(Admission::default()));
     let router = Router::default();
-    let room = Room::new(admission.clone(), caps.clone(), &router, register.cores);
+    let (cores, memory) = (register.cores, register.build_memory);
+    let room = Room::new(admission.clone(), caps.clone(), &router, cores, memory);
     let caps_guard = CapsGuard::new(state.clone(), caps.clone(), room);
     // Builds this worker still holds from before a hub restart; jobs
     // with these keys go to it regardless of capacity (their slots are
@@ -574,7 +587,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             expect_secs_on = secs_on.map(round3),
             "dispatching build"
         );
-        let expect = state.used.expect(&job.req);
+        let expected = state.used.expected(&job.req);
         // The session's admission as this build was counted, as logged.
         let dispatched = Dispatched {
             resumed,
@@ -582,7 +595,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             assignments: admitted.assignments,
             free: admitted.free,
             sent: admitted.sent,
-            expect,
+            expected,
             cores: register.cores,
         };
         let (of, worker) = (Of::new(&job), &register.worker_name);
@@ -595,7 +608,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
         state.ran(&register.worker_name, &job);
-        let in_rx = router.register(&job.id, expect, cores);
+        let in_rx = router.register(&job.id, (expected.milli, expected.bytes), cores);
         wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),

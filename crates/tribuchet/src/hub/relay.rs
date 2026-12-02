@@ -7,6 +7,8 @@ mod extras;
 mod outputs;
 mod serve;
 mod staging;
+#[cfg(test)]
+mod usage_tests;
 pub(super) use daemon::{ANSWER as DAEMON_ANSWER, Evidence as DaemonEvidence};
 use outputs::{deliver_outputs, parse_extras, verify_set};
 use staging::Staging;
@@ -288,6 +290,7 @@ fn log_usage(job: &Job, worker: &str, exit_code: i32, u: &BuildUsage) {
         cpu_usec = u.cpu_usec,
         peak_memory_bytes = u.peak_memory_bytes,
         oom_killed = u.oom_killed,
+        frozen_ms = u.frozen_ms,
         "build usage"
     );
 }

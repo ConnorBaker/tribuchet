@@ -146,8 +146,8 @@ message Register {
   // What the worker's builds share: its CPUs (affinity and quota), and
   // bytes of memory (MemTotal, or a container's lower memory limit).
   // Unset where the worker cannot tell, and by workers older than the
-  // fields. Logged at registration. The hub weighs the cores where
-  // it places a build; nothing weighs the memory yet.
+  // fields. Logged at registration. The hub weighs both where it
+  // places a build.
   optional uint32 cores = 5;
   optional uint64 build_memory = 6;
   // Random, chosen by the worker per session: names its Control to its
@@ -244,6 +244,9 @@ message BuildUsage {
   // censored when oom_killed.
   uint64 peak_memory_bytes = 3;
   bool oom_killed = 4;
+  // Of wall_ms, the milliseconds the build was frozen, by the worker's
+  // CPU arbiter or from outside. 0 when not frozen, and when unknown.
+  uint64 frozen_ms = 5;
 }
 
 // Local service between `tribuchet attach` and the hub, served on a unix
