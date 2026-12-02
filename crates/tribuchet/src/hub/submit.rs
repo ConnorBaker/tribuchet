@@ -215,12 +215,15 @@ impl AttachSvc {
     /// Platforms we never expect to see decline without any wait.
     async fn await_capable_worker(
         &self,
-        system: &str,
+        (key, system): (&str, &str),
         features: &[String],
         can_local: bool,
     ) -> Option<Response<BuildStream>> {
         let decline = || {
             tracing::info!(system, can_local, "no capable worker; declining");
+            self.state
+                .shadow
+                .declined(key, (system, features), can_local);
             Metrics::inc(&self.state.metrics.declined);
             let (tx, rx) = tokio::sync::mpsc::channel(2);
             let note = decline_note(system, features).into_bytes();
@@ -287,7 +290,7 @@ impl AttachSvc {
         let can_local = req.can_local.unwrap_or(!req.fixed_output);
 
         let features = job_features(&req);
-        let declined = self.await_capable_worker(&req.system, &features, can_local);
+        let declined = self.await_capable_worker((&key, &req.system), &features, can_local);
         if let Some(declined) = declined.await {
             return Ok(declined);
         }
@@ -311,9 +314,9 @@ impl AttachSvc {
                 .get(&key)
                 .cloned();
             if let Some(replay) = existing {
-                if let Some(rx) = replay.join(can_local, owner.clone()).await {
-                    let sys = (req.system.as_str(), features.as_slice());
-                    let client = self.state.shadow.submit(&key, sys, can_local);
+                let sys = (req.system.as_str(), features.as_slice());
+                let client = || self.state.shadow.submit(&key, sys, can_local);
+                if let Some((rx, client)) = replay.join(can_local, owner.clone(), client).await {
                     tracing::info!(key, client = client.id, "deduplicating build submission");
                     break (rx, client);
                 }
@@ -337,8 +340,9 @@ impl AttachSvc {
                 continue;
             };
             let sys = (req.system.as_str(), features.as_slice());
-            let client = self.state.shadow.submit(&key, sys, can_local);
-            let rx = replay.subscribe_named(can_local, owner.clone()).await;
+            let client = || self.state.shadow.submit(&key, sys, can_local);
+            let joined = replay.join(can_local, owner.clone(), client).await;
+            let (rx, client) = joined.expect("a build answered before it was listed");
             let path = self.state.used.path(&req);
             let job = Job {
                 id,

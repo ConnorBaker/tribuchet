@@ -32,6 +32,8 @@ const TRUNCATED: &str =
     "tribuchet: part of this build's log was dropped for this client; outputs follow in full\n";
 
 use super::{EventTx, MAX_REPLAY_BYTES, SUB_CHANNEL_SLACK};
+use crate::hub::semantics as sem;
+use crate::hub::shadow::Client;
 use crate::proto::{AttachEvent, attach_event};
 
 /// Buffered event log of one in-flight build; late identical submissions
@@ -73,7 +75,7 @@ struct Shared {
 
 /// A subscriber whose reader runs, and whether its own Nix can build the
 /// key (canLocal): a client's, not the build's, since clients sharing a
-/// key may differ.
+/// key may differ. And its number in the shadow's log (Client::id).
 struct Sub {
     tx: EventTx,
     /// The number of the event its reader takes next.
@@ -81,6 +83,7 @@ struct Sub {
     can_local: bool,
     /// The name its request gave it (BuildRequest.client).
     owner: Option<Arc<str>>,
+    client: sem::Client,
     /// Declined (`decide`): the number of the first event after its
     /// decline, and the events of its decline. It is sent the log before
     /// that, then those, and its stream ends.
@@ -264,7 +267,8 @@ impl Replay {
         self.subscribe_as(true).await
     }
 
-    /// A client subscribes, whose own Nix can build the key or not.
+    /// A client subscribes, whose own Nix can build the key or not, with no
+    /// number in the shadow's log.
     #[cfg(test)]
     pub(in crate::hub) async fn subscribe_as(
         &self,
@@ -274,26 +278,30 @@ impl Replay {
     }
 
     /// The same of a client named `owner` (BuildRequest.client).
+    #[cfg(test)]
     pub(in crate::hub) async fn subscribe_named(
         &self,
         can_local: bool,
         owner: Option<Arc<str>>,
     ) -> mpsc::Receiver<Result<AttachEvent, Status>> {
-        (self.join(can_local, owner).await).expect("a build answered before it was listed")
+        let joined = self.join(can_local, owner, Client::untracked).await;
+        joined.expect("a build answered before it was listed").0
     }
 
-    /// A client named `owner` joins the build, whose own Nix can build the
-    /// key or not, unless its answer was decided (`decide`): then None,
-    /// and the build is being unlisted.
+    /// The client `client` makes, named `owner`, joins the build, whose
+    /// own Nix can build the key or not, unless its answer was decided
+    /// (`decide`): then none is made, and the build is being unlisted.
     pub(in crate::hub) async fn join(
         &self,
         can_local: bool,
         owner: Option<Arc<str>>,
-    ) -> Option<mpsc::Receiver<Result<AttachEvent, Status>>> {
+        client: impl FnOnce() -> Client,
+    ) -> Option<(mpsc::Receiver<Result<AttachEvent, Status>>, Client)> {
         let mut inner = self.shared.inner.lock().await;
         if inner.closed {
             return None;
         }
+        let client = client();
         self.hold.lock().unwrap().clientless = None;
         let late = inner.base > 0;
         if late {
@@ -308,9 +316,10 @@ impl Replay {
                 next,
                 can_local,
                 owner,
+                client: client.id,
                 declined: None,
             });
-            return Some(rx);
+            return Some((rx, client));
         }
         // Enough capacity for the whole backlog plus live slack (and
         // one error slot), so the snapshot below cannot drop events.
@@ -337,10 +346,11 @@ impl Replay {
                 next,
                 can_local,
                 owner,
+                client: client.id,
                 declined: None,
             });
         }
-        Some(rx)
+        Some((rx, client))
     }
 
     /// Decide the build's answer at this instant: each client still
@@ -356,12 +366,17 @@ impl Replay {
         events: Vec<attach_event::Event>,
         local: bool,
         keep: bool,
+        decided: impl FnOnce(&[sem::Client], usize),
     ) -> (usize, usize) {
         let mut inner = self.shared.inner.lock().await;
         let builds_it = |s: &&Sub| local && s.can_local;
         let waiting = inner.subs.iter().filter(|s| s.waits()).filter(|s| !builds_it(s));
         let waiting = waiting.count();
-        let declined = inner.subs.iter().filter(|s| s.waits()).count() - waiting;
+        let declined = inner.subs.iter().filter(|s| s.waits()).filter(builds_it);
+        let declined: Vec<_> = declined.map(|s| s.client).collect();
+        // Who was declined, and how many wait, before any client is told.
+        decided(&declined, waiting);
+        let declined = declined.len();
         inner.closed = !(keep && waiting > 0);
         if waiting == 0 {
             drop(inner);
@@ -668,13 +683,21 @@ mod tests {
     async fn a_client_joining_after_the_decision_is_turned_away() {
         let kept = Replay::default();
         let _waiting = kept.subscribe_as(false).await;
-        assert_eq!(kept.decide(Vec::new(), true, true).await, (0, 1));
-        assert!(kept.join(true, None).await.is_some(), "turned away while kept");
+        let answer = kept.decide(Vec::new(), true, true, |_, _| {}).await;
+        assert_eq!(answer, (0, 1));
+        assert!(
+            kept.join(true, None, Client::untracked).await.is_some(),
+            "turned away while kept"
+        );
         let decided = Replay::default();
         let _waiting = decided.subscribe_as(false).await;
-        assert_eq!(decided.decide(Vec::new(), true, false).await, (0, 1));
+        let answer = decided.decide(Vec::new(), true, false, |_, _| {}).await;
+        assert_eq!(answer, (0, 1));
         assert!(
-            decided.join(true, None).await.is_none(),
+            decided
+                .join(true, None, || unreachable!("a client made after the decision"))
+                .await
+                .is_none(),
             "joined after its answer"
         );
     }
@@ -691,5 +714,30 @@ mod tests {
         let _unnamed = replay.subscribe().await;
         drop(gone);
         assert_eq!(replay.owners().await, [None, a]);
+    }
+
+    /// Who was declined is heard before any client is told, whether others
+    /// wait on or not. (Its reader tells it: awaited, 10 s at most.)
+    #[tokio::test]
+    async fn the_decision_is_heard_before_any_client_is_told() {
+        for others in [false, true] {
+            let replay = Replay::default();
+            let mut declined = replay.subscribe_as(true).await;
+            let _waiting = if others {
+                Some(replay.subscribe_as(false).await)
+            } else {
+                None
+            };
+            let told = vec![attach_event::Event::Log(b"declined".to_vec())];
+            let heard = |_: &[sem::Client], _| {
+                assert!(declined.try_recv().is_err(), "told first, others {others}");
+            };
+            replay.decide(told, true, false, heard).await;
+            let told = tokio::time::timeout(Duration::from_secs(10), declined.recv()).await;
+            assert!(
+                matches!(told, Ok(Some(Ok(_)))),
+                "never told, others {others}"
+            );
+        }
     }
 }
