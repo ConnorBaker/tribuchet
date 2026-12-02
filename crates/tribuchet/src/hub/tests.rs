@@ -146,8 +146,12 @@ async fn restarted_worker_gets_its_build_back() {
     );
     let back = register(&state, "w1", &["k1"]);
     assert!(state.take_job(&caps("w2"), other.id).await.is_none());
+    // Not counted: the dispatch to the worker that lost it settles it.
     let resumed = state.take_job_by_key(&back.caps, back.id).await;
-    assert_eq!(resumed.map(|j| j.attempts), Some(1));
+    assert_eq!(
+        resumed.map(|j| (j.attempts, j.loss.is_some())),
+        Some((0, true))
+    );
 }
 
 /// On the paused clock, moved on past the machine's before the loss: a

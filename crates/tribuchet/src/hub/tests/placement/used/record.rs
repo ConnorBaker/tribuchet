@@ -161,7 +161,8 @@ async fn a_dispatch_names_the_cores_and_the_memory_its_worker_registered() {
     let memory = values(&path, "SELECT memory FROM dispatch");
     assert_eq!(memory, [Value::Integer(1 << 29)]);
     let cores = values(&path, "SELECT cores FROM dispatch");
-    assert_eq!(cores, [Value::Integer(1)]);
+    // Integration's dispatch table keeps cores REAL (record.rs DISPATCH_TABLE).
+    assert_eq!(cores, [Value::Real(1.0)]);
 }
 
 /// A worker whose load with the build is more memory than it registered
