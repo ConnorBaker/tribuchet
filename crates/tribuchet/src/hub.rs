@@ -65,6 +65,7 @@ mod testlog;
 pub use serve::run;
 
 use crate::errors::{Error, Result, chain};
+use crate::proto::DECLINE_EXIT_CODE;
 use link::{Half, Pending, beat, route_bulk};
 use metrics::Metrics;
 use placement::{Room, hand_over, quiet, wake_all};
@@ -696,6 +697,20 @@ fn loss_count(job: &mut Job, session_dead: bool, started: bool) -> (&mut u32, u3
     }
 }
 
+/// Hand a build lost more than MAX_TRANSPORT_LOSSES times before any run
+/// of it started back to its clients' Nix, as one no worker serves is:
+/// nothing says the build is at fault.
+async fn decline(job: &Job) {
+    let why = format!(
+        "tribuchet: {} worker sessions ended before the build started; declining it\n",
+        job.transport_losses + 1
+    );
+    let log = attach_event::Event::Log(why.into_bytes());
+    job.replay.publish(log).await;
+    let exit = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
+    job.replay.publish(exit).await;
+}
+
 /// Run one dispatched job and settle it: finish, requeue or fail.
 /// `worker` is the session's id and worker name.
 async fn supervise_job(
@@ -777,6 +792,11 @@ async fn supervise_job(
             until: tokio::time::Instant::now().into_std() + state.worker_grace,
         });
         state.requeue(job).await;
+    } else if session_dead && !started {
+        tracing::warn!(id = job.id, "build declined: {err}");
+        Metrics::inc(&state.metrics.declined);
+        decline(&job).await;
+        state.finish(&job).await;
     } else {
         tracing::warn!(id = job.id, "build failed: {err}");
         Metrics::inc(&state.metrics.failed);
