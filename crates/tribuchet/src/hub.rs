@@ -56,6 +56,8 @@ mod result_gone;
 #[cfg(test)]
 mod route_wait_tests;
 #[cfg(test)]
+mod semantics;
+#[cfg(test)]
 mod send_wait_tests;
 mod serve;
 #[cfg(test)]
