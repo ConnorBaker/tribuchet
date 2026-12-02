@@ -289,7 +289,8 @@ impl AttachSvc {
                 tracing::info!(key, "deduplicating build submission");
                 break replay.subscribe().await;
             }
-            let replay = Arc::new(Replay::default());
+            let id = new_id();
+            let replay = Arc::new(Replay::new(id.clone()));
             // A different request claiming an in-flight scratch path
             // would race the other client's unpack at the same dest, so
             // wait for it to finish (e.g. an abandoned earlier attempt).
@@ -304,7 +305,7 @@ impl AttachSvc {
             };
             let rx = replay.subscribe().await;
             let job = Job {
-                id: new_id(),
+                id,
                 key,
                 req,
                 tmp_dir_pack,
