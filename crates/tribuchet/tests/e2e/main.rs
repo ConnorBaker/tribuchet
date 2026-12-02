@@ -25,9 +25,11 @@ mod daemon;
 mod arbiter;
 mod canlocal;
 mod client;
+mod fod;
 mod frozen;
 mod harness;
 mod held;
+mod oom;
 mod syscalls;
 mod limits;
 mod spread;
@@ -183,38 +185,6 @@ fn build_singleuid() {
     assert!(out.contains("adj=0 lower=refused"), "{out}");
 }
 
-/// An agent is at OOM score -1000 while its build runs: the score of
-/// the agent's process, read on the worker once the builder exists. The
-/// build waits for a signal, sent after the reading until it has ended
-/// (SIGURG: one that arrives before the trap is set is ignored).
-#[test]
-fn build_agent_oom_score() {
-    let expr = format!(
-        r#"derivation {{
-  name = "tt-agent-oom-score";
-  system = "x86_64-linux";
-  builder = builtins.storePath "{bash}" + "/bin/bash";
-  args = [ "-c" "trap go=1 URG; while [ -z \"$go\" ] && [ $SECONDS -lt 600 ]; do :; done; echo agent-oom-score-marker > $out" ];
-}}
-"#,
-        bash = bash(),
-    );
-    write_file(Node::Hub, "/root/agent-oom-score.nix", &expr);
-    let build = "nix-build /root/agent-oom-score.nix --no-out-link";
-    let build = thread::spawn(move || succeed(Node::Hub, build));
-    let read = "b=$(pgrep -f 'agent-oom-score-marke[r]') && \
-         u=$(grep -o 'tribuchet-agent@[^/]*\\.service' /proc/$b/cgroup) && \
-         cat /proc/$(systemctl show -P MainPID $u)/oom_score_adj > /tmp/agent-oom-score";
-    wait_until_succeeds(Node::Worker, read, 600);
-    while !build.is_finished() {
-        run(Node::Worker, "pkill -URG -f 'agent-oom-score-marke[r]'");
-        thread::sleep(Duration::from_millis(200));
-    }
-    build.join().unwrap();
-    let agent = succeed(Node::Worker, "cat /tmp/agent-oom-score");
-    assert_eq!(agent.trim(), "-1000", "the score of the agent's process");
-}
-
 #[test]
 fn build_refgraph() {
     build_grep("/etc/tt/refgraph.nix", "refgraph-ok");
@@ -308,91 +278,6 @@ fn build_logbomb() {
         "nix-build /etc/tt/logbomb.nix --no-out-link 2>&1",
     );
     assert!(err.contains("exceeded the limit"), "{err}");
-}
-
-/// The fixed-output subtests share the hub's fodsrv and the worker's dnsmasq,
-/// and the DNS variant restarts dnsmasq, so keep them in one test in the
-/// original order rather than racing three tasks on shared network state.
-#[test]
-fn build_fod() {
-    // FOD source on the hub, fetched by the isolated sandbox through presto-pasta.
-    succeed(
-        Node::Hub,
-        "mkdir -p /srv/fod && echo hello-fod > /srv/fod/data",
-    );
-    succeed(
-        Node::Hub,
-        "systemd-run --unit=fodsrv socat -U TCP-LISTEN:8765,fork,reuseaddr OPEN:/srv/fod/data,rdonly",
-    );
-    wait_until_succeeds(
-        Node::Hub,
-        "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8765'",
-        30,
-    );
-    // A loopback service on the worker that must NOT be reachable from the
-    // isolated sandbox.
-    succeed(
-        Node::Worker,
-        "systemd-run --unit=loopsrv python3 -m http.server 9999 --bind 127.0.0.1",
-    );
-    wait_until_succeeds(
-        Node::Worker,
-        "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/9999'",
-        30,
-    );
-    // A service on every address of the worker: the worker reaches it by
-    // each of its own addresses, the sandbox must not.
-    succeed(
-        Node::Worker,
-        "systemd-run --unit=ownsrv python3 -m http.server 9998 --bind ::",
-    );
-    wait_until_succeeds(
-        Node::Worker,
-        "for a in $(hostname -I); do (exec 3<>/dev/tcp/$a/9998) || exit 1; done",
-        30,
-    );
-
-    // A second hub listener on a port the worker's fod-network policy
-    // denies; reachable from the worker's host netns, not the sandbox.
-    succeed(
-        Node::Hub,
-        "systemd-run --unit=fodsrv2 socat -U TCP-LISTEN:8766,fork,reuseaddr OPEN:/srv/fod/data,rdonly",
-    );
-    wait_until_succeeds(
-        Node::Worker,
-        "timeout 1 bash -c 'exec 3<>/dev/tcp/hub/8766'",
-        30,
-    );
-
-    // 1) fetch via the hub's IP, isolated from the worker's loopback socket
-    build_grep("/etc/tt/fod.nix", "hello-fod");
-    // 1a) --check runs it at another path, not told fixed-output: without
-    // network its output mismatches its hash, and its log says why.
-    let err = fail(Node::Hub, "nix-build /etc/tt/fod.nix --check 2>&1");
-    assert!(
-        err.contains("not at a path it derives from the outputHash"),
-        "{err}"
-    );
-
-    // 1b) fod-network policy: denied port unreachable, allowed port works
-    build_grep("/etc/tt/fod-policy.nix", "hello-fod");
-
-    // 2) resolve fod-hosts.test via the worker's /etc/hosts (files source)
-    succeed(Node::Worker, "grep -q fod-hosts.test /etc/hosts");
-    build_grep("/etc/tt/fod-hosts.nix", "hello-fod");
-
-    // 3) resolve fod-dns.test only via dnsmasq, through presto-pasta's DNS forwarder
-    let hubip = succeed(Node::Worker, "getent hosts hub | awk '{print $1}'")
-        .trim()
-        .to_string();
-    succeed(
-        Node::Worker,
-        &format!("echo '{hubip} fod-dns.test' > /var/lib/dnsmasq-fod/fod.hosts"),
-    );
-    succeed(Node::Worker, "systemctl restart dnsmasq");
-    wait_until_succeeds(Node::Worker, "getent hosts fod-dns.test", 30);
-    fail(Node::Worker, "grep -q fod-dns.test /etc/hosts");
-    build_grep("/etc/tt/fod-dns.nix", "hello-fod");
 }
 
 #[test]
