@@ -49,10 +49,12 @@ mod lost_tests;
 mod metrics;
 mod naming;
 mod placement;
+mod producer;
 mod record;
 mod relay;
 #[cfg(test)]
 mod result_gone;
+mod runs;
 #[cfg(test)]
 mod route_wait_tests;
 #[cfg(test)]

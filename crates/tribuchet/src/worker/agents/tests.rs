@@ -301,6 +301,7 @@ fn a_supervised_build_outlasts_its_deadlines_second() {
     let st = ResumeState {
         dedupe_key: String::new(),
         build_id: build_id.into(),
+        run: None,
         pid: build.pid,
         spec: sandbox::SandboxSpec::default(),
         started_unix: unix_now(),

@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::{ResumableBuild, ResumeState};
 use crate::errors::chain;
 use crate::proto::{BuildResult, worker_message};
-use crate::worker::{WorkerCtx, agents, msg, unix_now};
+use crate::worker::{CANCELLED, WorkerCtx, agents, msg, unix_now};
 
 /// Ask the agent of the held build `st` again, waiting until `deadline`
 /// (a second at least: a socket takes no bound of zero). A hub cancel
@@ -17,13 +17,14 @@ use crate::worker::{WorkerCtx, agents, msg, unix_now};
 /// and is killed once its agent answers unless its key was assigned
 /// again. Err: whether its agent goes down (true: silent to the
 /// deadline, so the rescan that reaches it cleans the build up; its
-/// lease ends down), and why it fails (its agent no longer has it, or
-/// was silent), None if the hub was told.
+/// lease ends down), why it fails (its agent no longer has it, or was
+/// silent), None if the hub was told, and whether its agent answered
+/// without it (one that does not answer may have it still).
 pub(super) fn wait_for_agent(
     ctx: &Arc<WorkerCtx>,
     st: &ResumeState,
     deadline: u64,
-) -> Result<agents::AgentBuild, (bool, Option<String>)> {
+) -> Result<agents::AgentBuild, (bool, Option<String>, bool)> {
     let (socket, key) = (&st.agent_socket, &st.dedupe_key);
     let answer = loop {
         let left = Duration::from_secs(deadline.saturating_sub(unix_now()).max(1));
@@ -57,16 +58,17 @@ pub(super) fn wait_for_agent(
             if let Err(e) = agents::cleanup(socket, &st.build_id, None) {
                 tracing::warn!(id = st.build_id, "cleaning up the build: {}", chain(&e));
             }
-            Err((false, None))
+            Err((false, None, false))
         }
         Ok((build, _)) => Ok(build),
         Err(e) if agents::silent(&e) => Err((
             true,
             (!told).then(|| "build timed out while its agent did not answer".into()),
+            false,
         )),
         Err(e) => {
             let why = format!("the build's agent no longer has it: {}", chain(&e));
-            Err((false, (!told).then_some(why)))
+            Err((false, (!told).then_some(why), !agents::unreachable(&e)))
         }
     }
 }
@@ -108,17 +110,18 @@ fn fail_cancelled(ctx: &WorkerCtx, key: &str) {
         if !ctx.cancelled.lock().unwrap().remove(key) {
             return;
         }
-        e.out_tx.clone().map(|tx| (tx, e.build_id.clone()))
+        e.out_tx.clone().map(|tx| (tx, e.build_id.clone(), e.run))
     };
     tracing::info!(
         key,
         "the hub cancelled a build held for its agent; it is killed once the agent answers"
     );
-    if let Some((tx, build_id)) = failed {
+    if let Some((tx, build_id, run)) = failed {
         let result = BuildResult {
             build_id,
+            run,
             exit_code: 1,
-            error: "build cancelled".into(),
+            error: CANCELLED.into(),
             ..Default::default()
         };
         // A session gone meanwhile needs no verdict.

@@ -13,6 +13,19 @@ use outputs::{deliver_outputs, verify_set};
 use staging::Staging;
 pub(super) use staging::WorkerSession;
 
+#[cfg(test)]
+pub(super) fn verify_set_for_test(
+    reported: Vec<String>,
+    requested: &BTreeMap<String, String>,
+) -> Result<()> {
+    let manifests = reported.into_iter().map(|store_path| Manifest {
+        store_path,
+        ..Default::default()
+    });
+    verify_set(manifests.collect(), requested).map(drop)
+}
+#[cfg(test)]
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,10 +36,13 @@ use super::WORKER_SILENCE_TIMEOUT;
 use super::losses::{Dispatch, Run};
 use super::metrics::Metrics;
 use super::naming::{drv_name, named_output};
+use super::producer;
 use super::record::Of;
 use super::state::{HubState, Job, Replay};
 use crate::errors::{Error, Result, err_msg};
 use crate::proto::DECLINE_EXIT_CODE;
+#[cfg(test)]
+use crate::proto::Manifest;
 use crate::proto::{
     BuildAssignment, BuildRequest, BuildResult, BuildUsage, CancelBuild, HubMessage, ResultAck,
     attach_event, hub_message, worker_message,
@@ -87,6 +103,7 @@ pub(super) async fn run_job(
             local_networking: req.local_networking,
             timeout_secs: req.timeout_secs,
             max_silent_secs: req.max_silent_secs,
+            run: Some(state.runs.next()),
         }),
     )
     .await?;
@@ -186,7 +203,7 @@ pub(super) async fn run_job(
                 }
                 // The run succeeded: a loss from here on is its delivery's.
                 dispatch.reached = Run::Finished;
-                let outputs = verify_set(res.outputs, &job.req.outputs)?;
+                let outputs = verify_set(res.outputs, &producer::outputs(job))?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs).await?;
                 state.lost.clear(&job.key);
                 finish_relay(state, out_tx, &job.replay, job).await;

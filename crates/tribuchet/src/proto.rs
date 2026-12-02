@@ -39,6 +39,18 @@ pub const NETWORK: &str = "tribuchet-network";
 /// fails the build instead of looping.
 pub const MAX_RESEND_ROUNDS: u32 = 3;
 
+/// Nix's system feature of a dynamic-derivation producer: its builder
+/// gets a socket to the client's store (NIX_REMOTE), through which it adds
+/// objects and submits its outputs.
+pub const BUILDER_RPC: &str = "builder-rpc-v0";
+
+/// Whether a build with `features` (its requiredSystemFeatures) is a
+/// producer: attach and the hub both ask this. Never told by NIX_REMOTE,
+/// which a recursive-nix build has too.
+pub fn producer(features: &[String]) -> bool {
+    features.iter().any(|f| f == BUILDER_RPC)
+}
+
 impl TmpDirArchive {
     pub fn chunk(build_id: &str, zstd_chunk: Vec<u8>) -> Self {
         Self {
@@ -73,5 +85,14 @@ mod tests {
         assert_eq!(a.max_silent_secs, 60);
         assert_eq!(a.timeout_secs, 600);
         assert_eq!(a.encode_to_vec(), WIRE);
+    }
+
+    /// A producer by its features only: NIX_REMOTE in its env says nothing.
+    #[test]
+    fn a_producer_is_told_by_its_features() {
+        let f = |fs: &[&str]| producer(&fs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert!(f(&["ca-derivations", BUILDER_RPC]));
+        assert!(!f(&["recursive-nix"]));
+        assert!(!f(&[]));
     }
 }

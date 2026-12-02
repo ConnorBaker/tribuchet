@@ -46,6 +46,7 @@ fn a_rescan_leaves_an_adopted_builds_outside_agent_alone() {
     let st = ResumeState {
         dedupe_key: "k".into(),
         build_id: "b".into(),
+        run: None,
         pid: 1,
         spec: sandbox::SandboxSpec::default(),
         started_unix: 0,

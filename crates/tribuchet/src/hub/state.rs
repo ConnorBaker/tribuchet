@@ -2,12 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
-use std::fs;
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
-use std::sync::atomic;
+use std::sync::{Arc, Mutex as StdMutex, atomic};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -21,9 +16,10 @@ use super::metrics::Metrics;
 use super::placement::{Rooms, Scan, Used, enqueue};
 use super::record::Record;
 use super::relay::{DAEMON_ANSWER, DaemonEvidence};
+use super::runs::Runs;
 use super::submit::resumes;
 use crate::config::NixConfig;
-use crate::fsutil::io_ctx;
+pub(super) use crate::fsutil::write_atomic;
 
 use super::strays::Run;
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
@@ -76,10 +72,10 @@ pub(super) struct Job {
     pub(super) replay: Arc<Replay>,
     /// Dedupe registration, dropped on cancel or with the job.
     pub(super) listing: StdMutex<Option<Listing>>,
-    /// Losses of a started run (hub/losses.rs): capped so a crash-looping
-    /// build cannot bounce forever.
+    /// Losses of a started run, losses in transport, each capped so a
+    /// crash-looping build cannot bounce forever, and the loss the next
+    /// dispatch settles (hub/losses.rs).
     pub(super) attempts: u32,
-    /// Losses in transport (hub/losses.rs), with a cap of their own.
     pub(super) transport_losses: u32,
     /// When the job last entered the queue: its place, and its wait.
     pub(super) queued_at: Instant,
@@ -168,6 +164,8 @@ pub(super) struct HubState {
     pub(super) lost: Lost,
     /// What each session holds, for a lost key's run alone.
     pub(super) residence: StdMutex<Residence>,
+    /// Numbers each dispatch's run.
+    pub(super) runs: Runs,
 }
 
 #[derive(Clone)]
@@ -205,24 +203,6 @@ fn render_nix_config(
         let _ = writeln!(out, "max-jobs = {jobs}");
     }
     out
-}
-
-/// Replace `path` with `content` at once: written beside it (its name
-/// and .tmp, which no other file's write shares), synced, renamed, and the
-/// rename synced with its directory.
-pub(super) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    {
-        let mut f = fs::File::create(&tmp).map_err(io_ctx("creating", &tmp))?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path).map_err(io_ctx("renaming into", path))?;
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
-    let dir = dir.unwrap_or(Path::new("."));
-    (fs::File::open(dir).and_then(|d| d.sync_all())).map_err(io_ctx("syncing", dir))
 }
 
 impl WorkerCaps {
@@ -282,6 +262,7 @@ impl HubState {
             scratch: None,
             lost: Lost::default(),
             residence: StdMutex::default(),
+            runs: Runs::default(),
         }
     }
 

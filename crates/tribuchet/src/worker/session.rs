@@ -21,13 +21,14 @@ use super::lease::Lease;
 use super::resume::{
     ResumableBuild, ack_delivery, execute_to_finished, record_finished, serve_chunks, try_deliver,
 };
-use super::{WorkerCtx, hostname, loadavg1, msg};
+use super::{CANCELLED, WorkerCtx, hostname, loadavg1, msg};
 use crate::chunkio;
 use crate::config::{Auth, WorkerConfig};
 use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::proto::{
-    BuildAssignment, BuildResult, CancelBuild, Heartbeat, HubMessage, MAX_MSG_SIZE, Need, Register,
-    Resumed, WorkerMessage, hub_message, worker_hub_client::WorkerHubClient, worker_message,
+    BuildAssignment, BuildResult, CancelBuild, Heartbeat, HeldRun, HubMessage, MAX_MSG_SIZE, Need,
+    Register, Resumed, RunId, WorkerMessage, hub_message, worker_hub_client::WorkerHubClient,
+    worker_message,
 };
 use crate::sd;
 
@@ -71,6 +72,7 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
     getrandom::fill(&mut session).map_err(|e| err_msg(format!("randomness: {e}")))?;
 
     let (out_tx, out) = chunkio::outbound();
+    let lost = ctx.lost.lock().unwrap().clone();
     // Register must be the first message the hub reads; it fits in the
     // channel buffer, so queue it before the stream is consumed.
     out_tx
@@ -83,6 +85,8 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
             resumable_keys: ctx.resumable_keys(),
             max_jobs: u32::try_from(ctx.agents.room().capacity).unwrap_or(u32::MAX),
             session: session.clone(),
+            held: ctx.held_runs(),
+            lost: lost.clone(),
         })))
         .await?;
     let (bulk_tx, bulk_rx) = mpsc::channel::<WorkerMessage>(64);
@@ -98,6 +102,9 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
     // outbound ends a session the hub takes nothing from (#239).
     let mut inbound = (control.control(out).await?).into_inner();
     let mut bulk_in = (bulk.session(ReceiverStream::new(bulk_rx)).await?).into_inner();
+    // The hub took the Register, both streams open: it has heard of the
+    // runs lost then. Those lost since go in the heartbeats and the next.
+    ctx.lost.lock().unwrap().retain(|r| !lost.contains(r));
     tracing::info!(hub = opts.hub, systems = ?opts.systems, "connected to hub");
     sd::notify_status(CONNECTED_STATUS);
 
@@ -240,17 +247,29 @@ async fn session_loop(
 }
 
 /// The heartbeat, after each build not started says where it stands if
-/// its REPORT is due.
-fn beat(active: &mut HashMap<String, ActiveBuild>, ctx: &WorkerCtx) -> WorkerMessage {
+/// its REPORT is due: the worker's state now, with the runs it holds
+/// (past staging, and the staging ones, which have not started) and
+/// those it lost.
+pub(super) fn beat(active: &mut HashMap<String, ActiveBuild>, ctx: &WorkerCtx) -> WorkerMessage {
     active.values_mut().for_each(ActiveBuild::report_if_due);
     let staging = active.values().filter(|b| b.lease.is_some()).count();
     let room = ctx.agents.room();
     let running = room.leases.saturating_sub(staging);
+    let mut held = ctx.held_runs();
+    held.extend(active.values().filter_map(|b| {
+        Some(HeldRun {
+            run: Some(b.assignment.run?),
+            dedupe_key: b.assignment.dedupe_key.clone(),
+            ..HeldRun::default()
+        })
+    }));
     msg(worker_message::Msg::Heartbeat(Heartbeat {
         running_jobs: u32::try_from(running).unwrap_or(u32::MAX),
         load1: loadavg1(),
         resumable_keys: ctx.resumable_keys(),
         max_jobs: u32::try_from(room.capacity).ok(),
+        held,
+        lost: ctx.lost.lock().unwrap().clone(),
         ..ctx.arbiter.frozen_by()
     }))
 }
@@ -320,8 +339,9 @@ pub(super) async fn handle_cancel(
 ) -> Result<()> {
     tracing::info!(id = c.build_id, "hub cancelled the build");
     if let Some(build) = active.remove(&c.build_id) {
+        let run = build.assignment.run;
         build.abort().await;
-        fail_build(out_tx, &c.build_id, &err_msg("build cancelled")).await?;
+        fail_build(out_tx, (&c.build_id, run), &err_msg(CANCELLED)).await?;
     } else {
         // Only flag builds that are still running: a key flagged for
         // an already-finished build would never be consumed and would
@@ -394,15 +414,19 @@ async fn handle_assignment(
 ) -> Result<Option<String>> {
     // A key we already hold means a hub (likely freshly restarted)
     // re-dispatched a build we run or have finished: adopt the new
-    // build_id and deliver the result instead of building again.
-    // Resumed has its room first, so that the result cannot pass it.
+    // build_id and deliver the result when there is one, instead of
+    // building again. Resumed has its room first, so that the result
+    // cannot pass it.
     let room = out_tx.reserve().await;
     let room = room.map_err(|_| err_msg("hub connection lost"))?;
     if let Some((adoption, finished)) = ctx.adopt_assignment(&a, out_tx) {
         tracing::info!(id = a.build_id, key = a.dedupe_key, "build resumed");
+        // The run it holds, which the assignment's run stands for.
+        let run = (ctx.resumable.lock().unwrap().get(&a.dedupe_key)).and_then(|e| e.run);
         room.send(msg(worker_message::Msg::Resumed(Resumed {
             build_id: a.build_id.clone(),
             finished,
+            run,
         })));
         let ctx = ctx.clone();
         tokio::task::spawn_blocking(move || try_deliver(&ctx, &a.dedupe_key, Some(adoption)));
@@ -415,7 +439,7 @@ async fn handle_assignment(
         tracing::warn!(id = old.assignment.build_id, "discarding duplicate build");
         old.abort().await;
     }
-    let build_id = a.build_id.clone();
+    let (build_id, run) = (a.build_id.clone(), a.run);
     match validate_assignment(&a).and_then(|()| ActiveBuild::new(a, ctx.clone(), wake.clone())) {
         Ok(mut b) => {
             b.lease = ctx.agents.lease();
@@ -423,7 +447,7 @@ async fn handle_assignment(
             Ok(Some(build_id))
         }
         Err(e) => {
-            fail_build(out_tx, &build_id, &e).await?;
+            fail_build(out_tx, (&build_id, run), &e).await?;
             Ok(None)
         }
     }
@@ -446,6 +470,7 @@ fn launch_build(
         key.clone(),
         ResumableBuild {
             build_id: build.assignment.build_id.clone(),
+            run: build.assignment.run,
             out_tx: Some(out_tx.clone()),
             awaited: true,
             released: None,
@@ -479,16 +504,18 @@ async fn abort_active(
     out_tx: &mpsc::Sender<WorkerMessage>,
     e: &Error,
 ) -> Result<()> {
-    if let Some(build) = active.remove(id) {
+    let build = active.remove(id);
+    let run = build.as_ref().and_then(|b| b.assignment.run);
+    if let Some(build) = build {
         build.abort().await;
     }
-    fail_build(out_tx, id, e).await
+    fail_build(out_tx, (id, run), e).await
 }
 
 /// Report a per-build failure to the hub without tearing the session down.
 async fn fail_build(
     out_tx: &mpsc::Sender<WorkerMessage>,
-    build_id: &str,
+    (build_id, run): (&str, Option<RunId>),
     err: &Error,
 ) -> Result<()> {
     let err = chain(err);
@@ -500,6 +527,7 @@ async fn fail_build(
             outputs: vec![],
             error: err,
             usage: None,
+            run,
         })))
         .await?;
     Ok(())

@@ -27,6 +27,24 @@ pub fn io_ctx(step: &'static str, path: &Path) -> impl FnOnce(io::Error) -> io::
     move |e| io::Error::new(e.kind(), format!("{step} {}: {e}", path.display()))
 }
 
+/// Replace `path` with `content` at once: written beside it (its name
+/// and .tmp, which no other file's write shares), synced, renamed, and the
+/// rename synced with its directory.
+pub fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut f = fs::File::create(&tmp).map_err(io_ctx("creating", &tmp))?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path).map_err(io_ctx("renaming into", path))?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let dir = dir.unwrap_or(Path::new("."));
+    (fs::File::open(dir).and_then(|d| d.sync_all())).map_err(io_ctx("syncing", dir))
+}
+
 /// Write a secret file atomically with mode 0600: created via a temp
 /// file so it is never world-readable (fs::write + chmod would race)
 /// and a torn write cannot leave a short key behind.
@@ -92,6 +110,25 @@ pub fn stat_field(text: &str, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An atomic write syncs its directory after the rename, so the new
+    /// name survives a crash: a directory it cannot open to sync (here
+    /// searchable and writable, not readable) fails the write. Root reads
+    /// it all the same, so the test shows nothing as root and is skipped.
+    #[test]
+    fn an_atomic_write_fails_if_it_cannot_sync_its_directory() {
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().join("d");
+        fs::create_dir(&d).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o300)).unwrap();
+        let res = write_atomic(&d.join("f"), "x");
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fs::read_to_string(d.join("f")).unwrap(), "x");
+        assert!(res.is_err(), "the rename's directory went unsynced");
+    }
 
     #[test]
     fn a_stat_field_is_the_number_after_its_whole_key() {

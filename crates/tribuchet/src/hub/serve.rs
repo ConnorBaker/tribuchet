@@ -22,6 +22,7 @@ use super::chunkcache::ChunkCache;
 use super::known::Known;
 use super::lost::Lost;
 use super::metrics;
+use super::runs::Runs;
 use super::state::HubState;
 use super::submit::AttachSvc;
 use super::{PeerAuth, Pending, WorkerSvc};
@@ -142,11 +143,13 @@ pub fn run(cfg: HubConfig) -> Result<()> {
 
 /// The hub's state as `cfg` sets it, its nix.conf fragment listing the
 /// known workers before any connects (/run is emptied by a reboot). The
-/// known workers are kept beside the record at `record`: both are the
-/// hub's state.
+/// known workers are kept beside the record at `record`, and its runs are
+/// numbered past every run a hub before it numbered, the epoch kept there
+/// too: all are the hub's state.
 fn open_state(cfg: &HubConfig, chunks: Arc<ChunkCache>, record: &Path) -> Arc<HubState> {
     let grace = Duration::from_secs(cfg.worker_grace_secs);
     let mut state = HubState::new(grace, cfg.nix_config.clone(), chunks);
+    state.runs = Runs::open(&record.with_file_name("run-epoch"));
     state.known = Known::open(&record.with_file_name("known-workers"));
     state.lost = Lost::open(&record.with_file_name("lost-keys"));
     let state = Arc::new(state);
@@ -339,5 +342,21 @@ mod tests {
         let chunks = Arc::new(ChunkCache::open(dir.path().join("chunks"), 1 << 20).unwrap());
         let state = open_state(&cfg, chunks, &known);
         assert!(state.lost.has("k"), "a lost key forgotten by a restart");
+    }
+
+    /// A hub started again on the same state numbers its runs after
+    /// every run the hub before it numbered.
+    #[test]
+    fn a_hub_started_again_numbers_runs_past_the_last_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("record.sqlite");
+        let cfg: HubConfig = toml::from_str("").unwrap();
+        let mut epochs = Vec::new();
+        for n in 0..2 {
+            let chunks = ChunkCache::open(dir.path().join(format!("chunks{n}")), 1 << 20);
+            let state = open_state(&cfg, Arc::new(chunks.unwrap()), &record);
+            epochs.push(state.runs.next().epoch);
+        }
+        assert!(epochs[1] > epochs[0], "epochs {epochs:?}");
     }
 }

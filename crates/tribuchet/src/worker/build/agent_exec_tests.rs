@@ -71,6 +71,7 @@ fn supervise(
     let st = ResumeState {
         dedupe_key: "k".into(),
         build_id: "b".into(),
+        run: None,
         pid: 1,
         spec,
         // Far off, and small enough to add to an `Instant`.

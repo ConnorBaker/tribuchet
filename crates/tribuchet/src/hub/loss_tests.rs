@@ -49,7 +49,7 @@ async fn lose_as(
     worker: (u64, String),
 ) {
     let router = Router::default();
-    let in_rx = router.register(&job.id);
+    let in_rx = router.register(&job.id, 0);
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (worker_tx, worker_rx) = mpsc::channel(8);
     for msg in said {
@@ -59,8 +59,9 @@ async fn lose_as(
     }
     drop(worker_tx);
     route_loop(worker_rx, router.clone(), Arc::default(), state.clone(), 0).await;
-    let sess = Arc::new(WorkerSession::new());
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker).await;
+    let sess = session();
+    let adm = Arc::default();
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, adm, worker).await;
     let first = out_rx.try_recv().ok().and_then(Result::ok);
     assert!(
         matches!(
@@ -71,6 +72,17 @@ async fn lose_as(
     );
 }
 
+/// A worker session's relay state, its bulk stream unread.
+fn session() -> Arc<WorkerSession> {
+    Arc::new(WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)))
+}
+
+/// The guard of a session of a worker with `caps`.
+fn guard(state: &Arc<HubState>, caps: WorkerCaps) -> CapsGuard {
+    let room = Room::new(Arc::default(), caps.clone(), &Router::default(), None);
+    CapsGuard::new(state.clone(), caps, room)
+}
+
 /// A session of worker `name`, registered holding `keys`.
 fn register(state: &Arc<HubState>, name: &str, keys: &[&str]) -> CapsGuard {
     let caps = WorkerCaps {
@@ -79,7 +91,7 @@ fn register(state: &Arc<HubState>, name: &str, keys: &[&str]) -> CapsGuard {
         systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
         max_jobs: 1,
     };
-    let worker = CapsGuard::new(state.clone(), caps);
+    let worker = guard(state, caps);
     let keys = keys.iter().map(|&k| k.to_owned()).collect();
     state.held.lock().unwrap().insert(worker.id, keys);
     worker
@@ -132,13 +144,15 @@ async fn requeues(
 fn started() -> worker_message::Msg {
     worker_message::Msg::Started(Started {
         build_id: "j1".into(),
+        run: None,
     })
 }
 
-fn resumed() -> worker_message::Msg {
+fn resumed(finished: bool) -> worker_message::Msg {
     worker_message::Msg::Resumed(Resumed {
         build_id: "j1".into(),
-        finished: false,
+        finished,
+        run: None,
     })
 }
 
@@ -178,7 +192,7 @@ async fn losses_after_started_decline_a_build_at_the_attempt_cap() {
 async fn losses_after_resumed_count_in_transport() {
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
     assert_eq!(
-        requeues(|_| Some(resumed()), true).await,
+        requeues(|_| Some(resumed(false)), true).await,
         (MAX_TRANSPORT_LOSSES, Some(declined))
     );
 }
@@ -246,7 +260,7 @@ async fn an_error_on_a_live_session_declines_the_build() {
     job.req.outputs = [("out".to_owned(), out.clone())].into();
     let mut client = job.replay.subscribe().await;
     let router = Router::default();
-    let in_rx = router.register(&job.id);
+    let in_rx = router.register(&job.id, 0);
     let unasked = Manifest {
         store_path: "/nix/store/11111111111111111111111111111111-x".into(),
         ..Default::default()
@@ -257,12 +271,15 @@ async fn an_error_on_a_live_session_declines_the_build() {
         ..Default::default()
     });
     router.builds.lock().unwrap()["j1"]
-        .try_send(result)
+        .inlet
+        .0
+        .send(result)
         .unwrap();
     let (out_tx, mut out_rx) = mpsc::channel(64);
-    let sess = Arc::new(WorkerSession::new());
+    let sess = session();
     let worker = (0, "w1".to_owned());
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker).await;
+    let adm = Arc::default();
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, adm, worker).await;
     let mut told = Vec::new();
     while let Ok(Ok(e)) = client.try_recv() {
         told.extend(e.event);
@@ -301,7 +318,7 @@ async fn a_loss_while_a_result_is_delivered_counts_in_transport() {
         systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
         max_jobs: 1,
     };
-    let _worker = CapsGuard::new(state.clone(), caps);
+    let _worker = guard(&state, caps);
     let out = "/nix/store/00000000000000000000000000000000-o";
     let mut job = job(Arc::default());
     job.req.outputs = [("out".to_owned(), out.to_owned())].into();
@@ -349,10 +366,6 @@ enum Said {
 const OUT: &str = "/nix/store/00000000000000000000000000000000-o";
 
 fn said(said: Said) -> Vec<worker_message::Msg> {
-    let resumed = |finished| {
-        let build_id = "j1".into();
-        worker_message::Msg::Resumed(Resumed { build_id, finished })
-    };
     let need = Need {
         build_id: "j1".into(),
         ..Default::default()
@@ -514,19 +527,28 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
     state.queue.lock().await.push_back(job(replay.clone()));
     let j1 = state.take_job_by_key(w1.id).await.expect("not held");
     let router = Router::default();
-    let in_rx = router.register(&j1.id);
+    let in_rx = router.register(&j1.id, 0);
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (to_hub, rx) = mpsc::channel(8);
     let routes = route_loop(rx, router.clone(), Arc::default(), state.clone(), w1.id);
     tokio::spawn(routes);
-    let sess = Arc::new(WorkerSession::new());
+    let sess = session();
     let session = (w1.id, "w1".to_owned());
-    let supervised = supervise_job(state.clone(), j1, router, out_tx, in_rx, sess, session);
+    let admission = Arc::default();
+    let supervised = supervise_job(
+        state.clone(),
+        j1,
+        router,
+        out_tx,
+        in_rx,
+        sess,
+        admission,
+        session,
+    );
     tokio::spawn(supervised);
     // A heartbeat from before the Resumed tells nothing of the build.
     to_hub.send(heartbeat(&[])).await.unwrap();
-    let build_id = "j1".into();
-    let msg = Some(worker_message::Msg::Resumed(Resumed { build_id, finished }));
+    let msg = Some(resumed(finished));
     to_hub.send(WorkerMessage { msg }).await.unwrap();
     let requeued = || state.metrics.requeued.load(Ordering::Relaxed);
     tokio::time::sleep(Duration::from_secs(10)).await;

@@ -11,7 +11,8 @@ use state::Replay;
 
 use crate::config::NixConfig;
 use crate::hub::link::one_stream;
-use crate::proto::{AttachEvent, BuildRequest, BuildResult, Heartbeat, SystemCaps};
+use crate::proto::{AttachEvent, BuildRequest, BuildResult, Heartbeat, Resumed, SystemCaps};
+use crate::worker::heartbeat_after_a_drop;
 
 fn heartbeat(max_jobs: Option<u32>) -> WorkerMessage {
     WorkerMessage {
@@ -94,6 +95,8 @@ fn job(n: usize, replay: Arc<Replay>) -> Job {
         replay,
         listing: Mutex::default(),
         attempts: 0,
+        transport_losses: 0,
+        loss: None,
         queued_at: Instant::now(),
         loss: None,
         deferred: None,
@@ -309,6 +312,8 @@ async fn session(jobs: Vec<Job>, held: &[&str]) -> Session {
         cores: None,
         build_memory: None,
         build_timeout_secs: None,
+        held: vec![],
+        lost: vec![],
     };
     let (out_tx, from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);
@@ -613,4 +618,48 @@ async fn a_report_names_the_sessions_idle_slots() {
     for field in ["slots=Some(2)", r#"worker_agents="some_free""#] {
         assert!(line.contains(field), "{field} in {line}");
     }
+}
+
+/// Each dispatch is a run of its own: its assignment names a run id no
+/// assignment had before.
+#[tokio::test(start_paused = true)]
+async fn each_assignment_is_a_run_of_its_own() {
+    let mut s = session(queued(2), &[]).await;
+    s.to_hub.send(request_job(2, Some(0))).await.unwrap();
+    let mut runs = Vec::new();
+    while let Ok(Some(m)) = tokio::time::timeout(QUIET, s.from_hub.recv()).await {
+        if let Ok(HubMessage {
+            msg: Some(hub_message::Msg::Assignment(a)),
+        }) = m
+        {
+            runs.push(a.run.expect("an assignment names its run"));
+        }
+    }
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_ne!(runs[0], runs[1], "one run id for two dispatches");
+}
+
+/// End to end: a worker holding the build keyed "k" resumes it when the
+/// hub hands it back by key. Its agent then answers without it, so the
+/// worker drops it; the worker's next heartbeat leaves the key out, and
+/// the hub ends the assignment as lost and requeues the build.
+#[tokio::test(start_paused = true)]
+async fn a_build_its_worker_drops_is_requeued() {
+    let dropped = heartbeat_after_a_drop();
+    let mut held = job(0, Arc::new(Replay::default()));
+    held.key = "k".into();
+    let mut s = session(vec![held], &["k"]).await;
+    let ids = assignments(&mut s.from_hub, QUIET).await;
+    let resumed = Resumed {
+        build_id: ids[0].clone(),
+        ..Resumed::default()
+    };
+    let msg = Some(worker_message::Msg::Resumed(resumed));
+    s.to_hub.send(WorkerMessage { msg }).await.unwrap();
+    tokio::time::sleep(QUIET).await;
+    s.to_hub.send(dropped).await.unwrap();
+    // The hub looks every 2 s.
+    tokio::time::sleep(2 * QUIET).await;
+    let requeued = s.state.metrics.requeued.load(Ordering::Relaxed);
+    assert_eq!(requeued, 1, "the build not requeued");
 }

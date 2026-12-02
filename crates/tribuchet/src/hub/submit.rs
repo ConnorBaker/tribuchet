@@ -18,6 +18,7 @@ use tonic::{Request, Response, Status, Streaming};
 
 use super::metrics::Metrics;
 use super::placement::enqueue;
+use super::producer;
 use super::state::{HubState, Inflight, Job, Replay, Servability, WorkerCaps};
 use crate::proto::{
     AttachEvent, BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, NETWORK,
@@ -271,6 +272,9 @@ impl AttachSvc {
             return Err(Status::invalid_argument("build request without outputs"));
         }
         validate_request(&req)?;
+        if producer::is_request(&req) && req.attach_id.is_empty() {
+            return Err(Status::failed_precondition(producer::NO_ATTACH_ID));
+        }
         let tmp_dir_pack = Arc::new(tmp_dir_pack);
         let key = dedupe_key(&req, &tmp_dir_pack);
         // Unsaid (a Nix or attach predating canLocal): the rule before it,
@@ -283,7 +287,7 @@ impl AttachSvc {
             return Ok(declined);
         }
 
-        let paths: Vec<String> = req.outputs.values().cloned().collect();
+        let paths = producer::claims(&req);
         let rx = loop {
             // Registered before the checks so a release in between
             // is not missed.

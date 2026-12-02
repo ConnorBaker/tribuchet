@@ -10,13 +10,15 @@ mod held;
 #[cfg(test)]
 mod reaper_tests;
 #[cfg(test)]
-mod held_tests;
+pub(super) mod held_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod idle_agent_tests;
 #[cfg(test)]
 mod orphan_slot_tests;
 #[cfg(test)]
 mod outside_agent_tests;
+#[cfg(test)]
+mod run_report_tests;
 #[cfg(test)]
 mod silent_adopt_tests;
 
@@ -38,6 +40,8 @@ use super::lease::Lease;
 use super::{DaemonConn, WorkerCtx, agent_sockets_in, agents, remove_build_dir, sandbox};
 use crate::errors::{Error, chain};
 use crate::fsutil::io_ctx;
+use crate::proto::RunId;
+use delivery::drop_held;
 use held::wait_for_agent;
 
 pub(super) use delivery::{
@@ -67,6 +71,7 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
             Ok(BuildState::Finished {
                 dedupe_key,
                 build_id,
+                run,
                 exit_code,
                 usage,
                 error,
@@ -81,7 +86,7 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
                     dir: dir.clone(),
                     finished_at: Instant::now(),
                 };
-                ResumableBuild::insert(ctx, dedupe_key, build_id, dir, Some(fin));
+                ResumableBuild::insert_run(ctx, dedupe_key, (build_id, run), dir, Some(fin));
             }
             Err(_) => remove_build_dir(&dir),
         }
@@ -103,6 +108,11 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
                     );
                     let Some(deadline) = st.deadline_unix.filter(|_| agents::silent(&e)) else {
                         drop(lease);
+                        // Its agent answered without it: lost. One that
+                        // does not answer may have it still.
+                        if !agents::unreachable(&e) {
+                            ctx.lost.lock().unwrap().extend(st.run);
+                        }
                         remove_build_dir(&dir);
                         continue;
                     };
@@ -114,10 +124,10 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
         // generation's daemon connection; without new ones a GC could
         // delete inputs under the still-running build.
         let gc_roots = re_root_inputs(&st.spec).await;
-        ResumableBuild::insert(
+        ResumableBuild::insert_run(
             ctx,
             st.dedupe_key.clone(),
-            st.build_id.clone(),
+            (st.build_id.clone(), st.run),
             dir.clone(),
             None,
         );
@@ -142,18 +152,17 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
                     (Ok(fin), Some(lease))
                 }
                 // The rescan that reaches its agent again cleans it up.
-                Err((true, why)) => {
+                Err((true, why, answered)) => {
                     lease.end_down();
-                    (Err(why), None)
+                    (Err((why, answered)), None)
                 }
-                Err((false, why)) => (Err(why), Some(lease)),
+                Err((false, why, answered)) => (Err((why, answered)), Some(lease)),
             };
             // Roots live until the outputs are packed.
             drop((gc_roots, lease));
             match fin {
                 Ok(fin) => record_finished(&ctx, &key, fin),
-                Err(why) if drop_unassigned(&ctx, &key, &dir, why.is_none()) => {}
-                Err(why) => record_finished(&ctx, &key, failed(dir, why.unwrap_or_default())),
+                Err((why, answered)) => ended_without(&ctx, &st, dir, why, answered),
             }
         });
     }
@@ -183,6 +192,27 @@ fn ask_all(ctx: &WorkerCtx, running: &[(PathBuf, Box<ResumeState>)]) -> Vec<(Lea
             .map(|(lease, c)| (lease, c.join().expect("an adoption call panicked")))
             .collect()
     })
+}
+
+/// The wait for the agent of the held build `st` ended without its run:
+/// with `why` (None: the hub cancelled it and was told), the agent having
+/// `answered` that it no longer has it, or silent up to the deadline.
+fn ended_without(
+    ctx: &Arc<WorkerCtx>,
+    st: &ResumeState,
+    dir: PathBuf,
+    why: Option<String>,
+    answered: bool,
+) {
+    let key = &st.dedupe_key;
+    if answered && why.is_some() {
+        // Its agent answered without it at last: lost, the hub not having
+        // had it dropped (a known cause). No result.
+        ctx.lost.lock().unwrap().extend(st.run);
+        drop_held(ctx, key, &dir);
+    } else if !drop_unassigned(ctx, key, &dir, why.is_none()) {
+        record_finished(ctx, key, failed(dir, why.unwrap_or_default()));
+    }
 }
 
 /// A held build no session has assigned, or one whose cancel the hub
@@ -346,6 +376,9 @@ pub(super) enum BuildState {
     Finished {
         dedupe_key: String,
         build_id: String,
+        /// Absent from a state persisted before it.
+        #[serde(default)]
+        run: Option<RunId>,
         exit_code: i32,
         #[serde(default)]
         usage: Usage,
@@ -361,6 +394,9 @@ pub(super) struct ResumeState {
     pub(super) dedupe_key: String,
     /// Original assignment id: names the cgroup and the log file.
     pub(super) build_id: String,
+    /// The run; absent from a state persisted before it.
+    #[serde(default)]
+    pub(super) run: Option<RunId>,
     /// Agent-side pid of the builder (Linux: its setup stage).
     pub(super) pid: i32,
     pub(super) spec: sandbox::SandboxSpec,
@@ -591,12 +627,15 @@ mod tests {
     fn a_finished_state_written_before_usage_existed_still_loads() {
         let old = r#"{"phase":"finished","dedupe_key":"k","build_id":"b","exit_code":0,"error":"","outputs":[]}"#;
         let Ok(BuildState::Finished {
-            usage, exit_code, ..
+            usage,
+            exit_code,
+            run,
+            ..
         }) = serde_json::from_str(old)
         else {
             panic!("old finished state did not load");
         };
-        assert_eq!((exit_code, usage), (0, Usage::default()));
+        assert_eq!((exit_code, usage, run), (0, Usage::default(), None));
     }
 
     #[test]
@@ -620,16 +659,17 @@ mod tests {
         let st = BuildState::Finished {
             dedupe_key: "k".into(),
             build_id: "b".into(),
+            run: Some(RunId { epoch: 1, seq: 2 }),
             exit_code: 1,
             usage: u.clone(),
             error: String::new(),
             outputs: vec![],
         };
         let json = serde_json::to_string(&st).unwrap();
-        let Ok(BuildState::Finished { usage, .. }) = serde_json::from_str(&json) else {
+        let Ok(BuildState::Finished { usage, run, .. }) = serde_json::from_str(&json) else {
             panic!("finished state did not round trip");
         };
-        assert_eq!(usage, u);
+        assert_eq!((usage, run), (u, Some(RunId { epoch: 1, seq: 2 })));
         // A usage persisted before profiles has none.
         let old = r#"{"wall_ms":1,"cpu_usec":2,"peak_memory_bytes":3,"oom_killed":false}"#;
         let old: Usage = serde_json::from_str(old).unwrap();
@@ -653,6 +693,7 @@ mod tests {
         let st = ResumeState {
             dedupe_key: "k".into(),
             build_id: "b1".into(),
+            run: Some(RunId { epoch: 3, seq: 4 }),
             pid: 42,
             spec: sandbox::SandboxSpec::default(),
             started_unix: 5,
@@ -665,7 +706,7 @@ mod tests {
         let BuildState::Running(back) = serde_json::from_str(&json).unwrap() else {
             panic!("expected Running");
         };
-        assert_eq!(back.build_id, "b1");
+        assert_eq!((back.build_id.as_str(), back.run), ("b1", st.run));
         assert_eq!(back.agent_socket, st.agent_socket);
         assert_eq!(back.deadline_unix, Some(7));
         assert!(json.contains(r#""deadline_unix":7,"#), "{json}");

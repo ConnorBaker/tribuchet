@@ -25,7 +25,7 @@ use crate::chunkstore::Hash;
 use crate::errors::{Error, Result, chain, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::{
-    BuildProfile, BuildResult, BuildUsage, ChunkFrame, Manifest, ResultGone, Started,
+    BuildProfile, BuildResult, BuildUsage, ChunkFrame, Manifest, ResultGone, RunId, Started,
     WorkerMessage, worker_message,
 };
 use crate::worker::build::ActiveBuild;
@@ -112,6 +112,9 @@ fn unrecord(dir: &Path) -> bool {
 pub(in crate::worker) struct ResumableBuild {
     /// From the latest assignment; result messages carry this id.
     pub(in crate::worker) build_id: String,
+    /// The run: the assignment it started for numbered it, and a later one
+    /// that adopts it stands for it. None if a hub predating run ids sent it.
+    pub(in crate::worker) run: Option<RunId>,
     /// Sender of the session that issued that assignment. Kept here,
     /// not captured by the build thread: the session alive when the
     /// build *finishes* may not be the one that assigned it. None for
@@ -157,11 +160,23 @@ pub(in crate::worker) struct ResumableBuild {
 }
 
 impl ResumableBuild {
-    /// Register a build no session has assigned yet.
+    /// Register a build of no numbered run (a hub predating run ids).
+    #[cfg(test)]
     pub(in crate::worker) fn insert(
         ctx: &Arc<WorkerCtx>,
         key: String,
         build_id: String,
+        dir: PathBuf,
+        finished: Option<FinishedBuild>,
+    ) {
+        Self::insert_run(ctx, key, (build_id, None), dir, finished);
+    }
+
+    /// Register a build no session has assigned yet.
+    pub(in crate::worker) fn insert_run(
+        ctx: &Arc<WorkerCtx>,
+        key: String,
+        (build_id, run): (String, Option<RunId>),
         dir: PathBuf,
         finished: Option<FinishedBuild>,
     ) {
@@ -170,6 +185,7 @@ impl ResumableBuild {
             key,
             Self {
                 build_id,
+                run,
                 out_tx: None,
                 awaited: false,
                 released: None,
@@ -318,15 +334,15 @@ pub(in crate::worker) struct PackedOutput {
 /// normal execute path and re-adopted builds.
 pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: FinishedBuild) {
     // build_id may have changed via a resume assignment meanwhile
-    let build_id = match ctx.resumable.lock().unwrap().get(key) {
-        Some(e) if e.dir == fin.dir => Some(e.build_id.clone()),
+    let ids = match ctx.resumable.lock().unwrap().get(key) {
+        Some(e) if e.dir == fin.dir => Some((e.build_id.clone(), e.run)),
         _ => None,
     };
     // Written under no lock, so no assignment, cancel or heartbeat
     // waits on the disk. The reaper and an ack remove only builds that
     // have their result, so neither takes this one before it is set.
-    if let Some(build_id) = &build_id {
-        persist_finished(key, build_id, &fin);
+    if let Some((build_id, run)) = &ids {
+        persist_finished(key, (build_id, *run), &fin);
     }
     {
         let mut map = ctx.resumable.lock().unwrap();
@@ -353,10 +369,15 @@ pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: F
 
 /// Persist for redelivery by a replacement worker; the rename
 /// atomically supersedes the running state.
-pub(in crate::worker) fn persist_finished(key: &str, build_id: &str, fin: &FinishedBuild) {
+pub(in crate::worker) fn persist_finished(
+    key: &str,
+    (build_id, run): (&str, Option<RunId>),
+    fin: &FinishedBuild,
+) {
     let state = BuildState::Finished {
         dedupe_key: key.to_string(),
         build_id: build_id.to_string(),
+        run,
         exit_code: fin.exit_code,
         usage: fin.usage.clone(),
         error: fin.error.clone(),
@@ -370,14 +391,28 @@ pub(in crate::worker) fn persist_finished(key: &str, build_id: &str, fin: &Finis
     }
 }
 
+/// A held build its agent answered without, or one the hub cancelled:
+/// entry and dir go, and its log tailer stops. No result is recorded.
+pub(super) fn drop_held(ctx: &WorkerCtx, key: &str, dir: &Path) {
+    let gone = ctx.resumable.lock().unwrap().remove(key);
+    ctx.cancelled.lock().unwrap().remove(key);
+    if let Some(t) = gone.and_then(|e| e.log_tail) {
+        t.stop();
+    }
+    remove_build_dir(dir);
+}
+
 /// Tell the hub a run of the build starts, then run it.
 fn start_run<T>(
-    build_id: &str,
+    (build_id, run_id): (&str, Option<RunId>),
     out_tx: &mpsc::Sender<WorkerMessage>,
     run: impl FnOnce() -> T,
 ) -> T {
-    let build_id = build_id.into();
-    let started = msg(worker_message::Msg::Started(Started { build_id }));
+    let started = Started {
+        build_id: build_id.into(),
+        run: run_id,
+    };
+    let started = msg(worker_message::Msg::Started(started));
     // A session gone by now misses it; the build runs on.
     drop(out_tx.blocking_send(started));
     run()
@@ -395,7 +430,8 @@ pub(in crate::worker) fn execute_to_finished(
 ) -> FinishedBuild {
     let execute = || build.execute(lease, out_tx, timeout);
     let run = || panic::catch_unwind(panic::AssertUnwindSafe(execute));
-    start_run(&build.assignment.build_id, out_tx, run)
+    let a = &build.assignment;
+    start_run((&a.build_id, a.run), out_tx, run)
         .unwrap_or_else(|_| Err(err_msg("build execution panicked")))
         .unwrap_or_else(|e| {
             let e = chain(&e);
@@ -415,11 +451,12 @@ pub(in crate::worker) fn execute_to_finished(
 /// NeedChunks. Blocking.
 fn deliver(
     fin: &FinishedBuild,
-    build_id: &str,
+    (build_id, run): (&str, Option<RunId>),
     out_tx: &mpsc::Sender<WorkerMessage>,
 ) -> Result<()> {
     out_tx.blocking_send(msg(worker_message::Msg::Result(BuildResult {
         build_id: build_id.into(),
+        run,
         exit_code: fin.exit_code,
         usage: Some(fin.usage.clone().into()),
         outputs: fin
@@ -611,8 +648,12 @@ pub(in crate::worker) fn ack_delivery(ctx: &Arc<WorkerCtx>, key: &str, build_id:
     }
 }
 
-/// What a claimed delivery takes: build id, session, log replay.
-type Claim = (String, mpsc::Sender<WorkerMessage>, Option<LogTail>);
+/// What a claimed delivery takes: build id and run, session, log replay.
+type Claim = (
+    (String, Option<RunId>),
+    mpsc::Sender<WorkerMessage>,
+    Option<LogTail>,
+);
 
 /// Claim the delivery of `e`'s result to its latest adoption, if that
 /// adoption's assignment asked and was delivered none.
@@ -623,7 +664,7 @@ fn claim(e: &mut ResumableBuild) -> Option<Claim> {
     }
     e.delivering = true;
     e.delivered = true;
-    Some((e.build_id.clone(), out_tx, e.log_tail.take()))
+    Some(((e.build_id.clone(), e.run), out_tx, e.log_tail.take()))
 }
 
 /// Deliver `key`'s finished result if there is one to its latest
@@ -648,12 +689,12 @@ pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str, asked: Opt
         };
         (fin, claim(e))
     };
-    while let Some((build_id, out_tx, log_tail)) = next {
+    while let Some(((build_id, run), out_tx, log_tail)) = next {
         // Flush any log replay first so the result arrives after the log.
         if let Some(t) = log_tail {
             t.stop();
         }
-        match deliver(&fin, &build_id, &out_tx) {
+        match deliver(&fin, (&build_id, run), &out_tx) {
             Ok(()) => {
                 tracing::info!(id = build_id, "build result sent, awaiting chunk request");
             }
