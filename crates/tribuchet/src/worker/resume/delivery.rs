@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::mem;
 use std::os::unix::fs::FileExt;
+use std::os::unix::net::UnixStream;
 use std::panic;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -99,6 +100,10 @@ pub(in crate::worker) struct ResumableBuild {
     /// When `awaited` was last cleared (release).
     pub(in crate::worker) released: Option<Instant>,
     pub(in crate::worker) finished: Option<Arc<FinishedBuild>>,
+    /// Held for its agent (resume::wait_for_agent), with the Adopt call
+    /// it waits on, which a cancel takes and shuts down to wake it.
+    pub(in crate::worker) adopting: bool,
+    pub(in crate::worker) adopt_call: Option<UnixStream>,
     /// A delivery is in flight; a concurrent re-assignment must not
     /// start a second one.
     pub(in crate::worker) delivering: bool,
@@ -134,6 +139,8 @@ impl ResumableBuild {
                 awaited: false,
                 released: None,
                 finished,
+                adopting: false,
+                adopt_call: None,
                 delivering: false,
                 asked_by: None,
                 dir,

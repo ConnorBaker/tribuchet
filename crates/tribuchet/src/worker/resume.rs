@@ -6,6 +6,7 @@ mod ack_tests;
 #[cfg(test)]
 mod adopted_slot_tests;
 mod delivery;
+mod held;
 #[cfg(test)]
 mod reaper_tests;
 #[cfg(all(test, target_os = "linux"))]
@@ -30,9 +31,10 @@ use harmonia_store_remote::{DaemonClient, DaemonStore};
 use super::build::supervise_agent;
 #[cfg(target_os = "linux")]
 use super::listening;
-use super::{DaemonConn, WorkerCtx, agent_sockets_in, agents, remove_build_dir, sandbox, unix_now};
+use super::{DaemonConn, WorkerCtx, agent_sockets_in, agents, remove_build_dir, sandbox};
 use crate::errors::{Error, chain};
 use crate::fsutil::io_ctx;
+use held::wait_for_agent;
 
 pub(super) use delivery::{
     FinishedBuild, OutChunk, PackedExtra, PackedOutput, ResumableBuild, Usage, ack_delivery,
@@ -117,6 +119,9 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
             dir.clone(),
             None,
         );
+        if let Some(e) = ctx.resumable.lock().unwrap().get_mut(&st.dedupe_key) {
+            e.adopting = agent.1.is_err();
+        }
         let slot = ctx.adopted_slot();
         let task_ctx = ctx.clone();
         tokio::task::spawn_blocking(move || {
@@ -137,8 +142,8 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
             drop(slot);
             match fin {
                 Ok(fin) => record_finished(&ctx, &key, fin),
-                Err(_) if drop_unassigned(&ctx, &key, &dir) => {}
-                Err(error) => record_finished(&ctx, &key, failed(dir, error)),
+                Err(why) if drop_unassigned(&ctx, &key, &dir, why.is_none()) => {}
+                Err(why) => record_finished(&ctx, &key, failed(dir, why.unwrap_or_default())),
             }
         });
     }
@@ -168,36 +173,17 @@ fn ask_all(ctx: &WorkerCtx, running: &[(PathBuf, Box<ResumeState>)]) -> Vec<Answ
     })
 }
 
-/// Ask the agent of the held build `st` once more and wait for its
-/// answer until `deadline` (a second at least: a socket takes no bound
-/// of zero). Err is what the build fails with: the agent no longer has
-/// it, or it was silent up to the deadline. A silent agent is set
-/// aside, so the rescan that reaches it cleans the build up.
-fn wait_for_agent(
-    ctx: &WorkerCtx,
-    st: &ResumeState,
-    deadline: u64,
-) -> Result<agents::AgentBuild, String> {
-    let left = Duration::from_secs(deadline.saturating_sub(unix_now()).max(1));
-    match agents::AgentBuild::adopt_within(&st.agent_socket, &st.build_id, left) {
-        Ok((build, _)) => Ok(build),
-        Err(e) if agents::silent(&e) => {
-            ctx.agents.mark_down(&st.agent_socket);
-            Err("build timed out while its agent did not answer".into())
-        }
-        Err(e) => {
-            ctx.agents.release(st.agent_socket.clone());
-            Err(format!("the build's agent no longer has it: {}", chain(&e)))
-        }
-    }
-}
-
-/// A held build no session has assigned leaves as a build its agent no
-/// longer has does at the start: entry and dir go. Recorded, its
-/// failure would be handed to the next job of its key.
-fn drop_unassigned(ctx: &WorkerCtx, key: &str, dir: &Path) -> bool {
+/// A held build no session has assigned, or one whose cancel the hub
+/// was `told` of, leaves as a build its agent no longer has does at the
+/// start: entry and dir go. Recorded, its failure would be handed to
+/// the next job of its key.
+fn drop_unassigned(ctx: &WorkerCtx, key: &str, dir: &Path, told: bool) -> bool {
     let mut map = ctx.resumable.lock().unwrap();
-    if map.get(key).is_none_or(|e| e.out_tx.is_some()) {
+    // An entry in another dir is a later run of the key's: not this one.
+    if map
+        .get(key)
+        .is_none_or(|e| e.dir != dir || (e.out_tx.is_some() && !told))
+    {
         return false;
     }
     map.remove(key);

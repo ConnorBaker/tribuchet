@@ -323,14 +323,17 @@ impl AgentBuild {
     /// The reply is waited for AGENT_ANSWER at most; the exit notice
     /// after it comes when the build ends, so the lease has no bound.
     pub(super) fn adopt(socket: &Path, build_id: &str) -> Result<(Self, Option<i32>)> {
-        Self::adopt_within(socket, build_id, AGENT_ANSWER)
+        Self::adopt_within(socket, build_id, AGENT_ANSWER, |_| {})
     }
 
-    /// `adopt`, waiting `within` for the agent's reply.
+    /// `adopt`, waiting `within` for the agent's reply. `asked` gets the
+    /// call's connection once the call is sent: shutting it down ends
+    /// the wait with an error.
     pub(super) fn adopt_within(
         socket: &Path,
         build_id: &str,
         within: Duration,
+        asked: impl FnOnce(&UnixStream),
     ) -> Result<(Self, Option<i32>)> {
         let conn = connect(socket)?;
         bound(&conn, Some(within))?;
@@ -341,6 +344,7 @@ impl AgentBuild {
             }),
             &[],
         )?;
+        asked(&conn);
         let (reply, fds) = framing::recv_reply(&conn)?;
         bound(&conn, None)?;
         let reply::Reply::Adopt(reply) = reply else {

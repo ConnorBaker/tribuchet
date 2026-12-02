@@ -311,7 +311,7 @@ async fn advance_staging(
 /// executing: flag its dedupe key for the supervising loop. The key
 /// is the stable identity, the build_id the hub knows may predate a
 /// concurrent resume.
-async fn handle_cancel(
+pub(super) async fn handle_cancel(
     c: CancelBuild,
     active: &mut HashMap<String, ActiveBuild>,
     out_tx: &mpsc::Sender<WorkerMessage>,
@@ -342,6 +342,8 @@ async fn handle_cancel(
         if let Some(e) = map.get_mut(&c.dedupe_key).filter(open) {
             e.cancelled = true;
             ctx.cancelled.lock().unwrap().insert(c.dedupe_key);
+            // A build held for its agent fails at once (resume::held).
+            e.wake();
         }
     }
     Ok(())
@@ -443,6 +445,8 @@ fn launch_build(
             awaited: true,
             released: None,
             finished: None,
+            adopting: false,
+            adopt_call: None,
             delivering: false,
             asked_by: None,
             dir: build.dir.clone(),
