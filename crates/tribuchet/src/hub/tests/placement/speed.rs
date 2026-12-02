@@ -233,7 +233,12 @@ async fn a_run_that_was_not_quiet_still_times_its_name() {
 /// The same hub after `tool` ran in 2 s on `fast`: a short build.
 fn with_a_short_name() -> Arc<HubState> {
     let state = fast_and_slow();
-    loud(&state.used, "tool-1", "fast", 2000);
+    // With a peak, or nothing of the run is learned (Used::result).
+    let usage = BuildUsage {
+        peak_memory_bytes: 1,
+        ..took(2000)
+    };
+    state.used.ran(&named("tool-1"), Some(&usage), "fast", false);
     state
 }
 
@@ -323,6 +328,8 @@ async fn m_runs(cores: Option<u32>, held: bool, resumed: bool, beside: bool) -> 
     let big = BuildUsage {
         wall_ms: 1000,
         cpu_usec: 4_000_000,
+        // With a peak, or nothing of the run is learned (Used::result).
+        peak_memory_bytes: 1,
         ..Default::default()
     };
     state.used.learn(&named("big-1"), &big);

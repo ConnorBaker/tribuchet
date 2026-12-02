@@ -495,24 +495,37 @@ async fn a_session_is_weighed_by_the_cores_its_worker_registered() {
     assert!(was, "its dispatch is not recorded as resumed");
 }
 
-/// The first build's client reads nothing and its channel is full, so
-/// m's hand-over of it waits. Its second free slot is not counted
-/// until that returns: the full asker takes the next build itself.
+/// m takes the first build, and its hand-over waits. Its second free
+/// slot is not counted until that returns: the full asker takes the next
+/// build itself.
 #[tokio::test(start_paused = true)]
 async fn a_session_whose_hand_over_waits_is_left_nothing() {
     let (s, a) = free_and_full().await;
-    let stalled = job(0, Arc::new(Replay::default()));
-    let unread = stalled.replay.subscribe().await;
-    for _ in 0..unread.max_capacity() {
-        let filler = attach_event::Event::Log(Vec::new());
-        stalled.replay.publish(filler).await;
-    }
-    s.state.queue.lock().await.push_back(stalled);
-    let _client = queue(&s.state, 1).await;
+    let _first = queue(&s.state, 0).await;
+    let next = job(1, Arc::new(Replay::default()));
+    let _client = next.replay.subscribe().await;
     assert!(take(&s.state, &a).await.is_none());
     let woke = timeout(QUIET, a.room.wake.notified()).await;
     woke.expect("its hand-over waits and nobody was woken");
-    assert!(take(&s.state, &a).await.is_some(), "left to it");
+    // m took the first build. Its publish waits on no client (per-client
+    // readers), so its hand-over is made to wait here, as in
+    // a_session_is_handing_only_while_its_hand_over_waits.
+    let m = {
+        let rooms = s.state.rooms.lock().unwrap();
+        let m = rooms.iter().find(|(id, _)| **id != a.id);
+        m.map(|(_, room)| room.clone()).expect("no session m")
+    };
+    let (returns, publish) = oneshot::channel::<()>();
+    let publish = async {
+        let _ = publish.await;
+    };
+    let waits = hand_over(&s.state.rooms, &m, publish);
+    let meanwhile = async {
+        s.state.queue.try_lock().unwrap().push_back(next);
+        assert!(take(&s.state, &a).await.is_some(), "left to it");
+        returns.send(()).unwrap();
+    };
+    tokio::join!(waits, meanwhile);
 }
 
 /// The choice reads no clock: a build is left however long it has been
@@ -567,9 +580,11 @@ fn the_winner_and_an_unweighed_scan_want_nothing_given_up() {
     assert!(Scan::new(&state.rooms, &state.used, a.id, None, &open, &no, at).keeps(&j, true));
     assert!(a.room.take_wants().is_empty(), "the winner wants");
     assert!(b.room.take_wants().is_empty());
-    // A third session without cores: the asker keeps it as an equal.
+    // A third session without cores: the asker keeps it as an equal. It is
+    // weighed by its max_jobs, so the asker, 2 builds on 8 cores, is the
+    // emptiest.
     let state = hub();
-    let a = sized(&state, 1, Some(4), 2);
+    let a = sized(&state, 1, Some(8), 2);
     let b = sized(&state, 1, Some(8), 3);
     let _c = idle(&state, 1);
     assert!(Scan::new(&state.rooms, &state.used, a.id, None, &open, &no, at).keeps(&j, true));

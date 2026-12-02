@@ -349,6 +349,8 @@ fn a_cancelled_held_build_is_failed_as_cancelled_and_not_lost() {
     let cancelled = handle_cancel(cancel, &mut active, &out_tx, &ctx);
     Runtime::new().unwrap().block_on(cancelled).unwrap();
     let _given_up = asked(&calls);
+    // The cancel shut the held call down and the build is asked again.
+    let _woken = asked(&calls);
     framing::send_error(&asked(&calls), "no such build").unwrap();
 
     dropped(&ctx, tmp.path());
