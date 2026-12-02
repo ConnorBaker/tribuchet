@@ -8,6 +8,9 @@
 //! - reads input store paths directly from local disk
 //! - verifies output chunks against their manifest while relaying
 
+#[cfg(test)]
+mod bulk_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::path::PathBuf;
@@ -16,10 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpConnectInfo;
 use tonic::{Request, Response, Status, Streaming};
 
+use crate::chunkio;
 use crate::proto::worker_hub_server::WorkerHub;
 use crate::tailscale;
 
@@ -350,7 +353,7 @@ async fn route_loop(
 
 #[tonic::async_trait]
 impl WorkerHub for WorkerSvc {
-    type SessionStream = ReceiverStream<Result<HubMessage, Status>>;
+    type SessionStream = chunkio::WithBulk<Result<HubMessage, Status>>;
 
     async fn session(
         &self,
@@ -421,8 +424,15 @@ impl WorkerHub for WorkerSvc {
                 }
             }
         });
-        tokio::spawn(worker_loop(self.state.clone(), register, out_tx, in_rx));
-        Ok(Response::new(ReceiverStream::new(out_rx)))
+        let (bulk, out) = chunkio::with_bulk(out_rx);
+        tokio::spawn(worker_loop(
+            self.state.clone(),
+            register,
+            out_tx,
+            bulk,
+            in_rx,
+        ));
+        Ok(Response::new(out))
     }
 }
 
@@ -430,6 +440,7 @@ async fn worker_loop(
     state: Arc<HubState>,
     register: Register,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
+    bulk: chunkio::Bulk<Result<HubMessage, Status>>,
     in_rx: mpsc::Receiver<WorkerMessage>,
 ) {
     // The Session handler took the Register off the stream; route_loop
@@ -468,7 +479,7 @@ async fn worker_loop(
         register.worker_name.clone(),
         out_tx.clone(),
     ));
-    let mut sess = WorkerSession::new();
+    let mut sess = WorkerSession::new(bulk);
     sess.worker.clone_from(&register.worker_name);
     let sess = Arc::new(sess);
 

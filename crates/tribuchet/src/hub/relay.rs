@@ -78,7 +78,7 @@ pub(super) async fn run_job(
     .await?;
     *dispatched = true;
 
-    stream_tmp_dir(&job.id, &job.tmp_dir_pack, out_tx).await?;
+    stream_tmp_dir(&job.id, &job.tmp_dir_pack, &sess.bulk.0).await?;
 
     let mut abandoned_since: Option<Instant> = None;
     let mut cancel_sent = false;

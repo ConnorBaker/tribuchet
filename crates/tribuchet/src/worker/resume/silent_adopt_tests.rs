@@ -28,6 +28,7 @@ fn a_silent_agent_does_not_stop_adoption() {
         build_id: "b1".into(),
         pid: 1,
         spec: sandbox::SandboxSpec::default(),
+        started_unix: 0,
         deadline_unix: None,
         max_silent_secs: 0,
         agent_socket: socket.clone(),

@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use super::build::{ActiveBuild, Negotiation, StagingStatus, Wake, validate_assignment};
@@ -35,6 +34,9 @@ mod takeover_tests;
 
 /// nix/flakelet-worker.nix greps the unit's StatusText for this.
 pub const CONNECTED_STATUS: &str = "connected to hub";
+
+#[cfg(test)]
+mod bulk_tests;
 
 pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result<()> {
     let mut endpoint = Endpoint::from_shared(opts.hub.clone())?;
@@ -78,10 +80,8 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         })))
         .await?;
 
-    let mut inbound = client
-        .session(ReceiverStream::new(out_rx))
-        .await?
-        .into_inner();
+    let (bulk, out) = chunkio::with_bulk(out_rx);
+    let mut inbound = client.session(out).await?.into_inner();
     tracing::info!(hub = opts.hub, systems = ?opts.systems, "connected to hub");
     sd::notify_status(CONNECTED_STATUS);
 
@@ -90,6 +90,7 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         &mut inbound,
         &mut active,
         &out_tx,
+        &bulk,
         ctx,
         opts.build_timeout_secs
             .map(|t| Duration::from_secs(t.get())),
@@ -113,12 +114,14 @@ async fn session_loop(
     inbound: &mut tonic::Streaming<HubMessage>,
     active: &mut HashMap<String, ActiveBuild>,
     out_tx: &mpsc::Sender<WorkerMessage>,
+    bulk: &chunkio::Bulk<WorkerMessage>,
     ctx: &Arc<WorkerCtx>,
     build_timeout: Option<Duration>,
 ) -> Result<()> {
     let env = LaunchEnv {
         ctx,
         out_tx,
+        bulk,
         build_timeout,
         assignments: AtomicU64::default(),
     };
@@ -173,7 +176,7 @@ async fn session_loop(
         match m {
             hub_message::Msg::Assignment(a) => {
                 env.assignments.fetch_add(1, Ordering::Relaxed);
-                if let Some(id) = handle_assignment(a, active, &wake_tx, out_tx, ctx).await? {
+                if let Some(id) = handle_assignment(a, active, &wake_tx, out_tx, bulk, ctx).await? {
                     negotiations.spawn(active[&id].negotiation());
                 }
                 declare_capacity(active, &ready, &env).await?;
@@ -204,7 +207,7 @@ async fn session_loop(
                 declare_capacity(active, &ready, &env).await?;
             }
             hub_message::Msg::Need(n) => {
-                serve_chunks(ctx, n.build_id, &n.hashes, out_tx.clone());
+                serve_chunks(ctx, n.build_id, &n.hashes, bulk.0.clone());
             }
             hub_message::Msg::ResultAck(a) => {
                 ack_delivery(ctx, &a.dedupe_key, &a.build_id);
@@ -267,7 +270,7 @@ async fn advance_staging(
                 return Ok(());
             }
             let build = active.remove(id).unwrap();
-            launch_build(env.ctx, build, env.out_tx, env.build_timeout);
+            launch_build(env.ctx, build, &env.bulk.0, env.build_timeout);
             declare_capacity(active, ready, env).await?;
         }
     }
@@ -318,6 +321,8 @@ async fn handle_cancel(
 struct LaunchEnv<'a> {
     ctx: &'a Arc<WorkerCtx>,
     out_tx: &'a mpsc::Sender<WorkerMessage>,
+    /// The sender a build's threads get: its logs and its result.
+    bulk: &'a chunkio::Bulk<WorkerMessage>,
     build_timeout: Option<Duration>,
     /// Assignments received this session, declared with the capacity.
     assignments: AtomicU64,
@@ -340,7 +345,7 @@ fn grant_slots(
         };
         build.slot = Some(slot);
         let build = active.remove(&ready.pop_front().unwrap()).unwrap();
-        launch_build(env.ctx, build, env.out_tx, env.build_timeout);
+        launch_build(env.ctx, build, &env.bulk.0, env.build_timeout);
     }
 }
 
@@ -350,23 +355,25 @@ async fn handle_assignment(
     active: &mut HashMap<String, ActiveBuild>,
     wake: &mpsc::UnboundedSender<Wake>,
     out_tx: &mpsc::Sender<WorkerMessage>,
+    bulk: &chunkio::Bulk<WorkerMessage>,
     ctx: &Arc<WorkerCtx>,
 ) -> Result<Option<String>> {
     // A key we already hold means a hub (likely freshly restarted)
-    // re-dispatched a build we are running or have finished: adopt
-    // the new build_id and deliver the result when there is one,
-    // instead of building again.
-    if ctx.adopt_assignment(&a, out_tx) {
+    // re-dispatched a build we run or have finished: adopt the new
+    // build_id and deliver the result instead of building again.
+    // Resumed has its room first, so that the result cannot pass it.
+    let room = out_tx.reserve().await;
+    let room = room.map_err(|_| err_msg("hub connection lost"))?;
+    if ctx.adopt_assignment(&a, &bulk.0) {
         tracing::info!(id = a.build_id, key = a.dedupe_key, "build resumed");
-        out_tx
-            .send(msg(worker_message::Msg::Resumed(Resumed {
-                build_id: a.build_id.clone(),
-            })))
-            .await?;
+        room.send(msg(worker_message::Msg::Resumed(Resumed {
+            build_id: a.build_id.clone(),
+        })));
         let ctx = ctx.clone();
         tokio::task::spawn_blocking(move || try_deliver(&ctx, &a.dedupe_key));
         return Ok(None);
     }
+    drop(room);
     tracing::info!(id = a.build_id, "build assigned");
     // build ids are never reused; a duplicate is a confused hub
     if let Some(old) = active.remove(&a.build_id) {
@@ -589,10 +596,13 @@ mod tests {
         let ctx = WorkerCtx::for_test(dir.path(), 4, vec![stale])?;
         sweep_orphaned_agent_builds(&ctx, ctx.agents.idle_sockets());
         let (out_tx, mut out_rx) = mpsc::channel(1);
+        let bulk = chunkio::Bulk(out_tx.clone());
         let env = LaunchEnv {
             ctx: &ctx,
             out_tx: &out_tx,
+            bulk: &bulk,
             build_timeout: None,
+            assignments: AtomicU64::default(),
         };
         declare_capacity(&HashMap::new(), &VecDeque::new(), &env).await?;
         let Some(worker_message::Msg::RequestJob(r)) = out_rx.recv().await.unwrap().msg else {
