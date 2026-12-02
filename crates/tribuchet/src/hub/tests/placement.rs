@@ -1,6 +1,7 @@
 use super::*;
 
 mod order;
+mod share;
 mod speed;
 mod used;
 
@@ -60,7 +61,7 @@ fn holding(
     };
     let router = Router::default();
     for (n, weight) in weights.iter().enumerate() {
-        drop(router.register(&n.to_string(), *weight, None, None, None));
+        drop(router.register(&n.to_string(), *weight, None, None, None, Vec::new()));
     }
     let admission = Arc::new(Mutex::new(declared(0, slots + 1, Some(slots))));
     let room = Room::new(admission, caps.clone(), &router, sizes.0, sizes.1);

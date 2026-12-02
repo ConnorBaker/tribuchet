@@ -33,6 +33,8 @@ use crate::proto::{
 use crate::rt;
 use crate::tmpdir;
 
+mod client;
+
 pub fn run(build_json: &Path, socket: &Path) -> Result<()> {
     let build = BuildJson::load(build_json)?;
     let rt = rt::runtime("trib-attach").map_err(err_ctx("creating the tokio runtime"))?;
@@ -90,6 +92,7 @@ async fn run_async(build: BuildJson, socket: PathBuf) -> Result<i32> {
         max_silent_secs: build.max_silent_time,
         can_local,
         attach_id: Vec::new(),
+        client: client::named(build.client),
     };
     // Packed once and resent verbatim on every reconnect attempt.
     // Nix places everything the builder consumes in topTmpDir/build.

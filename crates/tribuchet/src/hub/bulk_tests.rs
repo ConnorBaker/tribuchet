@@ -12,7 +12,7 @@ use crate::proto::{BuildRequest, ChunkFrame, Heartbeat, LogChunk, Need, SystemCa
 #[tokio::test]
 async fn control_passes_a_full_queue_of_chunks() {
     let router = Router::default();
-    let mut inbox = router.register("b", (0, 0), None, None, None);
+    let mut inbox = router.register("b", (0, 0), None, None, None, Vec::new());
     for _ in 0..64 {
         let c = ChunkFrame {
             build_id: "b".into(),
@@ -263,7 +263,7 @@ async fn lose_bulk(bulk: mpsc::Sender<Result<HubMessage, Status>>) {
     let j = job(1, 1);
     let _client = j.replay.subscribe().await;
     let router = Router::default();
-    let in_rx = router.register(&j.id, (0, 0), None, None, None);
+    let in_rx = router.register(&j.id, (0, 0), None, None, None, Vec::new());
     let (out_tx, mut from_hub) = mpsc::channel(64);
     let sess = Arc::new(WorkerSession::new(chunkio::Bulk(bulk)));
     let settled = tokio::spawn(supervise_job(

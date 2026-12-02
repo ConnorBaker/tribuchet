@@ -1,6 +1,6 @@
 //! Buffered per-build event replay for dedupe subscribers.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -79,6 +79,8 @@ struct Sub {
     /// The number of the event its reader takes next.
     next: usize,
     can_local: bool,
+    /// The name its request gave it (BuildRequest.client).
+    owner: Option<Arc<str>>,
     /// Declined (`decide`): the number of the first event after its
     /// decline, and the events of its decline. It is sent the log before
     /// that, then those, and its stream ends.
@@ -263,19 +265,30 @@ impl Replay {
     }
 
     /// A client subscribes, whose own Nix can build the key or not.
+    #[cfg(test)]
     pub(in crate::hub) async fn subscribe_as(
         &self,
         can_local: bool,
     ) -> mpsc::Receiver<Result<AttachEvent, Status>> {
-        (self.join(can_local).await).expect("a build answered before it was listed")
+        self.subscribe_named(can_local, None).await
     }
 
-    /// A client joins the build, whose own Nix can build the key or not,
-    /// unless its answer was decided (`decide`): then None, and the build
-    /// is being unlisted.
+    /// The same of a client named `owner` (BuildRequest.client).
+    pub(in crate::hub) async fn subscribe_named(
+        &self,
+        can_local: bool,
+        owner: Option<Arc<str>>,
+    ) -> mpsc::Receiver<Result<AttachEvent, Status>> {
+        (self.join(can_local, owner).await).expect("a build answered before it was listed")
+    }
+
+    /// A client named `owner` joins the build, whose own Nix can build the
+    /// key or not, unless its answer was decided (`decide`): then None,
+    /// and the build is being unlisted.
     pub(in crate::hub) async fn join(
         &self,
         can_local: bool,
+        owner: Option<Arc<str>>,
     ) -> Option<mpsc::Receiver<Result<AttachEvent, Status>>> {
         let mut inner = self.shared.inner.lock().await;
         if inner.closed {
@@ -294,6 +307,7 @@ impl Replay {
                 tx,
                 next,
                 can_local,
+                owner,
                 declined: None,
             });
             return Some(rx);
@@ -322,6 +336,7 @@ impl Replay {
                 tx,
                 next,
                 can_local,
+                owner,
                 declined: None,
             });
         }
@@ -398,6 +413,15 @@ impl Replay {
     pub(in crate::hub) async fn has_subscribers(&self) -> bool {
         let inner = self.shared.inner.lock().await;
         inner.subs.iter().any(Sub::waits)
+    }
+
+    /// The clients still listening, each name once; those whose request
+    /// named none are one client, None.
+    pub(in crate::hub) async fn owners(&self) -> Vec<Option<Arc<str>>> {
+        let inner = self.shared.inner.lock().await;
+        let open = inner.subs.iter().filter(|s| s.waits());
+        let names: BTreeSet<_> = open.map(|s| s.owner.clone()).collect();
+        names.into_iter().collect()
     }
 }
 
@@ -645,13 +669,27 @@ mod tests {
         let kept = Replay::default();
         let _waiting = kept.subscribe_as(false).await;
         assert_eq!(kept.decide(Vec::new(), true, true).await, (0, 1));
-        assert!(kept.join(true).await.is_some(), "turned away while kept");
+        assert!(kept.join(true, None).await.is_some(), "turned away while kept");
         let decided = Replay::default();
         let _waiting = decided.subscribe_as(false).await;
         assert_eq!(decided.decide(Vec::new(), true, false).await, (0, 1));
         assert!(
-            decided.join(true).await.is_none(),
+            decided.join(true, None).await.is_none(),
             "joined after its answer"
         );
+    }
+
+    /// A build's clients are those still listening, each name once, the
+    /// unnamed as one.
+    #[tokio::test]
+    async fn the_owners_are_the_clients_still_listening() {
+        let replay = Replay::default();
+        let a: Option<Arc<str>> = Some("a".into());
+        let _a = replay.subscribe_named(true, a.clone()).await;
+        let _again = replay.subscribe_named(true, a.clone()).await;
+        let gone = replay.subscribe_named(true, Some("b".into())).await;
+        let _unnamed = replay.subscribe().await;
+        drop(gone);
+        assert_eq!(replay.owners().await, [None, a]);
     }
 }

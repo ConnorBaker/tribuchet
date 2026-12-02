@@ -110,19 +110,21 @@ async fn read_submission(
     }
 }
 
-/// Hash of the whole request but its client's limits and canLocal, plus
-/// the tmp dir pack. prost maps are BTreeMaps, so the encoding is
+/// Hash of the whole request but its client's limits, canLocal and name,
+/// plus the tmp dir pack. prost maps are BTreeMaps, so the encoding is
 /// deterministic.
 pub(super) fn dedupe_key(req: &BuildRequest, tmp_dir_pack: &[u8]) -> String {
     // The build, not its client's limits: a client asking other limits joins
     // the build in flight, which keeps those of the request that dispatched
     // it, as Nix's own path locks do. Zero fields are not encoded, so keys
     // are those from before the limits were sent. canLocal is each client's
-    // (Replay::subscribe_as); unset, it is not encoded either.
+    // (Replay::subscribe_named); unset, it is not encoded either. Nor is who
+    // asked: a client of another name joins the build.
     let req = BuildRequest {
         timeout_secs: 0,
         max_silent_secs: 0,
         can_local: None,
+        client: None,
         ..req.clone()
     };
     let mut h = Sha256::new();
@@ -181,6 +183,7 @@ pub(super) fn log_queued(job: &Job) {
         id = job.id,
         system = job.req.system,
         drv = super::naming::drv_name(&job.req).unwrap_or_default(),
+        owner = job.req.client.as_deref().unwrap_or_default(),
         "queueing build"
     );
 }
@@ -288,6 +291,7 @@ impl AttachSvc {
         }
 
         let paths = producer::claims(&req);
+        let owner: Option<Arc<str>> = req.client.as_deref().map(Arc::from);
         let rx = loop {
             // Registered before the checks so a release in between
             // is not missed.
@@ -306,7 +310,7 @@ impl AttachSvc {
                 .cloned();
             if let Some(replay) = existing {
                 tracing::info!(key, "deduplicating build submission");
-                if let Some(rx) = replay.join(can_local).await {
+                if let Some(rx) = replay.join(can_local, owner.clone()).await {
                     break rx;
                 }
                 // Its answer was decided before this client came: once it
@@ -328,7 +332,7 @@ impl AttachSvc {
                 notified.await;
                 continue;
             };
-            let rx = replay.subscribe_as(can_local).await;
+            let rx = replay.subscribe_named(can_local, owner.clone()).await;
             let path = self.state.used.path(&req);
             let job = Job {
                 id,
@@ -452,6 +456,16 @@ mod tests {
             };
             assert_eq!(a, dedupe_key(&req, b""), "can_local {can_local:?}");
         }
+    }
+
+    /// Who asked is not the build: a client of another name joins it.
+    #[test]
+    fn the_client_is_not_in_the_dedupe_key() {
+        let named = BuildRequest {
+            client: Some("boot/1/2".into()),
+            ..base_request()
+        };
+        assert_eq!(dedupe_key(&base_request(), b""), dedupe_key(&named, b""));
     }
 
     /// A client's limit makes the build one for workers that apply

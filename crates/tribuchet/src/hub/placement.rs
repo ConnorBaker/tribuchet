@@ -13,7 +13,7 @@ mod follows;
 mod order;
 mod speed;
 mod used;
-pub(super) use order::enqueue;
+pub(super) use order::{Priority, enqueue};
 #[cfg(test)]
 pub(super) use speed::BOUND;
 pub(super) use speed::quiet;
@@ -152,11 +152,13 @@ pub(super) fn placed(
 /// Log `job`'s dispatch to `worker`: the session's admission, what the
 /// build is taken to use and from which runs, how many other sessions
 /// that serve it have an idle slot, the worker's factor in `used` and
-/// the build's seconds there, and the worker's size and load with it.
-/// A load of more memory than the worker has is said so: nothing holds
+/// the build's seconds there, the worker's size and load with it, the
+/// least dominant share among its clients (`share`), and its path and
+/// wait (Priority). A load of more memory than the worker has is said so: nothing holds
 /// a build back for it.
-pub(super) fn log_dispatch(job: &Job, worker: &str, d: &Dispatched, used: &Used) {
+pub(super) fn log_dispatch(job: &Job, worker: &str, d: &Dispatched, used: &Used, share: f64) {
     let (id, e) = (&job.id, &d.expected);
+    let p = Priority::of(job, Instant::now());
     let (load_milli, load_mem) = d.load;
     // Sorted and each once, so that one set of features reads one way.
     let mut features: Vec<&str> = job.features.iter().map(String::as_str).collect();
@@ -188,11 +190,38 @@ pub(super) fn log_dispatch(job: &Job, worker: &str, d: &Dispatched, used: &Used)
         load_cores = cores(load_milli),
         memory = d.memory,
         cores = d.cores,
+        share,
+        path = p.path,
+        waited = p.wait,
+        expect_below = p.path,
         "dispatching build"
     );
     if let Some(memory) = d.memory.filter(|m| load_mem > *m) {
         tracing::info!(id, worker, load_mem, memory, "placed over predicted memory");
     }
+}
+
+/// The least dominant share (Dominant Resource Fairness) among
+/// `owners`, a build's clients: the milli-cores the builds the sessions
+/// route hold for a client, over the sessions' cores, registered or else
+/// their max-jobs. Cores are what a build is expected to use here. 0
+/// for no client.
+pub(super) fn share(rooms: &Rooms, owners: &[Option<Arc<str>>]) -> f64 {
+    let rooms = rooms.lock().unwrap();
+    let (mut total, mut held) = (0, vec![0; owners.len()]);
+    for room in rooms.values() {
+        total += u64::from(room.cores) * 1000;
+        for routed in room.router.builds.lock().unwrap().values() {
+            for (owner, held) in owners.iter().zip(&mut held) {
+                if routed.owners.contains(owner) {
+                    *held += routed.weight;
+                }
+            }
+        }
+    }
+    let f = |n: u64| f64::from(u32::try_from(n).unwrap_or(u32::MAX));
+    let least = held.into_iter().min().filter(|_| total > 0);
+    least.map_or(0.0, |least| f(least) / f(total))
 }
 
 /// Every session looks at the queue again.

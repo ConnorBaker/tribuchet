@@ -59,6 +59,9 @@ pub struct BuildJson {
     /// (nix/patches/external-builders-can-build-locally.patch).
     #[serde(default)]
     pub can_build_locally: Option<bool>,
+    /// Who asked for the build, where the Nix that wrote this says.
+    #[serde(default)]
+    pub client: Option<String>,
 }
 
 impl BuildJson {

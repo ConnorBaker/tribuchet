@@ -159,7 +159,7 @@ fn registered(state: &Arc<HubState>, name: &str, cores: Option<u32>, weights: &[
     };
     let router = Router::default();
     for (n, weight) in weights.iter().enumerate() {
-        drop(router.register(&n.to_string(), (*weight, 0), None, None, None));
+        drop(router.register(&n.to_string(), (*weight, 0), None, None, None, Vec::new()));
     }
     let admission = Arc::new(Mutex::new(declared(0, 2, Some(1))));
     let room = Room::new(admission, caps.clone(), &router, cores, None);

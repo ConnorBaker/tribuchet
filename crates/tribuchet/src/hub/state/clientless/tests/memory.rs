@@ -60,7 +60,7 @@ async fn run<'a>(
 ) -> (Listed<'a>, Client) {
     let client = j.replay.subscribe().await;
     let listed = state.list_dispatch(j, seat.id, false);
-    drop(router.register(&j.id, (1000, gib * GIB), None, None, Used::key(&j.req)));
+    drop(router.register(&j.id, (1000, gib * GIB), None, None, Used::key(&j.req), Vec::new()));
     (listed, client)
 }
 

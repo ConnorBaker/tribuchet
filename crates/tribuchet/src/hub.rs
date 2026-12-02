@@ -84,7 +84,7 @@ use crate::proto::DECLINE_EXIT_CODE;
 use link::{Half, Pending, beat, route_bulk};
 use losses::Dispatch;
 use metrics::Metrics;
-use placement::{Room, Used, hand_over, log_dispatch, placed, quiet, wake_all};
+use placement::{Room, Used, hand_over, log_dispatch, placed, quiet, share, wake_all};
 use record::{Dispatched, Of};
 use relay::{Inbox, WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
@@ -206,8 +206,9 @@ struct Router {
 
 /// A build a session routes: its channel, and the milli-cores and
 /// the bytes it was taken to use when the session took it, and when
-/// it is expected to end (its dispatch and expected seconds), and the
-/// key it is known by (Used::key).
+/// it is expected to end (its dispatch and expected seconds), the key
+/// it is known by (Used::key), and the clients it holds them for, those
+/// waiting for it then (placement::share).
 struct Routed {
     inlet: Inlet,
     weight: u64,
@@ -217,12 +218,14 @@ struct Routed {
     quiet: bool,
     ends: Option<Instant>,
     key: Option<String>,
+    owners: Vec<Option<Arc<str>>>,
 }
 
 impl Router {
     /// Route a build taken to use `weight` and `bytes`, expected to run
-    /// `secs` from now, known by `key`: the session's take of it ends.
-    /// `cores`: the worker's, unless it held the build before.
+    /// `secs` from now, known by `key`, held for `owners`: the session's
+    /// take of it ends. `cores`: the worker's, unless it held the build
+    /// before.
     fn register(
         &self,
         build_id: &str,
@@ -230,6 +233,7 @@ impl Router {
         cores: Option<u32>,
         secs: Option<f64>,
         key: Option<String>,
+        owners: Vec<Option<Arc<str>>>,
     ) -> Inbox {
         let (ctl_tx, ctl) = mpsc::unbounded_channel();
         let (bulk_tx, bulk) = mpsc::channel(64);
@@ -245,6 +249,7 @@ impl Router {
             quiet,
             ends,
             key,
+            owners,
         };
         builds.insert(build_id.to_string(), routed);
         self.taking.lock().unwrap().take();
@@ -612,6 +617,8 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             }
         };
         let (expected, k) = (state.used.expected(&job.req), Used::key(&job.req));
+        // Read before this build is routed: its own hold is not in it.
+        let owners = job.replay.owners().await;
         // The worker's size is the one it registered; `cores` stays the
         // one this build's quiet is judged by.
         let (idle_elsewhere, load, memory, size) =
@@ -630,7 +637,8 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             cores: size,
         };
         let (of, worker) = (Of::new(&job), &register.worker_name);
-        log_dispatch(&job, worker, &dispatched, &state.used);
+        let share = share(&state.rooms, &owners);
+        log_dispatch(&job, worker, &dispatched, &state.used, share);
         state.record.dispatch(&job.req, &of, worker, &dispatched);
         // Tell the attach client where its build runs.
         let told = attach_event::Event::Dispatched(register.worker_name.clone());
@@ -641,7 +649,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             .observe_queue(&job.req.system, job.queued_at.elapsed());
         state.ran(&register.worker_name, &job);
         let taken = (expected.milli, expected.bytes);
-        let in_rx = router.register(&job.id, taken, cores, expected.secs, k);
+        let in_rx = router.register(&job.id, taken, cores, expected.secs, k, owners);
         wake_all(&state.rooms);
         let resident = state.dispatched(worker_id, &job);
         let supervise = supervise_job(

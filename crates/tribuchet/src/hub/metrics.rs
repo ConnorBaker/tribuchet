@@ -15,6 +15,7 @@ use super::state::HubState;
 use crate::errors::{Result, err_ctx};
 use crate::proto::BuildUsage;
 
+mod dependants;
 mod histogram;
 #[cfg(test)]
 mod without_slots_tests;
@@ -280,6 +281,7 @@ async fn render(state: &HubState) -> String {
     ] {
         metric(&mut out, name, kind, help, value);
     }
+    dependants::render(&mut out, state);
 
     let mut queued: BTreeMap<String, u64> = BTreeMap::new();
     for j in state.queue.lock().await.iter() {
