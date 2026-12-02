@@ -5,10 +5,8 @@ use std::time::Instant as Now;
 use super::*;
 use crate::hub::placement::Room;
 use crate::hub::{Admission, Router};
-use crate::proto::{BuildRequest, attach_event};
+use crate::proto::BuildRequest;
 use Queued::{Clientless, Held, Waiting};
-
-use super::super::SUB_CHANNEL_SLACK;
 
 #[path = "tests/memory.rs"]
 mod memory;
@@ -255,40 +253,31 @@ async fn a_resume_keeps_the_run_and_the_absence() {
 }
 
 /// The decider never holds the hub's queue while it waits on a queued
-/// build's replay: a client that stopped reading holds that replay's
-/// lock for SUB_STALL in publish, and take_job, requeue and submit all
-/// need the queue, which must not wait the 60 s with it.
+/// build's replay: one whose log is busy (a publish or a reader holds
+/// its lock), and take_job, requeue and submit all need the queue,
+/// which must not wait with it.
 #[tokio::test(start_paused = true)]
 async fn the_decider_never_holds_the_queue_across_a_replay_wait() {
     let state = Arc::new(HubState::for_test(Duration::ZERO));
     let replay = Arc::new(Replay::default());
-    // A client that never reads: its channel is full after SUB_CHANNEL_SLACK.
-    let _client = replay.subscribe().await;
-    for _ in 0..SUB_CHANNEL_SLACK {
-        replay
-            .publish(attach_event::Event::Log(b"x".to_vec()))
-            .await;
-    }
     state.queue.lock().await.push_back(job(0, replay.clone()));
-    // The next event waits SUB_STALL for it, holding the replay's lock.
-    let publisher = replay.clone();
-    let note = attach_event::Event::Log(b"note".to_vec());
-    let publishing = tokio::spawn(async move { publisher.publish(note).await });
-    for _ in 0..3 {
-        tokio::task::yield_now().await;
-    }
+    // Its log busy, as cef's replay/hold.rs:55: publish waits for no
+    // client (replay.rs publish), so no client can hold the lock.
+    let held = replay.busy().await;
     let busy = tokio::time::timeout(Duration::ZERO, replay.has_subscribers()).await;
-    assert!(busy.is_err(), "publish holds the replay's lock");
+    assert!(busy.is_err(), "the replay's lock is held");
     let decider = state.clone();
     let deciding = tokio::spawn(async move { decider.waiting_queued().await.0.len() });
     for _ in 0..3 {
         tokio::task::yield_now().await;
     }
     let t0 = Instant::now();
-    drop(state.queue.lock().await);
+    // Bounded as the stalled publish it replaces was: SUB_STALL, 1 min
+    // (replay.rs:27); a decider holding the queue makes this wait that.
+    let queue = tokio::time::timeout(Duration::from_mins(1), state.queue.lock()).await;
     let waited = t0.elapsed();
-    publishing.await.unwrap();
-    // The stalled client was dropped: the build no longer waits.
+    drop((queue, held));
+    // The build has no client: it does not wait.
     assert_eq!(deciding.await.unwrap(), 0, "the decider ended");
     assert!(
         waited < Duration::from_secs(1),

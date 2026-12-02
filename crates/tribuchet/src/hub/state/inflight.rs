@@ -64,22 +64,21 @@ mod tests {
 
     use super::*;
     use crate::hub::state::tests::queued;
-    use crate::hub::state::{HubState, SUB_CHANNEL_SLACK};
-    use crate::proto::attach_event;
+    use crate::hub::state::HubState;
 
     /// The sweep tells the clients of a build nothing will serve, and
-    /// waits there for a client that does not read. The build is out of
-    /// the queue by then, so no worker takes it: nothing may join it.
+    /// waits there for the build's busy log. The build is out of the
+    /// queue by then, so no worker takes it: nothing may join it.
     #[tokio::test(start_paused = true)]
     async fn a_build_being_failed_as_unservable_is_joined_by_no_later_submission() {
         let state = Arc::new(HubState::for_test(Duration::ZERO));
         let replay = Arc::new(Replay::default());
-        // A client that does not read, its channel full.
         let _client = replay.subscribe().await;
-        for _ in 0..SUB_CHANNEL_SLACK {
-            replay.publish(attach_event::Event::Log(Vec::new())).await;
-        }
-        // Two builds for the sweep: the first one's client stalls it.
+        // Its log busy, as cef's replay/hold.rs:55: publish waits for no
+        // client (replay.rs publish), so no client can stall the sweep.
+        let replay2 = replay.clone();
+        let _busy = replay2.busy().await;
+        // Two builds for the sweep: the first one's busy log stalls it.
         for (key, replay) in [("k1", replay), ("k2", Arc::default())] {
             let mut job = queued("x86_64-linux", replay);
             job.key = key.into();
@@ -92,8 +91,9 @@ mod tests {
             async move { state.fail_unservable().await }
         });
         // The paused clock moves only once every task waits: the sweep
-        // has then decided and waits for the client.
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        // has then decided and waits for the log. 100 ms = cef's bound
+        // on the pass (replay/hold.rs:57).
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
             !sweep.is_finished(),
             "the sweep does not wait for the client"

@@ -297,6 +297,13 @@ impl Replay {
         inner.delivery = Some(Arc::new(delivery));
     }
 
+    /// Hold the log busy, as a publish or a reader does, until the guard
+    /// drops (cef's tests lock the log itself: replay/hold.rs:25, :55).
+    #[cfg(test)]
+    pub(in crate::hub) async fn busy(&self) -> impl Sized + '_ {
+        self.shared.inner.lock().await
+    }
+
     #[cfg(test)]
     pub(in crate::hub) async fn subscribe(&self) -> mpsc::Receiver<Result<AttachEvent, Status>> {
         self.subscribe_as(true).await
