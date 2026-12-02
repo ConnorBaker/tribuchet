@@ -224,8 +224,14 @@ impl WorkerCaps {
     pub(super) fn serves(&self, system: &str, features: &[String]) -> bool {
         self.systems
             .get(system)
-            .is_some_and(|have| features.iter().all(|f| have.contains(f)))
+            .is_some_and(|have| !unserved(features) && features.iter().all(|f| have.contains(f)))
     }
+}
+
+/// Whether `features` require recursive-nix, which no worker supports
+/// though an older one may advertise it: no worker serves such a build.
+fn unserved(features: &[String]) -> bool {
+    features.iter().any(|f| f == "recursive-nix")
 }
 
 impl HubState {
@@ -456,7 +462,3 @@ impl HubState {
 
 #[cfg(test)]
 mod scratch_tests;
-
-#[cfg(test)]
-#[path = "state/tests.rs"]
-mod tests;

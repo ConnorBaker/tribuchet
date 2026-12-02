@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "tests/unserved.rs"]
+mod unserved;
+
 impl HubState {
     pub(in crate::hub) fn for_test(worker_grace: Duration) -> Self {
         let dir = tempfile::tempdir().unwrap();
