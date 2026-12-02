@@ -86,8 +86,9 @@ pub(crate) const WORKER_SILENCE_TIMEOUT: Duration = chunkio::SILENCE_TIMEOUT;
 /// A job is requeued at most this many times, not counting a session
 /// that died before the job's assignment was sent.
 const MAX_JOB_ATTEMPTS: u32 = 3;
-/// A session lost before the worker said a run of the job started says
-/// nothing about the build: such losses are counted apart, to this cap.
+/// A session lost before the worker said a run of the job started, while
+/// it resumed a run, or while a run's result was delivered says nothing
+/// about the build: such losses are counted apart, to this cap.
 const MAX_TRANSPORT_LOSSES: u32 = 12;
 
 /// `testlog` for a test outside `hub`: the first line containing
@@ -664,30 +665,58 @@ impl Loss {
     }
 }
 
-/// The count a lost dispatch of `job` goes to, and that count's cap.
-fn loss_count(job: &mut Job, session_dead: bool, started: bool) -> (&mut u32, u32) {
-    if session_dead && !started {
-        (&mut job.transport_losses, MAX_TRANSPORT_LOSSES)
+/// Count a lost dispatch of `job`, in `transport` or against the attempt
+/// cap; past that count's cap, why the build is given up.
+fn count(job: &mut Job, transport: bool) -> Result<(), String> {
+    let (n, cap, how) = if transport {
+        (
+            &mut job.transport_losses,
+            MAX_TRANSPORT_LOSSES,
+            "in transport",
+        )
     } else {
-        (&mut job.attempts, MAX_JOB_ATTEMPTS)
+        (&mut job.attempts, MAX_JOB_ATTEMPTS, "without a resume")
+    };
+    *n += 1;
+    if *n <= cap {
+        return Ok(());
     }
+    Err(format!("build lost {n} times {how}"))
 }
 
-/// Hand a build lost more than MAX_TRANSPORT_LOSSES times before any run
-/// of it started back to its clients' Nix, as one no worker serves is:
-/// nothing says the build is at fault.
-async fn decline(job: &Job) {
-    let why = format!(
-        "tribuchet: {} worker sessions ended before the build started; declining it\n",
-        job.transport_losses + 1
-    );
+/// Give up a build lost too often, or one the hub cannot carry: neither
+/// is the build's own outcome, so its clients' Nix builds it. One with
+/// network is not declined, which would build it in the client host's
+/// network: it fails with `why`.
+async fn give_up(state: &HubState, job: &Job, why: String) {
+    if job.req.fixed_output {
+        tracing::warn!(id = job.id, "build failed: {why}");
+        Metrics::inc(&state.metrics.failed);
+        job.replay.publish(attach_event::Event::Error(why)).await;
+    } else {
+        decline(state, job, &why).await;
+    }
+    state.finish(job).await;
+}
+
+/// Hand a build back to its clients' Nix for `why`, as one no worker
+/// serves is: a lost run, or the hub's own failure, is no outcome of the
+/// build. Their output transfers are dropped first.
+async fn decline(state: &HubState, job: &Job, why: &str) {
+    tracing::warn!(id = job.id, "build declined: {why}");
+    Metrics::inc(&state.metrics.declined);
+    for path in job.req.outputs.values() {
+        let restart = attach_event::Event::OutputRestart(path.clone());
+        job.replay.publish(restart).await;
+    }
+    let why = format!("tribuchet: {why}; declining it\n");
     let log = attach_event::Event::Log(why.into_bytes());
     job.replay.publish(log).await;
     let exit = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
     job.replay.publish(exit).await;
 }
 
-/// Run one dispatched job and settle it: finish, requeue or fail.
+/// Run one dispatched job and settle it: finish, requeue, decline or fail.
 /// `worker` is the session's id and worker name.
 async fn supervise_job(
     state: Arc<HubState>,
@@ -743,52 +772,52 @@ async fn supervise_job(
     let err = chain(&err);
     // Neither a dead session nor a lost result (a transport loss) is a
     // build verdict: requeue so this worker (by dedupe key) or another
-    // one picks it up. A live session's error is the hub's own: one
-    // before the send, the hub failing to prepare the assignment (an
-    // input it lacks, or its daemon refused), is never the worker's
-    // loss, and fails the build at once. Either half of the session
-    // failing is its death, as is a worker that takes nothing sent to it.
+    // one picks it up, until a count's cap gives it up. A live session's
+    // error is the hub's own: one before the send, the hub failing to
+    // prepare the assignment (an input it lacks, or its daemon refused),
+    // is never the worker's loss, and gives the build up at once. Either
+    // half of the session failing is its death, as is a worker that takes
+    // nothing sent to it.
     let dead = silent || router.is_closed() || out_tx.is_closed() || bulk.is_closed();
     let session_dead = gone || dead;
     // A session that died before the assignment was sent lost nothing
     // its worker ever had: that requeue is not counted.
     let counted = dispatched || !dead;
-    let (count, cap) = loss_count(&mut job, session_dead, started);
-    if !counted || (session_dead && *count < cap) {
-        *count += u32::from(counted);
-        tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
-        Metrics::inc(&state.metrics.requeued);
-        // A worker restart drops the session but not the build: keep
-        // it for that worker until it re-registers, or the grace ends,
-        // instead of running it a second time elsewhere.
-        let (session, worker) = worker;
-        job.loss = (dead && dispatched).then(|| Loss {
-            worker,
-            session,
-            until: tokio::time::Instant::now().into_std() + state.worker_grace,
-        });
-        state.requeue(job).await;
-    } else if session_dead && !started {
-        tracing::warn!(id = job.id, "build declined: {err}");
-        Metrics::inc(&state.metrics.declined);
-        decline(&job).await;
-        state.finish(&job).await;
+    let lost = if counted && session_dead {
+        count(&mut job, !started)
     } else {
-        tracing::warn!(id = job.id, "build failed: {err}");
-        Metrics::inc(&state.metrics.failed);
-        // The session is still up and may hold a half-staged or
-        // running build for this id. Cancel frees that slot.
-        let _ = send(
-            &out_tx,
-            hub_message::Msg::Cancel(CancelBuild {
-                build_id: job.id.clone(),
-                dedupe_key: job.key.clone(),
-            }),
-        )
-        .await;
-        job.replay.publish(attach_event::Event::Error(err)).await;
-        state.finish(&job).await;
-    }
+        Ok(())
+    };
+    let why = match lost {
+        Ok(()) if !counted || session_dead => {
+            tracing::warn!(id = job.id, "dispatch lost, requeueing build: {err}");
+            Metrics::inc(&state.metrics.requeued);
+            // A worker restart drops the session but not the build: keep
+            // it for that worker until it re-registers, or the grace ends,
+            // instead of running it a second time elsewhere.
+            let (session, worker) = worker;
+            job.loss = (dead && dispatched).then(|| Loss {
+                worker,
+                session,
+                until: tokio::time::Instant::now().into_std() + state.worker_grace,
+            });
+            state.requeue(job).await;
+            return;
+        }
+        Ok(()) => err,
+        Err(why) => why,
+    };
+    // The session may still be up and hold a half-staged or running
+    // build for this id. Cancel frees that slot.
+    let _ = send(
+        &out_tx,
+        hub_message::Msg::Cancel(CancelBuild {
+            build_id: job.id.clone(),
+            dedupe_key: job.key.clone(),
+        }),
+    )
+    .await;
+    give_up(&state, &job, why).await;
 }
 
 #[cfg(test)]

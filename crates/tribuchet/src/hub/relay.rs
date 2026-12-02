@@ -91,7 +91,9 @@ pub(super) async fn send(
 
 /// Drive one dispatched build to its verdict. A failed build is not an
 /// `Err`; a delivered one gives what its worker measured of it.
-/// `started` is set once the worker says a run of the build exists.
+/// `started` is set while a run the worker started for this dispatch
+/// has no result: losing the session then may say something about the
+/// build. A resumed run, or one whose result is delivered, says nothing.
 #[allow(clippy::too_many_lines)]
 pub(super) async fn run_job(
     state: &HubState,
@@ -170,10 +172,10 @@ pub(super) async fn run_job(
         match m {
             // The worker already holds this build (it survived a hub
             // restart). Its result arrives like any other. It ran under
-            // a load this dispatch did not see.
+            // a load this dispatch did not see, and may go on whatever
+            // happens to this session.
             worker_message::Msg::Resumed(_) => {
                 tracing::info!(id = job.id, "worker resumed an in-flight build");
-                *started = true;
                 quiet = false;
                 staging.summarize();
             }
@@ -200,6 +202,8 @@ pub(super) async fn run_job(
                     publish_worker_failure(state, out_tx, job, &res).await?;
                     return Ok(None);
                 }
+                // The run succeeded: a loss from here on is its delivery's.
+                *started = false;
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 let extras = parse_extras(res.extras)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;
