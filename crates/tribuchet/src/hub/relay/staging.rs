@@ -47,7 +47,7 @@ pub(in crate::hub) struct WorkerSession {
     /// The name the hub knows the worker by, for log lines.
     pub(in crate::hub) worker: String,
     /// The session's channel for chunk frames and tmp dirs.
-    pub(super) bulk: chunkio::Bulk<Result<HubMessage, Status>>,
+    pub(in crate::hub) bulk: chunkio::Bulk<Result<HubMessage, Status>>,
 }
 
 impl WorkerSession {

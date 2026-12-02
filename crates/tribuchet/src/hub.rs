@@ -497,7 +497,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
         register.worker_name.clone(),
         out_tx.clone(),
     ));
-    let mut bulk = tokio::spawn(route_bulk(bulk_rx, router.clone()));
+    let mut bulk = tokio::spawn(route_bulk(bulk_rx, router.clone(), bulk_tx.clone()));
     let mut sess = WorkerSession::new(chunkio::Bulk(bulk_tx));
     sess.worker.clone_from(&register.worker_name);
     let sess = Arc::new(sess);
@@ -626,6 +626,7 @@ async fn supervise_job(
 ) {
     let _running = state.metrics.running(&job.req.system);
     let mut dispatched = false;
+    let bulk = sess.bulk.0.clone();
     let res = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched).await;
     router.unregister(&job.id);
     if !dispatched {
@@ -647,8 +648,8 @@ async fn supervise_job(
     // up. A live session's error is the hub's own: one before the send,
     // the hub failing to prepare the assignment (an input it lacks, or
     // its daemon refused), is never the worker's loss, and fails the
-    // build at once.
-    let session_dead = router.is_closed() || out_tx.is_closed();
+    // build at once. Either half of the session failing is its death.
+    let session_dead = router.is_closed() || out_tx.is_closed() || bulk.is_closed();
     // A session that died before the assignment was sent lost nothing
     // its worker ever had: that requeue is not counted.
     let counted = dispatched || !session_dead;
