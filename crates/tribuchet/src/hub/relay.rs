@@ -207,6 +207,12 @@ pub(super) async fn run_job(
                         .record
                         .result(&state.used, req, res.exit_code, u, of, on);
                 }
+                if res.handoff_expired {
+                    dispatch.expired = true;
+                    state.shadow.abort("handoff expired", res.run.as_ref());
+                    ack_result(out_tx, job).await;
+                    return Err(Error::HandoffExpired);
+                }
                 if !state.outcome_in(&job.id) {
                     // Given up before its result came: no longer ours. No
                     // client is owed a verdict and none is acknowledged;

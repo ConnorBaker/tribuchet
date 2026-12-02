@@ -93,6 +93,8 @@ struct Sub {
     tx: EventTx,
     /// The number of the event its reader takes next.
     next: usize,
+    /// The number of the first event published after it joined.
+    joined: usize,
     can_local: bool,
     /// The name its request gave it (BuildRequest.client).
     owner: Option<Arc<str>>,
@@ -141,6 +143,8 @@ struct ReplayInner {
     restarted: Vec<String>,
     /// Its answer was decided (`decide`): no client joins.
     closed: bool,
+    /// The number of the latest fresh RelayReady.
+    last_fresh: Option<usize>,
 }
 
 /// What a reader does next.
@@ -222,13 +226,26 @@ impl ReplayInner {
             sub.next = start;
             return Next::Missed(restarts);
         }
-        match self.events.get(sub.next - self.base) {
-            Some(ev) => {
-                sub.next += 1;
-                Next::Send(ev.clone())
+        loop {
+            let i = sub.next;
+            let Some(ev) = self.events.get(i - self.base) else {
+                return if self.ended.is_some() || dropped {
+                    Next::End
+                } else {
+                    Next::Wait
+                };
+            };
+            sub.next += 1;
+            // Published before it joined (a producer's attach
+            // reconnecting): none of a run a fresh start replaced. The
+            // latest fresh start's and each resume after go as published:
+            // attach keeps a listener it holds.
+            let replaced = matches!(ev.event, Some(attach_event::Event::RelayReady(_)))
+                && i < sub.joined
+                && self.last_fresh.is_some_and(|f| i < f);
+            if !replaced {
+                return Next::Send(ev.clone());
             }
-            None if self.ended.is_some() || dropped => Next::End,
-            None => Next::Wait,
         }
     }
 
@@ -263,6 +280,9 @@ impl Replay {
             inner.fresh = inner.base + inner.events.len() + 1;
         }
         inner.bytes += sz;
+        if matches!(&ev.event, Some(attach_event::Event::RelayReady(r)) if r.fresh) {
+            inner.last_fresh = Some(inner.base + inner.events.len());
+        }
         inner.events.push_back(ev);
         drop(inner);
         self.shared.grew.notify_waiters();
@@ -324,11 +344,12 @@ impl Replay {
             let _ = tx.try_send(Ok(AttachEvent {
                 event: Some(attach_event::Event::Log(TRUNCATED.into())),
             }));
-            let next = inner.start();
+            let (next, joined) = (inner.start(), inner.base + inner.events.len());
             tokio::spawn(read(self.shared.clone(), tx.clone(), late));
             inner.subs.push(Sub {
                 tx,
                 next,
+                joined,
                 can_local,
                 owner,
                 client: client.id,
@@ -339,8 +360,15 @@ impl Replay {
         // Enough capacity for the whole backlog plus live slack (and
         // one error slot), so the snapshot below cannot drop events.
         let (tx, rx) = mpsc::channel(inner.events.len() + SUB_CHANNEL_SLACK);
-        for ev in &inner.events {
-            let _ = tx.try_send(Ok(ev.clone()));
+        for (i, ev) in inner.events.iter().enumerate() {
+            // A producer's attach reconnecting: none of a run a fresh
+            // start replaced. The latest fresh start's and each resume
+            // after go as published: attach keeps a listener it holds.
+            let replaced = matches!(ev.event, Some(attach_event::Event::RelayReady(_)))
+                && inner.last_fresh.is_some_and(|f| i < f);
+            if !replaced {
+                let _ = tx.try_send(Ok(ev.clone()));
+            }
         }
         if inner.ended.is_some() {
             // Finished without a verdict in the backlog (e.g. the job
@@ -359,6 +387,7 @@ impl Replay {
             inner.subs.push(Sub {
                 tx,
                 next,
+                joined: next,
                 can_local,
                 owner,
                 client: client.id,
@@ -495,6 +524,7 @@ mod tests {
     use tonic::Code;
 
     use super::*;
+    use crate::proto::RelayReady;
 
     type Rx = mpsc::Receiver<Result<AttachEvent, Status>>;
 
@@ -758,5 +788,38 @@ mod tests {
                 "never told, others {others}"
             );
         }
+    }
+
+    /// A producer's attach that joins again (reconnecting) is told only
+    /// the latest fresh start's RelayReady and each resume's after it:
+    /// none of a run a fresh start replaced. Other events go as published.
+    #[tokio::test]
+    async fn a_rejoining_client_gets_no_relay_ready_of_a_replaced_run() {
+        let ready = |t: u8, fresh| {
+            let handoff_token = vec![t; 16];
+            attach_event::Event::RelayReady(RelayReady {
+                handoff_token,
+                fresh,
+            })
+        };
+        let replay = Replay::default();
+        let published = [
+            ready(1, true),
+            ready(2, false),
+            attach_event::Event::Log(b"x".to_vec()),
+            ready(3, true),
+            ready(4, false),
+        ];
+        for ev in published.clone() {
+            replay.publish(ev).await;
+        }
+        let joined = replay.join(true, None, Client::untracked).await;
+        let (mut rx, _) = joined.expect("turned away");
+        let mut told = Vec::new();
+        while let Ok(Ok(ev)) = rx.try_recv() {
+            told.extend(ev.event);
+        }
+        let want = published[2..].to_vec();
+        assert_eq!(told, want, "a rejoining client's backlog");
     }
 }

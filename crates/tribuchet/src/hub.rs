@@ -832,8 +832,9 @@ async fn supervise_job(
     // No finished result under the build's id: its run had an outcome,
     // which the farm lost, as a dead session would. A worker that no
     // longer lists a build it resumed lost it as much as one whose
-    // session died, though the session lives on.
-    let gone = matches!(err, Error::ResultGone | Error::Unlisted);
+    // session died, though the session lives on; so did one whose
+    // producer's listener reached no attach.
+    let gone = matches!(err, Error::ResultGone | Error::Unlisted | Error::HandoffExpired);
     let silent = matches!(err, Error::Silent);
     if matches!(err, Error::Relayed) {
         // A fresh run of a relayed producer: stopped before it staged.
