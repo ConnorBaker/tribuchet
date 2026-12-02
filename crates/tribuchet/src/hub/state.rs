@@ -120,6 +120,8 @@ pub(super) struct HubState {
     pub(super) used: Used,
     pub(super) record: Record,
     pub(super) next_worker_id: atomic::AtomicU64,
+    /// worker id -> its declared build timeout; None: it sets no limit
+    pub(super) build_timeouts: StdMutex<HashMap<u64, Option<Duration>>>,
     /// How long a build waits for a platform expected back (hub
     /// restart, worker reconnect). Never-seen platforms decline at once.
     pub(super) worker_grace: Duration,
@@ -245,6 +247,7 @@ impl HubState {
             used: Used::default(),
             record: Record::default(),
             next_worker_id: atomic::AtomicU64::default(),
+            build_timeouts: StdMutex::default(),
             worker_grace,
             started_at: tokio::time::Instant::now().into_std(),
             departed: StdMutex::default(),

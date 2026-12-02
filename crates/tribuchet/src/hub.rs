@@ -69,6 +69,8 @@ pub use serve::run;
 mod admin;
 pub use admin::decommission;
 mod known;
+#[cfg(test)]
+mod build_timeout_tests;
 
 use crate::errors::{Error, Result, chain};
 use crate::proto::DECLINE_EXIT_CODE;
@@ -171,6 +173,7 @@ impl Drop for CapsGuard {
         self.state.held.lock().unwrap().remove(&self.id);
         self.state.frozen_by.lock().unwrap().remove(&self.id);
         self.state.listed.lock().unwrap().remove(&self.id);
+        self.state.build_timeouts.lock().unwrap().remove(&self.id);
         self.state.regen_nix_config();
     }
 }
@@ -519,6 +522,12 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
     // with these keys go to it regardless of capacity (their slots are
     // already occupied by them).
     let worker_id = caps_guard.id;
+    let limit = register.build_timeout_secs.map(Duration::from_secs);
+    state
+        .build_timeouts
+        .lock()
+        .unwrap()
+        .insert(worker_id, limit);
     state
         .held
         .lock()
