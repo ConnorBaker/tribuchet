@@ -595,7 +595,9 @@ slot, or kept from it, only for its builds with no client (gone 14 s;
 leader, keeps a build with a client frozen (gone 14 s). None that a
 worker holds from
 before a hub restart and no dispatch claims is given up: it runs to
-completion.
+completion. One whose result has come holds no slot and is weighed no
+more; a result that comes after its build was given up gets no
+verdict, and only a failure is acknowledged, so its worker drops it.
 
 ## Known limitations (MVP)
 
