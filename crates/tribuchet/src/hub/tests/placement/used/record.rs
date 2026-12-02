@@ -144,8 +144,8 @@ async fn the_dispatch_line_says_what_the_build_and_its_worker_hold() {
     assert!(line.contains(" expect_secs=1.0 "), "{line}");
 }
 
-/// A worker that registered no cores is logged and recorded without
-/// them, and the memory it registered is in the line and the row.
+/// A worker that registered 0 cores is logged and recorded as one, and
+/// the memory it registered is in the line and the row.
 #[tokio::test(start_paused = true)]
 async fn a_dispatch_names_the_cores_and_the_memory_its_worker_registered() {
     let dir = tempfile::tempdir().unwrap();
@@ -157,11 +157,11 @@ async fn a_dispatch_names_the_cores_and_the_memory_its_worker_registered() {
     drop(state.record.close().unwrap().await);
     let line = testlog::line("dispatching build");
     assert!(line.contains(" memory=536870912"), "{line}");
-    assert!(!line.contains(" cores="), "{line}");
+    assert!(line.contains(" cores=1"), "{line}");
     let memory = values(&path, "SELECT memory FROM dispatch");
     assert_eq!(memory, [Value::Integer(1 << 29)]);
     let cores = values(&path, "SELECT cores FROM dispatch");
-    assert_eq!(cores, [Value::Null]);
+    assert_eq!(cores, [Value::Integer(1)]);
 }
 
 /// A worker whose load with the build is more memory than it registered

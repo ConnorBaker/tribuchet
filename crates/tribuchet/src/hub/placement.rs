@@ -52,9 +52,11 @@ pub(super) struct Room {
     caps: WorkerCaps,
     /// Holds the builds the session runs or is being sent.
     router: Router,
-    /// What its worker registered, where that is a number of cores.
-    cores: Option<u32>,
-    /// And where that is a number of bytes its builds may use.
+    /// The cores its worker registered, else its max_jobs (a worker
+    /// predating the field), at least one.
+    cores: u32,
+    /// What its worker registered, where that is a number of bytes its
+    /// builds may use.
     memory: Option<u64>,
     /// Its hand-over waits on a client: it takes nothing meanwhile.
     handing: AtomicBool,
@@ -77,11 +79,12 @@ impl Room {
         cores: Option<u32>,
         memory: Option<u64>,
     ) -> Self {
+        let cores = cores.unwrap_or(caps.max_jobs).max(1);
         Self {
             admission,
             caps,
             router: router.clone(),
-            cores: cores.filter(|c| *c > 0),
+            cores,
             memory: memory.filter(|m| *m > 0),
             handing: AtomicBool::new(false),
             wake: Notify::new(),
@@ -133,7 +136,7 @@ pub(super) fn placed(
         milli.fold(e.milli, u64::saturating_add),
         bytes.fold(e.bytes, u64::saturating_add),
     );
-    (elsewhere, load, room.memory, room.cores)
+    (elsewhere, load, room.memory, Some(room.cores))
 }
 
 /// Log `job`'s dispatch to `worker`: the session's admission, what the
@@ -233,10 +236,9 @@ fn finish(unit: f64, speed: f64, (load, size): (u64, u64)) -> f64 {
 /// One session's look at the queue. A session whose slots are all busy
 /// leaves a build to one with an idle slot, and one with an idle slot
 /// to one where it would finish sooner or whose builds weigh less per
-/// core, or less on its memory if that is the more (`keeps`), where
-/// all with an idle slot registered their cores (and, for memory, their
-/// memory). One whose worker does not tell its idle slots keeps what it
-/// finds.
+/// core, or less on its memory if that is the more (`keeps`), memory
+/// where all with an idle slot registered theirs. One whose worker does
+/// not tell its idle slots keeps what it finds.
 pub(super) struct Scan<'a> {
     /// Keys the asking session holds: those builds are its own.
     own: Option<&'a HashSet<String>>,
@@ -300,14 +302,12 @@ impl<'a> Scan<'a> {
         let more = self.used.expect(&job.req);
         let bytes = self.used.peak(&job.req);
         let free = |s: &Seat| s.idle > 0 && s.room.caps.serves(&job.req.system, &job.features);
-        let known = |s: &Seat| !free(s) || s.room.cores.is_some();
-        let weigh = self.seats.iter().all(known);
         let sized = |s: &Seat| !free(s) || s.room.memory.is_some();
         let by_memory = self.seats.iter().all(sized);
         // With the build: milli-cores on those of its cores, or its
         // bytes on its memory where they are the larger part of it.
-        let full = |s: &Seat, cores: u32| {
-            let on_cores = (s.builds + more, u64::from(cores) * 1000);
+        let full = |s: &Seat| {
+            let on_cores = (s.builds + more, u64::from(s.room.cores) * 1000);
             let memory = s.room.memory.filter(|_| by_memory);
             let on_memory = memory.map(|m| (s.bytes.saturating_add(bytes), m));
             let larger = |m| cmp::max_by(on_cores, m, |a, b| fuller(*a, *b));
@@ -317,7 +317,7 @@ impl<'a> Scan<'a> {
         // factor: the order is then by where it would finish first.
         let timed = |s: &Seat| !free(s) || s.speed.is_some();
         let unit = self.used.secs(&job.req);
-        let unit = unit.filter(|_| weigh && self.seats.iter().all(timed));
+        let unit = unit.filter(|_| self.seats.iter().all(timed));
         let factor = |s: &Seat| s.speed.filter(|_| free(s));
         let slowest = self.seats.iter().filter_map(factor);
         let slowest = slowest.fold(f64::INFINITY, f64::min);
@@ -325,22 +325,19 @@ impl<'a> Scan<'a> {
         // its cores or its memory, not on a worker faster than the
         // slowest tier.
         let avoid = |speed: f64, (load, size): (u64, u64)| (load > size, speed > slowest * TIER);
-        let order = |a: &Seat, b: &Seat| match (a.room.cores, b.room.cores) {
-            (Some(a_cores), Some(b_cores)) if weigh => {
-                let (a_full, b_full) = (full(a, a_cores), full(b, b_cores));
-                match (unit, a.speed, b.speed) {
-                    (Some(unit), Some(a_speed), Some(b_speed)) if unit < SHORT => {
-                        let a_avoid = avoid(a_speed, a_full);
-                        let b_avoid = avoid(b_speed, b_full);
-                        a_avoid.cmp(&b_avoid).then(fuller(a_full, b_full))
-                    }
-                    (Some(unit), Some(a_speed), Some(b_speed)) => {
-                        finish(unit, a_speed, a_full).total_cmp(&finish(unit, b_speed, b_full))
-                    }
-                    _ => fuller(a_full, b_full),
+        let order = |a: &Seat, b: &Seat| {
+            let (a_full, b_full) = (full(a), full(b));
+            match (unit, a.speed, b.speed) {
+                (Some(unit), Some(a_speed), Some(b_speed)) if unit < SHORT => {
+                    let a_avoid = avoid(a_speed, a_full);
+                    let b_avoid = avoid(b_speed, b_full);
+                    a_avoid.cmp(&b_avoid).then(fuller(a_full, b_full))
                 }
+                (Some(unit), Some(a_speed), Some(b_speed)) => {
+                    finish(unit, a_speed, a_full).total_cmp(&finish(unit, b_speed, b_full))
+                }
+                _ => fuller(a_full, b_full),
             }
-            _ => cmp::Ordering::Equal,
         };
         // Of equals the asker, then the first, which is the oldest.
         let seats = self.seats.iter().enumerate().filter(|(_, s)| free(s));
@@ -368,13 +365,12 @@ impl<'a> Scan<'a> {
             return true;
         };
         // What of the order put it before the asker's own seat.
-        let sized = |s: &Seat| s.speed.zip(s.room.cores);
         self.why = match self.seats.iter().find(|s| s.asks).filter(|s| free(s)) {
             None => "an idle agent",
-            Some(mine) => match (unit, sized(seat), sized(mine)) {
-                (Some(unit), Some((its, cores)), Some((my, my_cores))) if unit < SHORT => {
-                    let it = avoid(its, full(seat, cores));
-                    let me = avoid(my, full(mine, my_cores));
+            Some(mine) => match (unit, seat.speed, mine.speed) {
+                (Some(unit), Some(its), Some(my)) if unit < SHORT => {
+                    let it = avoid(its, full(seat));
+                    let me = avoid(my, full(mine));
                     if it.0 != me.0 {
                         "it fits"
                     } else if it.1 != me.1 {
