@@ -2,6 +2,8 @@
 
 #[cfg(test)]
 mod decline_note;
+#[cfg(test)]
+mod stream_tests;
 
 use std::collections::HashSet;
 use std::path::{Component, Path};
