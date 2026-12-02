@@ -92,10 +92,8 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
     )
     .await;
     // The hub asks nothing more on this session, the only one: its
-    // results go by their age again. Its sender may stay open.
-    for e in ctx.resumable.lock().unwrap().values_mut() {
-        e.awaited = false;
-    }
+    // results are kept a TTL on. Its sender may stay open.
+    ResumableBuild::release_held(ctx, &out_tx);
     // Builds still staging when the session dies must not keep their
     // unpackers writing; executing builds finish on their own threads.
     for (_, build) in active.drain() {
@@ -135,11 +133,6 @@ async fn session_loop(
                 continue;
             }
             _ = heartbeat.tick() => {
-                // The loop still goes round: the reaper keeps what
-                // the hub may ask for until its next pass.
-                for e in ctx.resumable.lock().unwrap().values_mut() {
-                    e.live = true;
-                }
                 let staging = active.values().filter(|b| b.slot.is_some()).count();
                 let running = ctx.held.lock().unwrap().saturating_sub(staging);
                 out_tx.send(msg(worker_message::Msg::Heartbeat(Heartbeat {
@@ -297,10 +290,12 @@ async fn handle_cancel(
         // concurrently in record_finished cannot slip between the
         // check and the insert.
         let mut map = ctx.resumable.lock().unwrap();
-        // Running or finished, the reaper no longer keeps its result
-        // for the hub.
-        if let Some(e) = map.get_mut(&c.dedupe_key) {
-            e.awaited = false;
+        // Running or finished, its result is kept a TTL on: its dispatch
+        // wants it no longer. A cancel for an earlier adoption leaves it
+        // to the later.
+        let latest = |e: &&mut ResumableBuild| e.build_id == c.build_id;
+        if let Some(e) = map.get_mut(&c.dedupe_key).filter(latest) {
+            e.release();
         }
         if map.get(&c.dedupe_key).is_some_and(|e| e.finished.is_none()) {
             ctx.cancelled.lock().unwrap().insert(c.dedupe_key);
@@ -400,7 +395,7 @@ fn launch_build(
             build_id: build.assignment.build_id.clone(),
             out_tx: Some(out_tx.clone()),
             awaited: true,
-            live: true,
+            released: None,
             finished: None,
             delivering: false,
             asked_by: None,
