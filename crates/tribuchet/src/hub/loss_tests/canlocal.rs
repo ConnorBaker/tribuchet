@@ -190,7 +190,17 @@ async fn a_given_up_build_answers_its_clients_in_the_core_as_in_the_hub() {
     for (fixed_output, lost, kept) in cases {
         testlog::capture();
         let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
-        let _worker = register(&state, "w1", &[]);
+        // A fixed-output build goes only to a worker giving it a network
+        // (submit.rs job_features): w1 does.
+        let network = HashSet::from([crate::proto::NETWORK.to_owned()]);
+        let caps = WorkerCaps {
+            name: "w1".into(),
+            connected_at: Instant::now(),
+            systems: [("x86_64-linux".to_owned(), network)].into(),
+            max_jobs: 1,
+        };
+        let worker = guard(&state, caps);
+        state.held.lock().unwrap().insert(worker.id, HashSet::new());
         let svc = submit::AttachSvc {
             state: state.clone(),
         };

@@ -140,14 +140,15 @@ fn a_run_its_agent_no_longer_has_is_reported_lost() {
 }
 
 /// A build its agent started keeps its run in its state.json. The
-/// stand-in agent takes one call, answers it started, and ends the build
-/// at once; with the agent gone the build, flagged cancelled, waits for
-/// none.
+/// stand-in agent takes one call, answers it started, holds the build
+/// until its state is read, and ends it; with the agent gone the build,
+/// flagged cancelled, waits for none.
 #[test]
 fn a_started_build_keeps_its_run_in_its_state() {
     let tmp = tempfile::tempdir().unwrap();
     let socket = tmp.path().join("agent.sock");
     let listener = sockpath::bind(&socket).unwrap();
+    let (release, held) = std::sync::mpsc::channel::<()>();
     thread::spawn(move || {
         let (conn, _) = listener.accept().unwrap();
         drop(listener);
@@ -158,6 +159,9 @@ fn a_started_build_keeps_its_run_in_its_state() {
             rpc_listener: false,
         });
         framing::send_reply(&conn, started, &[]).unwrap();
+        // The bound ends a test that never releases it (cef
+        // state/tests.rs:166-187's 10 s recv_timeout).
+        let _ = held.recv_timeout(std::time::Duration::from_secs(10));
         let exit = reply::Reply::Exit(ExitNotice {
             exit_code: 1,
             ..ExitNotice::default()
@@ -174,10 +178,25 @@ fn a_started_build_keeps_its_run_in_its_state() {
     };
     let wake = mpsc::unbounded_channel().0;
     let build = ActiveBuild::new(a, ctx.clone(), wake).unwrap();
+    // The run's own dir (build.rs ActiveBuild::new), read while its agent
+    // holds the run: a finished run's state is written before its agent
+    // cleans up (agent_exec.rs supervise_agent).
+    let path = build.dir.join("state.json");
     let mut lease = ctx.agents.lease().expect("a free slot");
-    build.execute(&mut lease, &mpsc::channel(64).0, None).unwrap();
-    let path = tmp.path().join("builds/b/state.json");
-    let state = fs::read_to_string(path).unwrap();
+    let ran = thread::spawn(move || {
+        build.execute(&mut lease, &mpsc::channel(64).0, None).unwrap();
+    });
+    // Within 1000 x 10 ms (cef hub/tests.rs:128-135), once written whole.
+    let mut state = String::new();
+    for _ in 0..1000 {
+        state = fs::read_to_string(&path).unwrap_or_default();
+        if serde_json::from_str::<BuildState>(&state).is_ok() {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    release.send(()).unwrap();
+    ran.join().unwrap();
     let Ok(BuildState::Running(st)) = serde_json::from_str(&state) else {
         panic!("not running: {state}");
     };

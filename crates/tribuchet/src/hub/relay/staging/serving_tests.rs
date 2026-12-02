@@ -311,9 +311,14 @@ async fn the_needs_served_line_names_the_sessions_worker() {
     let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
     tokio::spawn(worker_loop(state, register, ctl, bulk));
     let session = async {
-        let assigned = from_hub.recv().await.expect("the session ended");
-        let Some(hub_message::Msg::Assignment(a)) = assigned.unwrap().msg else {
-            panic!("the hub's first message is not the assignment");
+        // The hub's heartbeats on the stream come before it: skipped.
+        let a = loop {
+            let assigned = from_hub.recv().await.expect("the session ended");
+            match assigned.unwrap().msg {
+                Some(hub_message::Msg::Assignment(a)) => break a,
+                None => {}
+                Some(_) => panic!("the hub's first message is not the assignment"),
+            }
         };
         let result = BuildResult {
             build_id: a.build_id,

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc as std_mpsc;
 use std::thread;
 
 use sandbox_proto::agent::{ExitNotice, StartReply, call, reply};
@@ -121,9 +122,14 @@ async fn a_producer_on_a_worker_without_a_handoff_socket_is_an_expiry() {
 }
 
 /// A stand-in agent at `socket` for one Start: it answers it started,
-/// with `listener` attached as a producer's, ends the build at once and
-/// goes. Joined, the call it took.
-fn stand_in(socket: &Path, listener: Option<UnixListener>) -> thread::JoinHandle<call::Call> {
+/// with `listener` attached as a producer's, holds the build until
+/// `release` says (or its sender is gone), ends it and goes. Joined, the
+/// call it took.
+fn stand_in(
+    socket: &Path,
+    listener: Option<UnixListener>,
+    release: std_mpsc::Receiver<()>,
+) -> thread::JoinHandle<call::Call> {
     let agent = sockpath::bind(socket).unwrap();
     thread::spawn(move || {
         let (conn, _) = agent.accept().unwrap();
@@ -137,6 +143,9 @@ fn stand_in(socket: &Path, listener: Option<UnixListener>) -> thread::JoinHandle
         let fds: Vec<_> = listener.iter().map(AsRawFd::as_raw_fd).collect();
         framing::send_reply(&conn, started, &fds).unwrap();
         drop(listener);
+        // The bound ends a test that never releases it (cef
+        // state/tests.rs:166-187's 10 s recv_timeout).
+        let _ = release.recv_timeout(Duration::from_secs(10));
         let exit = reply::Reply::Exit(ExitNotice {
             exit_code: 1,
             ..ExitNotice::default()
@@ -156,7 +165,8 @@ fn a_producers_run_holds_its_listener_for_its_attach() {
     let tmp = tempfile::tempdir().unwrap();
     let socket = tmp.path().join("agent.sock");
     let rpc = UnixListener::bind(tmp.path().join("rpc.sock")).unwrap();
-    let asked = stand_in(&socket, Some(rpc));
+    let (release, held) = std_mpsc::channel();
+    let asked = stand_in(&socket, Some(rpc), held);
     let mut ctx = WorkerCtx::for_test(tmp.path(), 1, vec![socket]).unwrap();
     let handoffs = Arc::new(Handoffs::default());
     Arc::get_mut(&mut ctx).unwrap().handoffs = Some(handoffs.clone());
@@ -168,7 +178,15 @@ fn a_producers_run_holds_its_listener_for_its_attach() {
     let build = ActiveBuild::new(a, ctx.clone(), wake).unwrap();
     let dir = build.dir.clone();
     let mut lease = ctx.agents.lease().expect("a free slot");
-    build.execute(&mut lease, &mpsc::channel(64).0, None).unwrap();
+    // The run is read while its agent holds it: a finished run's state
+    // is written before its agent cleans up (agent_exec.rs
+    // supervise_agent).
+    let run = thread::spawn(move || {
+        build.execute(&mut lease, &mpsc::channel(64).0, None).unwrap();
+    });
+    let state = running(&dir.join("state.json"));
+    release.send(()).unwrap();
+    run.join().unwrap();
     let call::Call::Start(req) = asked.join().unwrap() else {
         panic!("not a Start");
     };
@@ -178,11 +196,23 @@ fn a_producers_run_holds_its_listener_for_its_attach() {
     let spec: serde_json::Value = serde_json::from_str(spec).unwrap();
     assert_eq!(spec["outputs"], serde_json::json!([]), "the spec's outputs");
     assert!(!handoffs.lapsed("k", &dir), "its listener is not held");
-    let state = fs::read_to_string(dir.join("state.json")).unwrap();
     let Ok(BuildState::Running(st)) = serde_json::from_str(&state) else {
         panic!("not running: {state}");
     };
     assert!(st.producer, "its state does not say it is a producer's");
+}
+
+/// The state.json at `path` once it is written whole, read within 1000 x
+/// 10 ms (cef hub/tests.rs:128-135); what was there, if anything, after.
+fn running(path: &Path) -> String {
+    for _ in 0..1000 {
+        let state = fs::read_to_string(path).unwrap_or_default();
+        if serde_json::from_str::<BuildState>(&state).is_ok() {
+            return state;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    fs::read_to_string(path).unwrap_or_default()
 }
 
 /// An agent that answers a producer's Start without its listener fails
@@ -191,7 +221,7 @@ fn a_producers_run_holds_its_listener_for_its_attach() {
 fn a_producer_started_without_its_listener_fails() {
     let tmp = tempfile::tempdir().unwrap();
     let socket = tmp.path().join("agent.sock");
-    let _agent = stand_in(&socket, None);
+    let _agent = stand_in(&socket, None, std_mpsc::channel().1);
     let mut ctx = WorkerCtx::for_test(tmp.path(), 1, vec![socket]).unwrap();
     Arc::get_mut(&mut ctx).unwrap().handoffs = Some(Arc::default());
     let wake = mpsc::unbounded_channel().0;

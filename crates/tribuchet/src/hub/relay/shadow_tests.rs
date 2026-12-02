@@ -151,12 +151,21 @@ async fn a_runs_first_word_places_it_in_the_core() {
 }
 
 /// A run the hub cancels, its build's last attach client gone, is the
-/// core's Abort: the build waits with no run.
+/// core's Abort: the build waits with no run. The clientless decider
+/// gives the build up by its dispatch's token (state/clientless.rs).
 #[tokio::test(start_paused = true)]
 async fn a_run_cancelled_clientless_is_aborted_in_the_core() {
     let (state, job, _client) = hub(vec![]);
-    let grace = tokio::time::sleep(CANCEL_GRACE + Duration::from_secs(5));
-    run(&state, &job, |run| vec![started(&run)], grace).await;
+    let state = Arc::new(state);
+    let _listed = state.list_dispatch(&job, 1, false);
+    // The Started is read first; the decider's give-up, then the 5 s the
+    // test always waited past it.
+    let given_up = async {
+        tokio::time::sleep(CANCEL_GRACE).await;
+        state.given_up(&job.id).cancel();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    run(&state, &job, |run| vec![started(&run)], given_up).await;
     assert_eq!(state.shadow.live(&key()), Some(false));
 }
 

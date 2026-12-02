@@ -615,6 +615,9 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
     assert_eq!(requeued(), 0, "requeued while listed");
     if cancelled {
         drop(client);
+        // The clientless decider gives the build up by its dispatch's
+        // token (state/clientless.rs).
+        state.given_up("j1").cancel();
         tokio::time::sleep(Duration::from_secs(15)).await;
         let mut sent = Vec::new();
         while let Ok(Ok(m)) = out_rx.try_recv() {

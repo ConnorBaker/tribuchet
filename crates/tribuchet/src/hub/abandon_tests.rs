@@ -172,8 +172,10 @@ async fn cancelled_as_leader(leader: &str, frozen: &str, stays: bool, own: bool)
     }
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (in_tx, in_rx) = mpsc::channel(64);
+    // Its two slots, as it declares below: no build waits on it for one.
     let register = Register {
         caps: vec![SystemCaps::default()],
+        max_jobs: 2,
         ..Default::default()
     };
     let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
