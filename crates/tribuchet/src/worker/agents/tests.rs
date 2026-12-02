@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::{env, thread};
 
+use crate::proto::BuildProfile;
 use crate::tmpdir::pack_zstd_dir;
 use crate::worker::resume::ResumeState;
 use crate::worker::{WorkerCtx, agent, build, sandbox, unix_now};
@@ -195,7 +196,8 @@ fn start_waits_for_an_agent() -> Result<()> {
 
 /// A build under supervision is ended for its timeout only once the
 /// clock is past the deadline's second, never within it. The builder
-/// ends by itself, failing, should nothing end it.
+/// ends by itself, failing, should nothing end it. What the arbiter
+/// sampled of it is in its usage.
 #[test]
 fn a_supervised_build_outlasts_its_deadlines_second() {
     let dir = tempfile::tempdir().unwrap();
@@ -225,7 +227,9 @@ fn a_supervised_build_outlasts_its_deadlines_second() {
     let (fin, tracked) = thread::scope(|s| {
         let watch = s.spawn(|| {
             while !done.load(Ordering::Relaxed) && unix_now() < until {
-                if ctx.arbiter.tracks(&st.dedupe_key) == Some(true) {
+                if ctx.arbiter.tracks(&st.dedupe_key) == Some(true)
+                    && ctx.arbiter.sampled(&st.dedupe_key, 7)
+                {
                     return true;
                 }
                 thread::yield_now();
@@ -238,6 +242,13 @@ fn a_supervised_build_outlasts_its_deadlines_second() {
     });
     assert!(tracked, "the arbiter never had the build and its handle");
     assert_eq!(ctx.arbiter.tracks(&st.dedupe_key), None);
+    let sampled = BuildProfile {
+        running_usec: vec![0],
+        cpu_usec: vec![7],
+        runnable_milli: vec![1000],
+        memory_bytes: vec![0],
+    };
+    assert_eq!(fin.usage.profile, Some(sampled.into()), "not in its usage");
     assert_eq!(fin.error, "build timed out");
     assert!(
         Some(unix_now()) > st.deadline_unix,

@@ -28,6 +28,7 @@ fn ran(milli: u64) -> BuildUsage {
         peak_memory_bytes: 7 << 20,
         oom_killed: milli == 64_000,
         frozen_ms: 0,
+        profile: None,
     }
 }
 
@@ -142,7 +143,7 @@ fn batch(conn: &Connection, tally: &Tally, names: &[&str]) {
     let (tx, rx) = mpsc::channel();
     for name in names {
         tally.uncommitted.fetch_add(1, Ordering::Relaxed);
-        tx.send(row(name)).unwrap();
+        tx.send(vec![row(name)]).unwrap();
     }
     drop(tx);
     write(conn, &rx, tally);
@@ -279,6 +280,7 @@ fn a_count_past_sqlites_integer_is_stored_as_the_largest() {
         peak_memory_bytes: u64::MAX,
         oom_killed: false,
         frozen_ms: 0,
+        profile: None,
     };
     put(&record, &used, &named("hello-2.12"), 1, &usage);
     closed(&record);
@@ -552,7 +554,7 @@ fn a_row_the_writer_is_not_there_to_take_stays_uncommitted() {
     let (record, _done) = written_to(tx);
     put(&record, &used, &BuildRequest::default(), 0, &ran(4000));
     put(&record, &used, &named("hello-2.12"), 0, &ran(4000));
-    let sent: Vec<Row> = rx.try_iter().collect();
+    let sent: Vec<Row> = rx.try_iter().flatten().collect();
     assert_eq!(sent.len(), 1, "a result without a name is no row");
     let now = matches!(sent[0].values[0], Value::Integer(t) if t > 1_700_000_000_000);
     assert!(now, "the time is now");
@@ -598,4 +600,46 @@ fn a_lock_file_this_user_cannot_write_still_locks() {
     assert!(!writes(&second), "not locked");
     closed(&second);
     closed(&first);
+}
+
+/// A result whose usage has a profile gets a `profile` row, keyed by its
+/// result row's `id`, each list a JSON array; one without gets none. A
+/// record written before the table is folded as before and gains it as
+/// this hub opens it.
+#[test]
+fn a_profile_is_a_row_by_its_results_id_and_an_older_record_gains_its_table() {
+    let (_dir, path) = nowhere();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    run(&path, &format!("{TABLE}; PRAGMA user_version = 2;"));
+    run(
+        &path,
+        "INSERT INTO result VALUES (7, 1, 'x86_64-linux', 'hello-2.12', 0, 1000, 2000000, 0, 0)",
+    );
+    let (record, used) = opened(&path);
+    assert_eq!(used.expect(&named("hello-2.12")), 2000, "the old row folds");
+    let mut usage = ran(3000);
+    usage.profile = Some(BuildProfile {
+        running_usec: vec![200_000, 61_000],
+        cpu_usec: vec![400_000, 1_921_500],
+        runnable_milli: vec![1000, 31_500],
+        memory_bytes: vec![1 << 30, 7],
+    });
+    put(&record, &used, &named("hello-2.12"), 0, &ran(1000));
+    put(&record, &used, &named("hello-2.12"), 0, &usage);
+    closed(&record);
+    let uncommitted = record.tally.uncommitted.load(Ordering::Relaxed);
+    assert_eq!(uncommitted, 0, "rows not committed");
+    let conn = Connection::open(&path).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM profile", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1, "profile rows");
+    let sql = "SELECT r.id, r.cpu_usec, p.running_usec || ' ' || p.cpu_usec || ' ' || \
+               p.runnable_milli || ' ' || p.memory_bytes \
+               FROM profile p JOIN result r ON r.id = p.result";
+    let got: (i64, i64, String) = conn
+        .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap();
+    let lists = "[200000,61000] [400000,1921500] [1000,31500] [1073741824,7]";
+    assert_eq!(got, (9, 3_000_000, lists.to_owned()));
 }

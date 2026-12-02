@@ -22,13 +22,14 @@ use tokio::sync::oneshot;
 use super::placement::{Expected, Used, declared, name_of};
 use super::state::Job;
 use crate::errors::{Result, err_msg};
-use crate::proto::{BuildRequest, BuildUsage};
+use crate::proto::{BuildProfile, BuildRequest, BuildUsage};
 
 #[cfg(test)]
 mod tests;
 
-/// The record's result table, as `user_version` 2 named it. `id` gives
-/// the rows their order: VACUUM keeps it, and may renumber a rowid.
+/// The record's result table, the one the fold reads, as `user_version`
+/// 2 named it. `id` gives the rows their order: VACUUM keeps it, and
+/// may renumber a rowid.
 const TABLE: &str = "CREATE TABLE result (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, \
     system TEXT NOT NULL, name TEXT NOT NULL, exit_code INTEGER NOT NULL, \
     wall_ms INTEGER NOT NULL, cpu_usec INTEGER NOT NULL, \
@@ -54,6 +55,18 @@ const WORKER_COLUMNS: &str = ", worker TEXT, quiet INTEGER";
 const WIDE_COLUMNS: &str =
     ", build TEXT, key TEXT, declared INTEGER, out_path TEXT, frozen_ms INTEGER";
 const VERSION: i64 = 4;
+/// Build profiles (BuildProfile in tribuchet.proto), one row per result
+/// row whose usage had one, keyed by that row's `id`; each list a JSON
+/// array. A record of any version this hub reads gains the table when
+/// this hub opens it, which leaves the version as it is: no fold reads
+/// it, and a hub without profiles leaves it be.
+const PROFILE: &str = "CREATE TABLE IF NOT EXISTS profile (result INTEGER NOT NULL \
+    REFERENCES result(id), running_usec TEXT NOT NULL, cpu_usec TEXT NOT NULL, \
+    runnable_milli TEXT NOT NULL, memory_bytes TEXT NOT NULL)";
+/// A result row's profile row, sent after that result row in one send
+/// (Record::send): the result row is then the last inserted.
+const INSERT_PROFILE: &str = "INSERT INTO profile (result, running_usec, cpu_usec, \
+    runnable_milli, memory_bytes) VALUES (last_insert_rowid(), ?, ?, ?, ?)";
 
 /// The one table of a record of `user_version` 1 that an earlier hub
 /// wrote without row ids. Another hub wrote 1 with `result` and
@@ -132,7 +145,14 @@ fn carry(path: &Path, progress: &Arc<AtomicU64>) -> rusqlite::Result<Option<i64>
              INSERT INTO dispatch (at_ms, build, key, worker, name, {dispatch}) \
              SELECT at_ms, id, key, worker, drv, {dispatch} FROM dispatch_v1 ORDER BY rowid;"
         );
-        ("ALTER TABLE dispatch RENAME TO dispatch_v1;", copy)
+        // 1's profile table (by at_ms and id) is set aside too: 4's is
+        // by the result row's id.
+        let aside = if count(table, "profile")? == 1 {
+            "ALTER TABLE dispatch RENAME TO dispatch_v1; ALTER TABLE profile RENAME TO profile_v1;"
+        } else {
+            "ALTER TABLE dispatch RENAME TO dispatch_v1;"
+        };
+        (aside, copy)
     } else if (entries, plain) == (1, 1) {
         let copy = format!(
             "INSERT INTO result ({columns}) SELECT {columns} FROM result_v1 ORDER BY rowid;"
@@ -214,8 +234,23 @@ fn out_path(req: &BuildRequest) -> Option<String> {
         .map(|(_, p)| p.clone())
 }
 
-/// Where rows go, and what tells that the writer ended.
-type Writer = (mpsc::Sender<Row>, oneshot::Receiver<()>);
+/// The values of the `profile` row (INSERT_PROFILE) of a result row.
+fn profile_values(p: &BuildProfile) -> Vec<Value> {
+    fn json<T: ToString>(xs: &[T]) -> Value {
+        let xs: Vec<_> = xs.iter().map(T::to_string).collect();
+        format!("[{}]", xs.join(",")).into()
+    }
+    vec![
+        json(&p.running_usec),
+        json(&p.cpu_usec),
+        json(&p.runnable_milli),
+        json(&p.memory_bytes),
+    ]
+}
+
+/// Where rows go, those of one send together, and what tells that the
+/// writer ended.
+type Writer = (mpsc::Sender<Vec<Row>>, oneshot::Receiver<()>);
 
 /// The record as the hub holds it. One never opened, or not this
 /// hub's to write, records nothing.
@@ -338,6 +373,7 @@ fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>> {
             peak_memory_bytes: count(5)?,
             oom_killed: r.get(6)?,
             frozen_ms: count(8)?,
+            profile: None,
         };
         let exit_code: i32 = r.get(2)?;
         match r.get::<_, Option<String>>(9)? {
@@ -386,6 +422,7 @@ fn take(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<(Connection, Fi
         let schema = format!("BEGIN; {tables} PRAGMA user_version = {VERSION}; COMMIT;");
         conn.execute_batch(&schema)?;
     }
+    conn.execute(PROFILE, [])?;
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     Ok(Some((conn, lock, folded.unwrap_or_default())))
@@ -396,10 +433,10 @@ fn take(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<(Connection, Fi
 /// commit fails is kept, in order, and committed with the next rows, so
 /// the record stays the fold of what the hub learned; what is still
 /// not committed as the hub stops is lost, and said so.
-fn write(conn: &Connection, rx: &mpsc::Receiver<Row>, tally: &Tally) {
+fn write(conn: &Connection, rx: &mpsc::Receiver<Vec<Row>>, tally: &Tally) {
     let mut pending = Vec::new();
     while let Ok(first) = rx.recv() {
-        pending.extend(iter::once(first).chain(rx.try_iter()));
+        pending.extend(iter::once(first).chain(rx.try_iter()).flatten());
         commit(conn, &mut pending, tally, "kept for the next commit");
     }
     if !pending.is_empty() {
@@ -522,7 +559,17 @@ impl Record {
             quiet.into(),
             int(usage.frozen_ms),
         ];
-        self.send(writer.as_ref(), INSERT_RESULT, values);
+        let mut rows = vec![Row {
+            sql: INSERT_RESULT,
+            values,
+        }];
+        if let Some(p) = &usage.profile {
+            rows.push(Row {
+                sql: INSERT_PROFILE,
+                values: profile_values(p),
+            });
+        }
+        self.send(writer.as_ref(), rows);
     }
 
     /// A dispatch of `req` to `worker`: its row is handed to the
@@ -557,19 +604,25 @@ impl Record {
             e.oom.into(),
             d.cores.into(),
         ];
-        self.send(writer.as_ref(), INSERT_DISPATCH, values);
+        let row = Row {
+            sql: INSERT_DISPATCH,
+            values,
+        };
+        self.send(writer.as_ref(), vec![row]);
     }
 
-    /// Hand a row to `writer`, where the record is written: it is
-    /// uncommitted until the writer commits it, which it never does
-    /// where the writer is gone.
-    fn send(&self, writer: Option<&Writer>, sql: &'static str, values: Vec<Value>) {
-        let Some((rows, _)) = writer else {
+    /// Hand `rows` to `writer`, where the record is written, to be
+    /// committed in one transaction, in order: they are uncommitted
+    /// until the writer commits them, which it never does where the
+    /// writer is gone.
+    fn send(&self, writer: Option<&Writer>, rows: Vec<Row>) {
+        let Some((tx, _)) = writer else {
             return;
         };
-        self.tally.uncommitted.fetch_add(1, Ordering::Relaxed);
-        if rows.send(Row { sql, values }).is_err() {
-            tracing::error!("build record's writer is gone: a row not recorded");
+        let n = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+        self.tally.uncommitted.fetch_add(n, Ordering::Relaxed);
+        if tx.send(rows).is_err() {
+            tracing::error!("build record's writer is gone: rows not recorded");
         }
     }
 
