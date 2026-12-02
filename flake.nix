@@ -128,6 +128,7 @@
           nixos-test-spread = vmTest ./nix/test.nix { phase = "spread"; };
           nixos-test-nspawn = vmTest ./nix/test.nix { phase = "nspawn"; };
           nixos-test-lifecycle = vmTest ./nix/test.nix { phase = "lifecycle"; };
+          nixos-test-held = vmTest ./nix/test.nix { phase = "held"; };
           nixos-test-pairs = vmTest ./nix/test.nix { phase = "pairs"; };
           nixos-test-history = vmTest ./nix/test.nix { phase = "history"; };
           nixos-test-daemon = vmTest ./nix/test.nix { phase = "daemon"; };

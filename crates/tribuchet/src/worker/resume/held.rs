@@ -3,6 +3,7 @@
 
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::{ResumableBuild, ResumeState};
@@ -19,7 +20,7 @@ use crate::worker::{WorkerCtx, agents, msg, unix_now};
 /// lease ends down), and why it fails (its agent no longer has it, or
 /// was silent), None if the hub was told.
 pub(super) fn wait_for_agent(
-    ctx: &WorkerCtx,
+    ctx: &Arc<WorkerCtx>,
     st: &ResumeState,
     deadline: u64,
 ) -> Result<agents::AgentBuild, (bool, Option<String>)> {
@@ -38,6 +39,7 @@ pub(super) fn wait_for_agent(
         fail_cancelled(ctx, key);
     };
     fail_cancelled(ctx, key);
+    ctx.wait_for_agent(key, false);
     let mut map = ctx.resumable.lock().unwrap();
     let told = map.get_mut(key).is_some_and(|e| {
         (e.adopting, e.adopt_call) = (false, None);
