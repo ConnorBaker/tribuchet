@@ -54,6 +54,8 @@ async fn heartbeat_updates_the_advertised_capacity() {
     assert!(conf.contains("max-jobs = 3\n"), "{conf}");
 }
 
+mod losses;
+
 fn caps(name: &str) -> WorkerCaps {
     WorkerCaps {
         name: name.into(),
