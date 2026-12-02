@@ -59,7 +59,7 @@ pub(super) struct Room {
     router: Router,
     /// The cores its worker registered, else its max_jobs (a worker
     /// predating the field), at least one.
-    cores: u32,
+    pub(super) cores: u32,
     /// What its worker registered, where that is a number of bytes its
     /// builds may use: 0 is full by memory.
     memory: Option<u64>,
