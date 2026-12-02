@@ -345,6 +345,7 @@ in
               {
                 action = "deny";
                 proto = "tcp";
+                dst = "any";
                 ports = [ "8766" ];
               }
               # the hub's address is private: only a rule opens it
