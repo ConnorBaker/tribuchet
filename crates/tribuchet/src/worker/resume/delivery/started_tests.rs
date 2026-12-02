@@ -68,7 +68,6 @@ fn an_adoption_says_whether_the_run_finished() {
         usage: Usage::default(),
         error: String::new(),
         outputs: vec![],
-        extras: vec![],
         dir: dir.path().into(),
         finished_at: Instant::now(),
     };

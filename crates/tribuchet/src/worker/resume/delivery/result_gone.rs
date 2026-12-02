@@ -20,14 +20,12 @@ fn hold_result(ctx: &Arc<WorkerCtx>, state: &Path) -> PathBuf {
         scratch: "/nix/store/out".into(),
         frames_file: dir.join("frames"),
         chunks: vec![chunk],
-        references: vec![],
     };
     let fin = FinishedBuild {
         exit_code: 0,
         usage: Usage::default(),
         error: String::new(),
         outputs: vec![output],
-        extras: vec![],
         dir: dir.clone(),
         finished_at: Instant::now(),
     };

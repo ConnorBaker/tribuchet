@@ -25,7 +25,6 @@ fn the_reaper_removes_files_off_the_runtime() {
         usage: Usage::default(),
         error: String::new(),
         outputs: vec![],
-        extras: vec![],
         dir: dir.clone(),
         finished_at: six_minutes_ago.unwrap(),
     };

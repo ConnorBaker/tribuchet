@@ -41,7 +41,6 @@ fn finished(ctx: &Arc<WorkerCtx>, id_len: usize) -> PathBuf {
         usage: Usage::default(),
         error: String::new(),
         outputs: vec![],
-        extras: vec![],
         dir: dir.clone(),
         finished_at: Instant::now(),
     };
@@ -172,7 +171,6 @@ fn record(dir: &Path) {
         usage: Usage::default(),
         error: String::new(),
         outputs: vec![],
-        extras: vec![],
     };
     fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
 }
@@ -246,7 +244,6 @@ fn an_ack_acts_only_for_the_latest_adoption_of_its_key() {
         usage: Usage::default(),
         error: String::new(),
         outputs: vec![],
-        extras: vec![],
         dir: dir.clone(),
         finished_at: Instant::now(),
     };

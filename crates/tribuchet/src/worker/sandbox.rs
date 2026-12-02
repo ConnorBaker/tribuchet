@@ -111,16 +111,7 @@ pub struct SandboxSpec {
     /// Secret files the build must never read (the worker TLS
     /// key). Defense in depth, the mount namespace already hides them.
     pub deny_read: Vec<PathBuf>,
-    /// Sandbox has the host daemon socket bind-mounted in; the
-    /// closure-delta producer also consults this flag.
-    #[serde(default)]
-    pub recursive_nix: bool,
 }
-
-/// Default daemon socket path inside the sandbox; `nix` looks here
-/// unless `NIX_REMOTE` overrides.
-#[cfg(target_os = "linux")]
-pub const NIX_DAEMON_SOCKET: &str = "/nix/var/nix/daemon-socket/socket";
 
 /// Host path where the builder's output for `scratch` lands.
 pub fn output_host_path(spec: &SandboxSpec, scratch: &str) -> PathBuf {
@@ -147,12 +138,6 @@ pub struct PrepareOpts<'a> {
     pub net_isolation: bool,
     /// Flow policy applied to that network.
     pub net_policy: NetPolicy,
-    /// Bind-mount the host nix-daemon socket into the sandbox so the
-    /// builder can register inner-build outputs.
-    pub recursive_nix: bool,
-    /// Host path of the daemon socket to expose; only consulted when
-    /// `recursive_nix` is set.
-    pub nix_daemon_socket: Option<&'a Path>,
 }
 
 /// Whether the build `a` gets network: its derivation is fixed-output by
@@ -243,7 +228,6 @@ pub fn prepare(
         net_fwd_fd: None,
         emulator: opts.emulator.map(Path::to_path_buf),
         deny_read: opts.secrets.to_vec(),
-        recursive_nix: opts.recursive_nix,
     };
     if let Some(em) = opts.emulator {
         spec.binds_ro
@@ -254,20 +238,6 @@ pub fn prepare(
         // need a shell at /bin/sh.
         spec.binds_ro
             .push((sh.to_owned(), PathBuf::from("/bin/sh")));
-    }
-    if opts.recursive_nix {
-        let host = opts
-            .nix_daemon_socket
-            .unwrap_or_else(|| Path::new(NIX_DAEMON_SOCKET));
-        spec.binds_ro
-            .push((host.to_path_buf(), PathBuf::from(NIX_DAEMON_SOCKET)));
-        // The hub-side patched Nix points NIX_REMOTE at its own
-        // topTmpDir/.nix-socket (where its in-process recursive
-        // daemon would listen); redirect to the worker's daemon.
-        spec.env.insert(
-            "NIX_REMOTE".to_owned(),
-            format!("unix://{NIX_DAEMON_SOCKET}"),
-        );
     }
     spec.binds_ro.sort(); // deterministic mount order
     Ok(spec)
@@ -470,50 +440,6 @@ mod tests {
             .map(|spec| (spec.network, spec.net_isolation))
             .map_err(|e| e.to_string());
         assert_eq!(plain, Ok((false, false)), "a build without network");
-        Ok(())
-    }
-
-    /// recursive-nix flag toggles a daemon-socket bind; without it,
-    /// no /nix/var path appears in binds_ro.
-    #[test]
-    fn recursive_nix_adds_the_daemon_socket_bind() -> Result<()> {
-        let host = tempfile::tempdir()?;
-        let host_sock = host.path().join("sock");
-        fs::File::create(&host_sock)?;
-
-        let off_dir = tempfile::tempdir()?;
-        let off = prepare(
-            &min_assignment(),
-            off_dir.path(),
-            &[],
-            &PrepareOpts {
-                recursive_nix: false,
-                nix_daemon_socket: Some(&host_sock),
-                ..Default::default()
-            },
-        )?;
-        assert!(
-            off.binds_ro
-                .iter()
-                .all(|(_, dst)| dst != Path::new(NIX_DAEMON_SOCKET))
-        );
-
-        let on_dir = tempfile::tempdir()?;
-        let on = prepare(
-            &min_assignment(),
-            on_dir.path(),
-            &[],
-            &PrepareOpts {
-                recursive_nix: true,
-                nix_daemon_socket: Some(&host_sock),
-                ..Default::default()
-            },
-        )?;
-        assert!(
-            on.binds_ro
-                .iter()
-                .any(|(src, dst)| src == &host_sock && dst == Path::new(NIX_DAEMON_SOCKET))
-        );
         Ok(())
     }
 

@@ -92,9 +92,7 @@ fn finished(ctx: &Arc<WorkerCtx>, dir: &Path) -> Vec<u8> {
             scratch: String::new(),
             frames_file,
             chunks,
-            references: vec![],
         }],
-        extras: vec![],
         dir: dir.into(),
         finished_at: Instant::now(),
     };

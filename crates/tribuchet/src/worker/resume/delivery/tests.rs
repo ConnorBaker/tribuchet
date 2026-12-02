@@ -11,7 +11,6 @@ fn finished(dir: PathBuf) -> FinishedBuild {
         usage: Usage::default(),
         error: String::new(),
         outputs: vec![],
-        extras: vec![],
         dir,
         finished_at: Instant::now(),
     }

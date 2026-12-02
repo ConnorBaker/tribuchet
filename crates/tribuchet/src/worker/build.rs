@@ -511,7 +511,7 @@ mod run_dir_tests;
 #[path = "build/report.rs"]
 mod report;
 pub(super) use agent_exec::supervise_agent;
-pub(super) use outputs::pack_outputs_and_extras;
+pub(super) use outputs::pack_outputs;
 
 #[cfg(test)]
 pub(super) mod tests {

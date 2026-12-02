@@ -31,7 +31,6 @@ fn finished(state: &Path) -> FinishedBuild {
         usage: Usage::default(),
         error: String::new(),
         outputs: vec![],
-        extras: vec![],
         dir,
         finished_at: six_minutes_ago.unwrap(),
     }

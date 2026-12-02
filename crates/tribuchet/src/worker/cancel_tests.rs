@@ -38,7 +38,6 @@ fn holding(state: &Path, cancelled: bool) -> (Arc<WorkerCtx>, PathBuf) {
             usage: Usage::default(),
             error: ctx.abort_reason(KEY, &dir.join("build.log"), None).unwrap(),
             outputs: vec![],
-            extras: vec![],
             dir: dir.clone(),
             finished_at: Instant::now(),
         }
@@ -80,7 +79,6 @@ fn another_job_adopts_a_result_that_is_not_a_cancel() {
             usage: Usage::default(),
             error: error.into(),
             outputs: vec![],
-            extras: vec![],
             dir: dir.clone(),
             finished_at: Instant::now(),
         };

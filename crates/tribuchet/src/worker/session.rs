@@ -696,7 +696,6 @@ mod tests {
             usage: Usage::default(),
             error: String::new(),
             outputs: vec![],
-            extras: vec![],
             dir: dir.path().into(),
             finished_at: Instant::now(),
         });

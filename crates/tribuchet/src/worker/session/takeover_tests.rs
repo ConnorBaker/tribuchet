@@ -47,7 +47,6 @@ fn ended(dir: &Path, exit_code: i32) -> FinishedBuild {
         usage: Usage::default(),
         error: String::new(),
         outputs: vec![],
-        extras: vec![],
         dir: dir.into(),
         finished_at: Instant::now(),
     }

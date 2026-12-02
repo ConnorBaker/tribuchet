@@ -104,9 +104,6 @@ struct WorkerCtx {
     build_timeout: Option<Duration>,
     /// memory.max for each build's cgroup.
     build_memory_max_bytes: Option<u64>,
-    /// Builder gets the host nix-daemon socket bind-mounted in; the
-    /// worker advertises the `recursive-nix` feature.
-    pub(super) recursive_nix: bool,
     /// The per-uid build agents, one leased per build with its slot.
     agents: Arc<lease::Pool>,
     /// Freezes parallel builds behind the oldest one while that one
@@ -454,7 +451,6 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         max_log_size: opts.max_log_size,
         build_timeout: opts.build_timeout_secs.map(Duration::from_secs),
         build_memory_max_bytes: opts.build_memory_max_bytes,
-        recursive_nix: opts.recursive_nix,
         agents: lease::Pool::new(opts.agent_sockets.clone(), opts.max_jobs.max(1) as usize),
         arbiter: arbiter::Arbiter::new(),
     });
@@ -541,7 +537,6 @@ mod tests {
                 max_log_size: 0,
                 build_timeout: None,
                 build_memory_max_bytes: None,
-                recursive_nix: false,
                 agents: lease::Pool::new(agents, max_jobs),
                 arbiter: arbiter::Arbiter::off(),
                 cancelled: Mutex::new(HashSet::new()),
