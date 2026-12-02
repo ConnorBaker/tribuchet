@@ -315,8 +315,8 @@ memory. The one thing the hub keeps on disk is the build record, a
 SQLite file (`[placement] record`, by default
 `$XDG_STATE_HOME/tribuchet/record.sqlite`) with a row for every build
 result that carries usage: the time, the system, the derivation's
-name, the exit code and the usage, the build's id, dedupe key and
-output, the worker that ran it and whether its dispatch was quiet; and
+name ('' where none could be read), the exit code and the usage, the
+build's id, dedupe key and output, the worker that ran it and whether its dispatch was quiet; and
 a `dispatch` row for every dispatch, with the worker, the session's
 admission, what the build is taken to use and from which runs (its
 name's, a prefix's, its class's or a prior) and the worker's cores.
