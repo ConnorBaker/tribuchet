@@ -128,13 +128,8 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
         // generation's daemon connection; without new ones a GC could
         // delete inputs under the still-running build.
         let gc_roots = re_root_inputs(&st.spec).await;
-        ResumableBuild::insert_run(
-            ctx,
-            st.dedupe_key.clone(),
-            (st.build_id.clone(), st.run),
-            dir.clone(),
-            None,
-        );
+        let run = (st.build_id.clone(), st.run);
+        ResumableBuild::insert_run(ctx, st.dedupe_key.clone(), run, dir.clone(), None);
         if let Some(e) = ctx.resumable.lock().unwrap().get_mut(&st.dedupe_key) {
             e.adopting = agent.1.is_err();
         }
