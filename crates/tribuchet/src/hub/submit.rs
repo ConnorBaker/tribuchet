@@ -339,6 +339,7 @@ impl AttachSvc {
                 transport_losses: 0,
                 queued_at: Instant::now(),
                 loss: None,
+                deferred: None,
             };
             log_queued(&job);
             Metrics::inc(&self.state.metrics.submitted);

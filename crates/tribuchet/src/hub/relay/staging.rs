@@ -611,6 +611,7 @@ pub(super) mod tests {
             transport_losses: 0,
             queued_at: Instant::now(),
             loss: None,
+            deferred: None,
         }
     }
 

@@ -96,6 +96,7 @@ fn job(n: usize, replay: Arc<Replay>) -> Job {
         attempts: 0,
         queued_at: Instant::now(),
         loss: None,
+        deferred: None,
     }
 }
 

@@ -408,7 +408,7 @@ async fn why(state: &Arc<HubState>, asker: &CapsGuard) -> &'static str {
     let queue = state.queue.lock().await;
     let none = HashSet::new();
     let mut scan = Scan::new(&state.rooms, &state.used, asker.id, None, &none);
-    assert!(!scan.keeps(&queue[0]), "kept");
+    assert!(!scan.keeps(&queue[0], true), "kept");
     scan.why
 }
 

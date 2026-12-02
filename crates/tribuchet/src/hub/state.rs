@@ -41,6 +41,9 @@ mod machines;
 mod nixconf;
 #[path = "state/replay.rs"]
 mod replay;
+#[cfg(test)]
+#[path = "state/tests.rs"]
+mod tests;
 
 use demand::may_take;
 pub(super) use inflight::{Inflight, Listing};
@@ -84,6 +87,8 @@ pub(super) struct Job {
     /// (hub/losses.rs). Until the loss's grace ends, or the worker is
     /// back, the build is kept for that worker (Loss::awaited).
     pub(super) loss: Option<Loss>,
+    /// When it was first passed over (Scan::takes); none since queued.
+    pub(super) deferred: Option<Instant>,
 }
 
 impl Job {
@@ -341,9 +346,14 @@ impl HubState {
                 let own = held.get(&worker);
                 let mut scan = Scan::new(&self.rooms, &self.used, worker, own, &open);
                 let pos = queue
-                    .iter()
-                    .position(|j| may_take(caps, &held, &all, worker, j) && scan.keeps(j))?;
-                queue.remove(pos)?
+                    .iter_mut()
+                    .position(|j| may_take(caps, &held, &all, worker, j) && scan.takes(j));
+                // Logged at a build's first pass only: one waiting for its
+                // room is passed over at every look at the queue.
+                for (id, to, why) in &scan.left {
+                    tracing::info!(id, to, why, "leaving a build to a better room");
+                }
+                queue.remove(pos?)?
             };
             // Abandoned while queued (every attach client gone): drop it
             // here, at the moment it would have occupied a build slot.
@@ -374,6 +384,7 @@ impl HubState {
     /// (the next attempt re-streams them from the start).
     pub(super) async fn requeue(self: &Arc<Self>, mut job: Job) {
         job.queued_at = Instant::now();
+        job.deferred = None;
         for path in job.req.outputs.values() {
             job.replay
                 .publish(attach_event::Event::OutputRestart(path.clone()))

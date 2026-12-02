@@ -541,7 +541,7 @@ fn a_session_wants_builds_with_no_client_given_up_only_where_they_cost_it_one() 
         let open: HashSet<String> = (0..clientless).map(|n: usize| n.to_string()).collect();
         let mut scan = Scan::new(&state.rooms, &state.used, a.id, None, &open);
         let j = job(9, Arc::new(Replay::default()));
-        assert!(!scan.keeps(&j), "kept by the asker");
+        assert!(!scan.keeps(&j, true), "kept by the asker");
         let wanted = a.room.take_wants().contains_key(&j.id);
         assert_eq!(wanted, wants, "{slots} idle, {clientless} with no client");
     }
@@ -558,7 +558,7 @@ fn the_winner_and_an_unweighed_scan_want_nothing_given_up() {
     let state = hub();
     let a = sized(&state, 1, Some(8), 3);
     let b = sized(&state, 1, Some(4), 2);
-    assert!(Scan::new(&state.rooms, &state.used, a.id, None, &open).keeps(&j));
+    assert!(Scan::new(&state.rooms, &state.used, a.id, None, &open).keeps(&j, true));
     assert!(a.room.take_wants().is_empty(), "the winner wants");
     assert!(b.room.take_wants().is_empty());
     // A third session without cores: the asker keeps it as an equal.
@@ -566,6 +566,33 @@ fn the_winner_and_an_unweighed_scan_want_nothing_given_up() {
     let a = sized(&state, 1, Some(4), 2);
     let b = sized(&state, 1, Some(8), 3);
     let _c = idle(&state, 1);
-    assert!(Scan::new(&state.rooms, &state.used, a.id, None, &open).keeps(&j));
+    assert!(Scan::new(&state.rooms, &state.used, a.id, None, &open).keeps(&j, true));
     assert!(b.room.take_wants().is_empty(), "wanted unweighed");
+}
+
+/// How many builds one scan by `asker` of the first queued build tells
+/// as left to a better room, which take_job logs.
+async fn told(state: &Arc<HubState>, asker: &CapsGuard) -> usize {
+    let mut queue = state.queue.lock().await;
+    let none = HashSet::new();
+    let mut scan = Scan::new(&state.rooms, &state.used, asker.id, None, &none);
+    assert!(!scan.takes(&mut queue[0]), "taken");
+    scan.left.len()
+}
+
+/// A build left to a better room is logged so at its first pass since
+/// it queued, which take_job marks, not at each scan that leaves it
+/// again.
+#[tokio::test(start_paused = true)]
+async fn a_build_left_again_is_logged_at_its_first_pass_only() {
+    let state = hub();
+    let (a, _m) = (full(&state), idle(&state, 1));
+    let _client = queue(&state, 0).await;
+    assert!(take(&state, &a).await.is_none(), "taken");
+    let marked = state.queue.lock().await[0].deferred.is_some();
+    assert!(marked, "first pass not marked by take_job");
+    assert_eq!(told(&state, &a).await, 0, "logged at every pass");
+    let j = state.queue.lock().await.pop_front().expect("queued");
+    state.requeue(j).await;
+    assert_eq!(told(&state, &a).await, 1, "not logged afresh");
 }

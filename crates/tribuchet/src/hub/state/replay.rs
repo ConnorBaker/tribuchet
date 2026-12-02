@@ -47,8 +47,6 @@ pub(in crate::hub) struct Replay {
     /// The waits (`Wait` bits) the clients were told of since the build
     /// was last dispatched.
     told_waiting: AtomicU8,
-    /// The build was left to a better room before (`first_left`).
-    left: AtomicBool,
     /// Since when it has had no client, and when its current run
     /// started: kept across its dispatches (state/clientless.rs).
     hold: StdMutex<Hold>,
@@ -371,12 +369,6 @@ impl Replay {
         drop(inner);
         self.shared.grew.notify_waiters();
         (declined, waiting)
-    }
-
-    /// Whether the build is left to a better room for the first time:
-    /// only that pass is logged (placement::Scan::keeps).
-    pub(in crate::hub) fn first_left(&self) -> bool {
-        !self.left.swap(true, Ordering::Relaxed)
     }
 
     /// Tell the clients the build waits for `wait`, once until it is

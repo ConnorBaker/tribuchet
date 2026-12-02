@@ -27,6 +27,7 @@ pub(super) fn queued(system: &str, replay: Arc<Replay>) -> Job {
         transport_losses: 0,
         queued_at: Instant::now(),
         loss: None,
+        deferred: None,
     }
 }
 
