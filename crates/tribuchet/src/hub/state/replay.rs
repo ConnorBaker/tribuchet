@@ -732,7 +732,9 @@ mod tests {
     }
 
     /// Who was declined is heard before any client is told, whether others
-    /// wait on or not. (Its reader tells it: awaited, 10 s at most.)
+    /// wait on or not. A client is told under the log's lock and its
+    /// reader sends it later, so the decision is heard while decide holds
+    /// that lock. (The reader's send is awaited, 10 s at most.)
     #[tokio::test]
     async fn the_decision_is_heard_before_any_client_is_told() {
         for others in [false, true] {
@@ -746,6 +748,8 @@ mod tests {
             let told = vec![attach_event::Event::Log(b"declined".to_vec())];
             let heard = |_: &[sem::Client], _| {
                 assert!(declined.try_recv().is_err(), "told first, others {others}");
+                let open = replay.shared.inner.try_lock().is_ok();
+                assert!(!open, "told first, others {others}");
             };
             replay.decide(told, true, false, heard).await;
             let told = tokio::time::timeout(Duration::from_secs(10), declined.recv()).await;
