@@ -25,6 +25,8 @@ use crate::errors::{Result, err_msg};
 use crate::proto::{BuildProfile, BuildRequest, BuildUsage};
 
 #[cfg(test)]
+mod replay;
+#[cfg(test)]
 mod tests;
 
 /// The record's result table, the one the fold reads, as `user_version`
@@ -349,7 +351,6 @@ fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>> {
     } else {
         "NULL, NULL"
     };
-    let (used, mut read) = (Used::default(), 0);
     // Rows without WIDEN's columns do not say if they declared
     // big-parallel or were frozen, nor rows written before frozen time
     // was: not.
@@ -358,9 +359,37 @@ fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>> {
     } else {
         "NULL, 0"
     };
+    let used = Used::default();
+    let read = each_run(&conn, (wider, ran), |_, run| match &run.on {
+        Some((on, quiet)) => used.ran(&run.req, Some(&run.usage), on, *quiet),
+        None => used.result(&run.req, run.exit_code, &run.usage),
+    })?;
+    Ok(Some(Folded { used, lacks, read }))
+}
+
+/// A result row's run, as the record holds it: its request, exit code
+/// and what it used, and, for a run that succeeded where the row names
+/// them, the worker it ran on with whether its dispatch was quiet.
+struct Run {
+    req: BuildRequest,
+    exit_code: i32,
+    usage: BuildUsage,
+    on: Option<(String, bool)>,
+}
+
+/// Each result row's run in the record `conn`, with the unix time in
+/// milliseconds the hub took it, in the order the rows were written;
+/// the rows read. `wider` names the declared and frozen columns, `ran`
+/// the worker's and quiet's, or NULLs.
+fn each_run(
+    conn: &Connection,
+    (wider, ran): (&str, &str),
+    mut f: impl FnMut(i64, Run),
+) -> rusqlite::Result<u64> {
+    let mut read = 0;
     let mut rows = conn.prepare(&format!(
-        "SELECT system, name, exit_code, wall_ms, cpu_usec, peak_memory_bytes, oom_killed, \
-         {wider}, {ran} FROM result ORDER BY id"
+        "SELECT at_ms, system, name, exit_code, wall_ms, cpu_usec, peak_memory_bytes, \
+         oom_killed, {wider}, {ran} FROM result ORDER BY id"
     ))?;
     let mut rows = rows.query([])?;
     while let Some(r) = rows.next()? {
@@ -369,29 +398,36 @@ fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>> {
             let x: i64 = r.get(i)?;
             u64::try_from(x).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(i, x))
         };
-        let declares = r.get::<_, Option<bool>>(7)?.unwrap_or_default();
+        let declares = r.get::<_, Option<bool>>(8)?.unwrap_or_default();
         let features = declares.then(|| "big-parallel".to_owned());
         let req = BuildRequest {
-            system: r.get(0)?,
-            outputs: [("out".to_owned(), format!("-{}", r.get::<_, String>(1)?))].into(),
+            system: r.get(1)?,
+            outputs: [("out".to_owned(), format!("-{}", r.get::<_, String>(2)?))].into(),
             required_features: features.into_iter().collect(),
             ..Default::default()
         };
         let usage = BuildUsage {
-            wall_ms: count(3)?,
-            cpu_usec: count(4)?,
-            peak_memory_bytes: count(5)?,
-            oom_killed: r.get(6)?,
-            frozen_ms: count(8)?,
+            wall_ms: count(4)?,
+            cpu_usec: count(5)?,
+            peak_memory_bytes: count(6)?,
+            oom_killed: r.get(7)?,
+            frozen_ms: count(9)?,
             profile: None,
         };
-        let exit_code: i32 = r.get(2)?;
-        match r.get::<_, Option<String>>(9)? {
-            Some(on) if exit_code == 0 => used.ran(&req, Some(&usage), &on, r.get(10)?),
-            _ => used.result(&req, exit_code, &usage),
-        }
+        let exit_code: i32 = r.get(3)?;
+        let on = match r.get::<_, Option<String>>(10)? {
+            Some(on) if exit_code == 0 => Some((on, r.get(11)?)),
+            _ => None,
+        };
+        let run = Run {
+            req,
+            exit_code,
+            usage,
+            on,
+        };
+        f(r.get(0)?, run);
     }
-    Ok(Some(Folded { used, lacks, read }))
+    Ok(read)
 }
 
 /// A record's fold, the rows it read, and what the record lacks of

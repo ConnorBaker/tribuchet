@@ -12,7 +12,11 @@ mod order;
 mod speed;
 mod used;
 pub(super) use order::enqueue;
+#[cfg(test)]
+pub(super) use speed::BOUND;
 pub(super) use speed::quiet;
+#[cfg(test)]
+pub(super) use used::key;
 pub(super) use used::{Expected, Used, declared, name_of};
 
 use std::cmp;

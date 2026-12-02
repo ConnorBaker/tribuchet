@@ -220,7 +220,7 @@ fn prefixes(stem: &str) -> impl Iterator<Item = &str> {
     stem.rmatch_indices('-').map(move |(i, _)| &stem[..i])
 }
 
-fn key(req: &BuildRequest) -> Option<String> {
+pub(in crate::hub) fn key(req: &BuildRequest) -> Option<String> {
     Some(format!("{}/{}", req.system, stem(name_of(req)?)))
 }
 
