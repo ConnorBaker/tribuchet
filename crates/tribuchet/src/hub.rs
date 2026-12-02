@@ -54,6 +54,15 @@ const WORKER_SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
 /// that died before the job's assignment was sent.
 const MAX_JOB_ATTEMPTS: u32 = 3;
 
+/// `testlog` for a test outside `hub`: the first line containing
+/// `needle` that `f` logs on this thread.
+#[cfg(test)]
+pub(crate) fn logged(needle: &str, f: impl FnOnce()) -> String {
+    testlog::capture();
+    f();
+    testlog::line(needle)
+}
+
 /// In tailscale mode the hub asks tailscaled who the peer is on every
 /// session and uses that as the worker name; mTLS mode trusts the
 /// transport layer (only certs signed by our CA can connect) and the
