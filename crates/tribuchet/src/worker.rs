@@ -199,6 +199,7 @@ impl WorkerCtx {
                     return None;
                 }
                 e.cancelled = false;
+                e.adoption += 1;
                 e.build_id.clone_from(&a.build_id);
                 e.out_tx = Some(out_tx.clone());
                 e.awaited = true;

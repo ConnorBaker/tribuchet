@@ -449,6 +449,7 @@ fn launch_build(
             adopting: false,
             adopt_call: None,
             delivering: false,
+            adoption: 0,
             asked_by: None,
             dir: build.dir.clone(),
             // execute() streams the log live itself
