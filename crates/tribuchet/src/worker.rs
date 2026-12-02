@@ -37,7 +37,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -68,6 +68,9 @@ const CANCELLED: &str = "build cancelled";
 /// Connection to the local nix-daemon; one per active build so its
 /// temp roots live exactly as long as the build.
 type DaemonConn = DaemonClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>;
+
+/// Numbers adoptions: none twice in the worker.
+static ADOPTIONS: AtomicU64 = AtomicU64::new(1);
 
 /// Per-process context threaded through builds.
 struct WorkerCtx {
@@ -165,8 +168,9 @@ impl WorkerCtx {
     }
 
     /// Re-point an already-held build (same dedupe key) at the
-    /// assignment's new build_id and session; if one existed, whether
-    /// its run has finished.
+    /// assignment's new build_id and session: if one existed, its
+    /// adoption number and whether its run has finished. Nothing is
+    /// delivered to it before it asks (try_deliver).
     /// A tailer streams the log to the new session from the persisted
     /// offset and keeps following it. A cancel belongs to the job it
     /// was sent for: its kept result is no other job's (the build is
@@ -175,7 +179,7 @@ impl WorkerCtx {
         self: &Arc<Self>,
         a: &BuildAssignment,
         out_tx: &mpsc::Sender<WorkerMessage>,
-    ) -> Option<bool> {
+    ) -> Option<(u64, bool)> {
         let mut map = self.resumable.lock().unwrap();
         match map.get_mut(&a.dedupe_key) {
             Some(e) => {
@@ -199,7 +203,9 @@ impl WorkerCtx {
                     return None;
                 }
                 e.cancelled = false;
-                e.adoption += 1;
+                // No result goes to the new session before it asks.
+                e.adoption = ADOPTIONS.fetch_add(1, Ordering::Relaxed);
+                (e.resuming, e.delivered) = (true, false);
                 e.build_id.clone_from(&a.build_id);
                 e.out_tx = Some(out_tx.clone());
                 e.awaited = true;
@@ -216,7 +222,7 @@ impl WorkerCtx {
                     e.dir.clone(),
                     out_tx.clone(),
                 ));
-                Some(e.finished.is_some())
+                Some((e.adoption, e.finished.is_some()))
             }
             None => None,
         }

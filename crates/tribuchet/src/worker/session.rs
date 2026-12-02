@@ -395,14 +395,14 @@ async fn handle_assignment(
     // Resumed has its room first, so that the result cannot pass it.
     let room = out_tx.reserve().await;
     let room = room.map_err(|_| err_msg("hub connection lost"))?;
-    if let Some(finished) = ctx.adopt_assignment(&a, out_tx) {
+    if let Some((adoption, finished)) = ctx.adopt_assignment(&a, out_tx) {
         tracing::info!(id = a.build_id, key = a.dedupe_key, "build resumed");
         room.send(msg(worker_message::Msg::Resumed(Resumed {
             build_id: a.build_id.clone(),
             finished,
         })));
         let ctx = ctx.clone();
-        tokio::task::spawn_blocking(move || try_deliver(&ctx, &a.dedupe_key));
+        tokio::task::spawn_blocking(move || try_deliver(&ctx, &a.dedupe_key, Some(adoption)));
         return Ok(None);
     }
     drop(room);
@@ -450,7 +450,8 @@ fn launch_build(
             adopt_call: None,
             delivering: false,
             adoption: 0,
-            asked_by: None,
+            delivered: false,
+            resuming: false,
             dir: build.dir.clone(),
             // execute() streams the log live itself
             log_tail: None,
