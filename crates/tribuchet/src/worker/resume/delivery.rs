@@ -102,6 +102,10 @@ pub(in crate::worker) struct ResumableBuild {
     /// Replays the log to the resumed session; joined before the
     /// result is delivered so logs arrive first.
     pub(in crate::worker) log_tail: Option<LogTail>,
+    /// The hub cancelled the run, which has not ended
+    /// (session::handle_cancel); an assignment voids that while the
+    /// run's loop has not taken the flag (adopt_assignment).
+    pub(in crate::worker) cancelled: bool,
 }
 
 impl ResumableBuild {
@@ -126,6 +130,7 @@ impl ResumableBuild {
                 asked_by: None,
                 dir,
                 log_tail: None,
+                cancelled: false,
             },
         );
     }
@@ -248,17 +253,28 @@ pub(in crate::worker) struct PackedOutput {
 /// normal execute path and re-adopted builds.
 pub(in crate::worker) fn record_finished(ctx: &Arc<WorkerCtx>, key: &str, fin: FinishedBuild) {
     // build_id may have changed via a resume assignment meanwhile
-    let build_id = {
-        let map = ctx.resumable.lock().unwrap();
-        map.get(key).map(|e| e.build_id.clone())
+    let build_id = match ctx.resumable.lock().unwrap().get(key) {
+        Some(e) if e.dir == fin.dir => Some(e.build_id.clone()),
+        _ => None,
     };
     // Written under no lock, so no assignment, cancel or heartbeat
     // waits on the disk. The reaper and an ack remove only builds that
     // have their result, so neither takes this one before it is set.
-    if let Some(build_id) = build_id {
-        persist_finished(key, &build_id, &fin);
-        if let Some(e) = ctx.resumable.lock().unwrap().get_mut(key) {
-            e.finished = Some(Arc::new(fin));
+    if let Some(build_id) = &build_id {
+        persist_finished(key, build_id, &fin);
+    }
+    {
+        let mut map = ctx.resumable.lock().unwrap();
+        match map.get_mut(key) {
+            // A run killed for a Cancel whose key an assignment took
+            // (adopt_assignment): no result, its dir goes.
+            Some(e) if e.dir != fin.dir => {
+                drop(map);
+                remove_build_dir(&fin.dir);
+                return;
+            }
+            Some(e) => (e.finished, e.cancelled) = (Some(Arc::new(fin)), false),
+            None => {}
         }
     }
     // A cancel flag the abort loop did not get to consume (the build
