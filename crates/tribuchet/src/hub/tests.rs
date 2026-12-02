@@ -516,6 +516,9 @@ async fn a_build_ended_by_an_error_stays_counted_as_sent() {
 async fn a_take_after_a_declaration_of_nothing_stops_at_nothing() {
     let mut s = session(queued(8), &[]).await;
     let others_run = || tokio::time::sleep(Duration::from_millis(1));
+    // The session's read of strays at its registration takes the queue
+    // first: it ends, and worker_loop waits with nothing declared.
+    others_run().await;
     // The queue is held: worker_loop waits for it in take_job_by_key.
     let queue = s.state.queue.lock().await;
     s.to_hub.send(request_job(1, Some(0))).await.unwrap();
