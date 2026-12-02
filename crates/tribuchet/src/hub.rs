@@ -40,6 +40,8 @@ mod relay;
 #[cfg(test)]
 mod result_gone;
 #[cfg(test)]
+mod route_wait_tests;
+#[cfg(test)]
 mod send_wait_tests;
 mod serve;
 #[cfg(test)]
@@ -103,6 +105,14 @@ struct CapsGuard {
 }
 
 impl CapsGuard {
+    /// A session registered with nothing declared, for tests written
+    /// before #224/#230 gave `new` its room (union-trial shape fix).
+    #[cfg(test)]
+    fn bare(state: Arc<HubState>, caps: WorkerCaps) -> Self {
+        let room = Room::new(Arc::default(), caps.clone(), &Router::default(), None);
+        Self::new(state, caps, room)
+    }
+
     fn new(state: Arc<HubState>, caps: WorkerCaps, room: Room) -> Self {
         let id = state.next_worker_id.fetch_add(1, Ordering::Relaxed);
         state.worker_caps.lock().unwrap().insert(id, caps.clone());
@@ -241,6 +251,7 @@ fn msg_build_id(msg: &worker_message::Msg) -> Option<&str> {
 
 /// Demux worker messages to their builds and enforce the session-wide
 /// silence deadline; closes every build channel on the way out.
+/// A build that takes no message for that long ends the session too.
 async fn route_loop(
     mut in_rx: mpsc::Receiver<WorkerMessage>,
     router: Router,
@@ -301,7 +312,15 @@ async fn route_loop(
         let tx = router.builds.lock().unwrap().get(&id).cloned();
         if let Some(tx) = tx {
             // send error = job already ended; drop the message
-            drop(tx.send(m).await);
+            let sent = tokio::time::timeout(WORKER_SILENCE_TIMEOUT, tx.send(m)).await;
+            if sent.is_err() {
+                tracing::warn!(
+                    id,
+                    "build took no worker message for {}s; ending the session",
+                    WORKER_SILENCE_TIMEOUT.as_secs()
+                );
+                break;
+            }
         } else {
             tracing::warn!(id, "dropping worker message for unknown build");
         }

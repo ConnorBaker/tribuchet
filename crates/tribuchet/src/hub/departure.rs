@@ -19,7 +19,7 @@ fn a_departure_is_recorded_while_the_worker_is_still_connected() {
         systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
         max_jobs: 1,
     };
-    let guard = CapsGuard::new(state.clone(), caps, Arc::default());
+    let guard = CapsGuard::bare(state.clone(), caps);
     let id = guard.id;
     let poisoner = state.clone();
     thread::spawn(move || {

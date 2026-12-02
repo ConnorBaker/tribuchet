@@ -32,8 +32,8 @@ async fn a_worker_whose_heartbeat_declares_no_slot_counts_as_without_slots() {
         systems: HashMap::new(),
         max_jobs,
     };
-    let _other = CapsGuard::new(state.clone(), caps("other", 0), Arc::default());
-    let guard = CapsGuard::new(state.clone(), caps("w", 1), Arc::default());
+    let _other = CapsGuard::bare(state.clone(), caps("other", 0));
+    let guard = CapsGuard::bare(state.clone(), caps("w", 1));
     let id = guard.id;
     assert_eq!(without_slots(&state).await.as_deref(), Some("1"));
     for (slots, want) in [(0, "2"), (1, "1")] {
