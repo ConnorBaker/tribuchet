@@ -49,7 +49,8 @@ pub(super) fn wait_for_agent(
                 tracing::warn!(id = st.build_id, "killing the build: {}", chain(&e));
             }
             drop(build);
-            if let Err(e) = agents::cleanup(socket, &st.build_id) {
+            // Killed and answered just now: Cleanup waits as before.
+            if let Err(e) = agents::cleanup(socket, &st.build_id, None) {
                 tracing::warn!(id = st.build_id, "cleaning up the build: {}", chain(&e));
             }
             ctx.agents.release(socket.clone());
