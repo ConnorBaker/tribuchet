@@ -236,7 +236,8 @@ for it.
 Worker redeploys are plain unit restarts: builds run under the
 per-uid agent services, which hold the log and exit status until a
 worker collects them, and resume state is persisted in the build
-dirs. The replacement worker re-adopts running builds from their
+dir of each run (`builds/<id>.<n>`, a new one for each run of a build
+id). The replacement worker re-adopts running builds from their
 agents, supervises them to completion and redelivers finished
 results. A worker runs min(`max-jobs`, reachable agents) builds. The
 builds it adopts all count, also those past that bound: it starts no
