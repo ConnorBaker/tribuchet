@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
@@ -59,11 +59,26 @@ fn another_job_does_not_adopt_a_cancelled_result() {
         ctx.adopt_assignment(&assignment("second"), &tx).is_none(),
         "another job was handed the cancelled result"
     );
+    // As cef's cancel.rs row 3: the result stays, not handed over, until
+    // the key runs anew; that launch removes its dir.
     assert!(
-        ctx.resumable.lock().unwrap().is_empty(),
-        "the build is kept"
+        ctx.resumable.lock().unwrap().contains_key(KEY),
+        "the build went before its key ran anew"
     );
-    assert!(!dir.exists(), "the build dir is kept");
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let _in = rt.enter();
+    let mut anew = ResumableBuild::default();
+    (anew.build_id, anew.dir) = ("second".into(), state.path().join("builds/second"));
+    ResumableBuild::launch(&ctx, KEY.into(), anew);
+    // Bounded as awaited_tests.rs await_delivery.
+    let began = Instant::now();
+    while dir.exists() {
+        assert!(
+            began.elapsed() < Duration::from_mins(1),
+            "the build dir is kept"
+        );
+        std::thread::yield_now();
+    }
 }
 
 /// A kept result that is not a cancel's is every job's, as before:

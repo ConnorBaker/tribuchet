@@ -458,9 +458,11 @@ fn a_run_killed_for_a_cancel_is_not_adopted() {
     let (later, _) = mpsc::channel(8);
     let adopted = ctx.adopt_assignment(&assignment("later"), &later);
     assert!(adopted.is_none(), "adopted the killed run");
+    // As cef's cancel.rs rows 1 and 3: the run stays, not adopted, until
+    // its key runs anew; that launch removes the run's dir.
     let kept = ctx.resumable.lock().unwrap().contains_key("k");
-    assert!(!kept, "kept the killed run");
-    assert!(!dir.exists(), "kept the killed run's dir");
+    assert!(kept, "dropped the killed run before its key ran anew");
+    run_anew(&ctx, state.path(), &dir);
 }
 
 /// A run that failed for another reason is a result like any other:
@@ -492,6 +494,24 @@ fn cancelled_run(state: &Path) -> (Arc<WorkerCtx>, Session, FinishedBuild) {
 /// (abort_reason).
 fn take_the_flag(ctx: &WorkerCtx) {
     ctx.cancelled.lock().unwrap().remove("k");
+}
+
+/// The key "k" runs anew as build "later" (launch_build registers it),
+/// and the killed run's `dir` goes, within await_delivery's bound.
+fn run_anew(ctx: &Arc<WorkerCtx>, state: &Path, dir: &Path) {
+    let rt = runtime::Builder::new_current_thread().build().unwrap();
+    let _in = rt.enter();
+    let mut anew = ResumableBuild::default();
+    (anew.build_id, anew.dir) = ("later".into(), state.join("builds/later"));
+    ResumableBuild::launch(ctx, "k".into(), anew);
+    let began = Instant::now();
+    while dir.exists() {
+        assert!(
+            began.elapsed() < Duration::from_mins(1),
+            "kept the killed run's dir"
+        );
+        thread::yield_now();
+    }
 }
 
 /// A Cancel the run's loop has not taken is void for an assignment of
@@ -528,9 +548,11 @@ fn a_run_whose_kill_is_on_its_way_is_not_adopted() {
     let adopted = ctx.adopt_assignment(&assignment("later"), &later);
     assert!(adopted.is_none(), "adopted the run being killed");
     record_finished(&ctx, "k", fin);
+    // As cef's cancel.rs rows 1 and 3: the run stays, not adopted, until
+    // its key runs anew; that launch removes the run's dir.
     let kept = ctx.resumable.lock().unwrap().contains_key("k");
-    assert!(!kept, "kept the killed run");
-    assert!(!dir.exists(), "kept the killed run's dir");
+    assert!(kept, "dropped the killed run before its key ran anew");
+    run_anew(&ctx, state.path(), &dir);
 }
 
 /// A run killed after its key ran anew leaves the new run's entry as it
