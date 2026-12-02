@@ -488,7 +488,7 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         fod_network: opts.fod_network.clone(),
         max_silent_time: Duration::from_secs(opts.max_silent_time_secs),
         max_log_size: opts.max_log_size,
-        build_timeout: opts.build_timeout_secs.map(Duration::from_secs),
+        build_timeout: (opts.build_timeout_secs).map(|t| Duration::from_secs(t.get())),
         build_memory_max_bytes: opts.build_memory_max_bytes,
         agents: lease::Pool::new(opts.agent_sockets.clone(), opts.max_jobs.max(1) as usize),
         arbiter: arbiter::Arbiter::new(),

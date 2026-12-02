@@ -482,13 +482,6 @@ impl Replay {
         let names: BTreeSet<_> = open.map(|s| s.owner.clone()).collect();
         names.into_iter().collect()
     }
-}
-
-impl Drop for Replay {
-    fn drop(&mut self) {
-        self.shared.dropped.store(true, Ordering::Relaxed);
-        self.shared.grew.notify_waiters();
-    }
 
     /// Note whether the build has a client at the check at `now`: it has
     /// had none since the first check that found none, across
@@ -515,6 +508,13 @@ impl Drop for Replay {
             Some(run) if resumed => run,
             _ => *h.run.insert(now),
         }
+    }
+}
+
+impl Drop for Replay {
+    fn drop(&mut self) {
+        self.shared.dropped.store(true, Ordering::Relaxed);
+        self.shared.grew.notify_waiters();
     }
 }
 

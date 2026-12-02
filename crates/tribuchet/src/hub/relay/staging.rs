@@ -6,6 +6,7 @@ mod bulk_tests;
 
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
+use std::mem;
 use std::pin::Pin;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};

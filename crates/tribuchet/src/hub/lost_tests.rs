@@ -73,7 +73,7 @@ async fn a_lost_key_runs_alone_on_a_limited_worker() {
         session(&state, "b", LIMIT, &[]),
     );
     state.lost.mark("k1");
-    let busy = state.dispatched(a.id, &job(9));
+    let busy = state.resident(a.id, &job(9));
     let _c1 = queue(&state, &[1]).await;
     assert!(
         take(&state, &a).await.is_none(),
@@ -87,7 +87,7 @@ async fn a_lost_key_runs_alone_on_a_limited_worker() {
     );
     let alone = (take(&state, &b).await).expect("the lost key not given to an empty worker");
     assert_eq!(alone.key, "k1");
-    let running = state.dispatched(b.id, &alone);
+    let running = state.resident(b.id, &alone);
     assert!(
         take(&state, &b).await.is_none(),
         "a build went beside the lost key's"
@@ -113,8 +113,8 @@ async fn one_worker_drains_at_a_time_until_its_session_ends() {
         session(&state, "c", LIMIT, &[]),
     );
     let _busy = (
-        state.dispatched(a.id, &job(8)),
-        state.dispatched(c.id, &job(9)),
+        state.resident(a.id, &job(8)),
+        state.resident(c.id, &job(9)),
     );
     state.lost.mark("k1");
     let _c1 = queue(&state, &[1]).await;
@@ -140,12 +140,12 @@ async fn one_worker_drains_at_a_time_until_its_session_ends() {
 async fn an_unlimited_worker_takes_a_lost_key_as_any_other() {
     let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
     let u = session(&state, "u", None, &[]);
-    let _busy = state.dispatched(u.id, &job(9));
+    let _busy = state.resident(u.id, &job(9));
     state.lost.mark("k1");
     let _c = queue(&state, &[1, 2]).await;
     let lost = take(&state, &u).await.expect("a lost key held back");
     assert_eq!((lost.key.as_str(), drain(&state)), ("k1", None));
-    let _running = state.dispatched(u.id, &lost);
+    let _running = state.resident(u.id, &lost);
     let next = take(&state, &u).await.map(|j| j.key);
     assert_eq!(
         next.as_deref(),

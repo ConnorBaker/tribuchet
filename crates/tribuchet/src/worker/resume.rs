@@ -285,9 +285,9 @@ pub(super) fn sweep_orphaned_agent_builds(ctx: &Arc<WorkerCtx>, sockets: Vec<Pat
         // Cleanup is slow. Run it in the background, with the agent
         // reserved, so the hub connection is not delayed.
         let lease = ctx.agents.lease_this(&socket);
+        let within = orphan_cleanup_time(ctx.build_timeout);
         tokio::task::spawn_blocking(move || {
             let _ = agents::kill(&socket, &id);
-            let within = orphan_cleanup_time(ctx.build_timeout);
             let cleaned = agents::cleanup(&socket, &id, within);
             // As after a build: an agent lost in a bounded Cleanup goes
             // to the rescan, not to the next build.

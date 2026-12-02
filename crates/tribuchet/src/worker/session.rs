@@ -5,6 +5,7 @@ mod negotiate_tests;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -83,7 +84,7 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
             cores: cores(),
             build_memory: build_memory(Path::new("/proc/meminfo"), Path::new("/sys/fs/cgroup")),
             caps: system_caps(opts, ctx),
-            build_timeout_secs: opts.build_timeout_secs,
+            build_timeout_secs: opts.build_timeout_secs.map(NonZeroU64::get),
             resumable_keys: ctx.resumable_keys(),
             max_jobs: u32::try_from(ctx.agents.room().capacity).unwrap_or(u32::MAX),
             session: session.clone(),

@@ -653,7 +653,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
         let taken = (expected.milli, expected.bytes);
         let in_rx = router.register(&job.id, taken, cores, expected.secs, k, owners);
         wake_all(&state.rooms);
-        let resident = state.dispatched(worker_id, &job);
+        let resident = state.resident(worker_id, &job);
         let supervise = supervise_job(
             state.clone(),
             job,
@@ -862,6 +862,7 @@ async fn supervise_job(
     }
     if gone || dead {
         // What the dispatch said settles how its loss counts (losses.rs).
+        let worker = (worker.0, worker.1);
         let Some(job) = losses::lost(&state, job, &dispatch, gone, worker).await else {
             return;
         };

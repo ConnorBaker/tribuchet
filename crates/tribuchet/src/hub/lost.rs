@@ -156,7 +156,7 @@ impl HubState {
 
     /// `job` went to session `id`; alone there if its key is lost and
     /// the session limited.
-    pub(super) fn dispatched(self: &Arc<Self>, id: u64, job: &Job) -> Resident {
+    pub(super) fn resident(self: &Arc<Self>, id: u64, job: &Job) -> Resident {
         let alone = self.limited(id) && self.lost.has(&job.key);
         let mut residence = self.residence.lock().unwrap();
         let (builds, lone) = residence.sessions.entry(id).or_default();

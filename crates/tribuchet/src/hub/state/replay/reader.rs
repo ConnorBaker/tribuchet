@@ -60,7 +60,7 @@ pub(super) async fn read(shared: Arc<Shared>, tx: EventTx, late: bool) {
     'log: loop {
         let grew = shared.grew.notified();
         let dropped = shared.dropped.load(Ordering::Relaxed);
-        let inner = shared.inner.lock().await;
+        let mut inner = shared.inner.lock().await;
         let (next, ended) = (inner.next(&tx, dropped), inner.ended);
         drop(inner);
         let ev = match next {

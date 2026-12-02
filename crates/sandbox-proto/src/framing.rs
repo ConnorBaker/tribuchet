@@ -410,6 +410,7 @@ mod tests {
         let reply = reply::Reply::Start(StartReply {
             pid: 42,
             scratch_dir: "/scratch/b1".into(),
+            rpc_listener: false,
         });
         let (sent, got, a) = signalled(timeout, op, |n| match n {
             20 => {
