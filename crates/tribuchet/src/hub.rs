@@ -28,6 +28,8 @@ use crate::proto::{
     worker_message,
 };
 
+#[cfg(test)]
+mod abandon_tests;
 mod chunkcache;
 #[cfg(test)]
 mod departure;
