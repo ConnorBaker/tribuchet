@@ -89,7 +89,7 @@ fn a_result_stays_when_its_session_closed() {
         .unwrap();
     let (c, held) = (ctx.clone(), Some(("k".into(), fin)));
     let served = move || answer_need(&c, held, "b".into(), &HASH, (&tx, &tx));
-    rt.block_on(tokio::task::spawn_blocking(served)).unwrap();
+    rt.block_on(rt.spawn_blocking(served)).unwrap();
     assert!(ctx.resumable.lock().unwrap().contains_key("k"), "dropped");
     assert!(dir.exists(), "its build dir is gone");
 }

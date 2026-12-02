@@ -25,10 +25,21 @@ pub(super) type Half = (
 
 /// The Session of a test written for one stream: the hub's bulk goes
 /// to `out_tx` with its control, and the worker's half stays open and
-/// sends nothing (integration's tests/slow_link.rs:101 form).
+/// beats, as a worker's does (integration's tests/slow_link.rs form).
 #[cfg(test)]
 pub(super) fn one_stream(out_tx: mpsc::Sender<Result<HubMessage, Status>>) -> Half {
     let (to_hub, bulk_rx) = mpsc::channel(1);
+    let beat = to_hub.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(chunkio::HEARTBEAT);
+        loop {
+            every.tick().await;
+            let sent = beat.try_send(WorkerMessage::default());
+            if let Err(mpsc::error::TrySendError::Closed(_)) = sent {
+                break;
+            }
+        }
+    });
     std::mem::forget(to_hub);
     (out_tx, bulk_rx)
 }

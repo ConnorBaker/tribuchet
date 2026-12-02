@@ -318,7 +318,9 @@ async fn an_error_on_a_live_session_declines_the_build() {
         .send(result)
         .unwrap();
     let (out_tx, mut out_rx) = mpsc::channel(64);
-    let sess = session();
+    // The session lives: both its halves, the bulk too.
+    let (bulk, _bulk_rx) = mpsc::channel(1);
+    let sess = Arc::new(WorkerSession::new(chunkio::Bulk(bulk)));
     let worker = (0, "w1".to_owned(), false);
     let adm = Arc::default();
     supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
@@ -446,7 +448,10 @@ async fn taken(state: &Arc<HubState>, how: Take) -> Option<(Job, CapsGuard)> {
 /// pending; or, once it is no longer handed out, what its client was
 /// told last.
 async fn after_losses(lost: &[(Take, Said)], last: Take) -> Result<(u32, u32, bool), String> {
-    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    // No grace: a take refused only to wait for a worker's return would
+    // read as a build no longer handed out (restarted_worker_gets_its_
+    // build_back tests the grace).
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
     let mut job = job(Arc::default());
     job.req.outputs = [("out".to_owned(), OUT.to_owned())].into();
     let mut client = job.replay.subscribe().await;
