@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
 use tonic::Status;
 
-use super::{Delivery, EventTx, Next, SUB_STALL, Shared, TRUNCATED};
+use super::{Delivery, EventTx, Next, SUB_STALL, Shared, TRUNCATED, caught_up, is_verdict};
 use crate::proto::{AttachEvent, attach_event};
 
 /// The delivery's event `i` from the chunk cache, read off the runtime's
@@ -54,16 +54,22 @@ pub(super) async fn read(shared: Arc<Shared>, tx: EventTx, late: bool) {
     // Told of its gap since it was last sent anything; a late
     // subscriber was told as it joined.
     let mut told = late;
+    // Behind the log at some point (joined past the cap, or the cap
+    // overtook it): its verdict is logged as a catch-up.
+    let mut behind = late;
     'log: loop {
         let grew = shared.grew.notified();
         let dropped = shared.dropped.load(Ordering::Relaxed);
-        let next = shared.inner.lock().await.next(&tx, dropped);
+        let inner = shared.inner.lock().await;
+        let (next, ended) = (inner.next(&tx, dropped), inner.ended);
+        drop(inner);
         let ev = match next {
             Next::Send(ev) => Ok(ev),
             Next::Cached(delivery, i) => cached(&shared.id, delivery, i).await,
             Next::Missed(restarts) => {
                 let note = (!told).then(|| attach_event::Event::Log(TRUNCATED.into()));
                 told = true;
+                behind = true;
                 let restarts = restarts.into_iter().map(attach_event::Event::OutputRestart);
                 for ev in note.into_iter().chain(restarts) {
                     if !send(&shared, &tx, Ok(AttachEvent { event: Some(ev) })).await {
@@ -79,8 +85,14 @@ pub(super) async fn read(shared: Arc<Shared>, tx: EventTx, late: bool) {
             Next::End => break,
         };
         told = false;
-        let refused = ev.is_err();
-        if !send(&shared, &tx, ev).await || refused {
+        let (refused, verdict) = (ev.is_err(), ev.as_ref().is_ok_and(is_verdict));
+        if !send(&shared, &tx, ev).await {
+            break;
+        }
+        if behind && verdict {
+            caught_up(&shared.id, ended);
+        }
+        if refused {
             break;
         }
     }

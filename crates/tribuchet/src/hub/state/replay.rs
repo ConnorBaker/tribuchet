@@ -6,8 +6,11 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::time::Instant;
 use tonic::Status;
 
+#[path = "replay/caught_up.rs"]
+mod caught_up;
 #[path = "replay/delivery.rs"]
 mod delivery;
 #[cfg(test)]
@@ -16,6 +19,7 @@ mod late;
 #[path = "replay/reader.rs"]
 mod reader;
 
+use caught_up::{caught_up, is_verdict};
 pub(in crate::hub) use delivery::Delivery;
 use reader::read;
 
@@ -84,7 +88,8 @@ struct ReplayInner {
     /// Tests set a small cap in place of MAX_REPLAY_BYTES.
     cap: Option<usize>,
     subs: Vec<Sub>,
-    done: bool,
+    /// When the log ended (`finish`), the first time.
+    ended: Option<Instant>,
     /// The delivery under way, from its first event until a requeue.
     delivery: Option<Arc<Delivery>>,
     /// The number after the last OutputRestart: what a requeue took
@@ -126,13 +131,16 @@ fn event_size(ev: &attach_event::Event) -> usize {
 impl ReplayInner {
     /// Push out the oldest events until `sz` more bytes fit; a
     /// subscriber that has not taken them is behind the buffer.
-    fn make_room(&mut self, sz: usize) {
+    fn make_room(&mut self, sz: usize, id: &str) {
         let cap = self.cap.unwrap_or(MAX_REPLAY_BYTES);
         while self.bytes + sz > cap
             && let Some(oldest) = self.events.front()
         {
             if self.base == 0 {
-                tracing::warn!("replay buffer cap reached; subscribers behind it miss log lines");
+                tracing::warn!(
+                    id,
+                    "replay buffer cap reached; subscribers behind it miss log lines"
+                );
             }
             self.bytes -= oldest.event.as_ref().map_or(0, event_size);
             self.events.pop_front();
@@ -167,7 +175,7 @@ impl ReplayInner {
                 sub.next += 1;
                 Next::Send(ev.clone())
             }
-            None if self.done || dropped => Next::End,
+            None if self.ended.is_some() || dropped => Next::End,
             None => Next::Wait,
         }
     }
@@ -184,16 +192,6 @@ impl ReplayInner {
 }
 
 impl Replay {
-    pub(in crate::hub) fn new(id: String) -> Self {
-        let shared = Shared {
-            id,
-            ..Shared::default()
-        };
-        Self {
-            shared: shared.into(),
-        }
-    }
-
     /// Append `ev` to the log and wake the readers; waits for no
     /// subscriber. At the cap the oldest events go: a subscriber that has
     /// not taken them is kept, behind the buffer.
@@ -204,7 +202,7 @@ impl Replay {
         }
         let ev = AttachEvent { event: Some(ev) };
         let mut inner = self.shared.inner.lock().await;
-        inner.make_room(sz);
+        inner.make_room(sz, &self.shared.id);
         if let Some(attach_event::Event::OutputRestart(path)) = &ev.event {
             if !inner.restarted.contains(path) {
                 inner.restarted.push(path.clone());
@@ -246,17 +244,13 @@ impl Replay {
         for ev in &inner.events {
             let _ = tx.try_send(Ok(ev.clone()));
         }
-        if inner.done {
+        if inner.ended.is_some() {
             // Finished without a verdict in the backlog (e.g. the job
             // was dropped as abandoned between the dedupe lookup and
             // this subscribe): an error beats a silently empty stream.
-            let concluded = inner.events.iter().any(|e| {
-                matches!(
-                    e.event,
-                    Some(attach_event::Event::ExitCode(_) | attach_event::Event::Error(_))
-                )
-            });
-            if !concluded {
+            if inner.events.iter().any(is_verdict) {
+                caught_up(&self.shared.id, inner.ended);
+            } else {
                 let _ = tx.try_send(Err(Status::unavailable(
                     "build is no longer in flight; resubmit",
                 )));
@@ -284,7 +278,7 @@ impl Replay {
     /// Close all subscriber streams, each after the rest of the log.
     pub(in crate::hub) async fn finish(&self) {
         let mut inner = self.shared.inner.lock().await;
-        inner.done = true;
+        inner.ended.get_or_insert_with(Instant::now);
         if let Some(kept) = &inner.delivery {
             tokio::spawn(delivery::unpin_after(Arc::downgrade(kept)));
         }
