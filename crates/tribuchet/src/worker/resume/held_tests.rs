@@ -22,7 +22,7 @@ use crate::proto::{
 };
 use crate::sockpath;
 use crate::worker::session::{beat, handle_cancel};
-use crate::worker::{CANCELLED, WorkerCtx, sandbox, unix_now};
+use crate::worker::{CANCELLED, WorkerCtx, hostname, sandbox, unix_now};
 
 mod assigned;
 
@@ -270,7 +270,7 @@ fn an_assigned_held_build_is_lost_once_its_agent_answers_without_it() {
     }
     let result = |m: &worker_message::Msg| matches!(m, worker_message::Msg::Result(_));
     assert!(!sent.iter().any(result), "a result was sent");
-    let name = crate::worker::hostname();
+    let name = hostname();
     let note = format!(
         "tribuchet: the build agent running this build on worker {name} does not answer; waiting for it\n"
     );

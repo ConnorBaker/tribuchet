@@ -532,14 +532,12 @@ async fn supervise_job(
         return;
     }
     let err = chain(&err);
-    // Neither a dead session nor a lost result (a transport loss) is a
-    // build verdict: requeue so this worker (by dedupe key) or another
-    // one picks it up, until a count's cap gives it up. A live session's
-    // error is the hub's own: one before the send, the hub failing to
-    // prepare the assignment (an input it lacks, or its daemon refused),
-    // is never the worker's loss, and gives the build up at once. Either
-    // half of the session failing is its death, as is a worker that takes
-    // nothing sent to it.
+    // A dead session or a lost result (a transport loss) is no build
+    // verdict: requeue for this worker (by key) or another, until a cap
+    // gives it up. A live session's error before the send (an input the
+    // hub lacks, its daemon refused) is the hub's own, never the worker's
+    // loss: the build is given up at once. Either half of the session
+    // failing is its death, as is a worker that takes nothing sent to it.
     let dead = silent || router.is_closed() || out_tx.is_closed() || bulk.is_closed();
     if dead && !dispatched {
         // The worker never got the assignment: no loss to count, and any

@@ -111,9 +111,8 @@ async fn unlisted(finished: bool, cancelled: bool, taker: &str) -> [(u32, u32); 
 /// session lives on, and the next dispatch starts it over. A started run
 /// so ended is a genuine loss, a finished one's result lost in transport,
 /// each counted once. Before a heartbeat after the Resumed, and while
-/// heartbeats list it, taken by key again or not, nothing changes. A
-/// build cancelled when its client left is requeued too. It is waited for
-/// no longer, so another worker takes it fresh as well.
+/// heartbeats list it (taken by key again or not), nothing changes. A
+/// build cancelled as its client left is requeued too, waited for no more.
 #[tokio::test(start_paused = true)]
 async fn a_resumed_build_its_worker_stops_listing_is_requeued() {
     assert_eq!(

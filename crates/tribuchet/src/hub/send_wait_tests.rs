@@ -11,6 +11,7 @@ use super::losses::Dispatch;
 use super::relay::{Inbox, WorkerSession, run_job, send};
 use super::state::{HubState, Job, Replay};
 use super::{WORKER_SILENCE_TIMEOUT, worker_loop};
+use crate::chunkio;
 use crate::proto::{
     AttachEvent, BuildRequest, CancelBuild, Register, RequestJob, SystemCaps, WorkerMessage,
     attach_event, hub_message, worker_message,
@@ -116,7 +117,7 @@ async fn an_assignment_that_has_room_is_sent_though_its_session_ended() {
             ctl: mpsc::unbounded_channel().1,
             bulk: mpsc::channel(1).1,
         };
-        let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
+        let sess = Arc::new(WorkerSession::new(chunkio::Bulk(out_tx.clone())));
         let mut dispatch = Dispatch::default();
         let to = (&out_tx, "w", 0);
         let res = run_job(&state, &job, to, in_rx, sess, false, &mut dispatch).await;

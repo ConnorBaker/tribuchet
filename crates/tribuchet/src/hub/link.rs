@@ -6,6 +6,8 @@
 mod tests;
 
 use std::collections::HashMap;
+#[cfg(test)]
+use std::mem;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, oneshot};
@@ -40,7 +42,7 @@ pub(super) fn one_stream(out_tx: mpsc::Sender<Result<HubMessage, Status>>) -> Ha
             }
         }
     });
-    std::mem::forget(to_hub);
+    mem::forget(to_hub);
     (out_tx, bulk_rx)
 }
 

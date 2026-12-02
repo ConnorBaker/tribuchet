@@ -5,7 +5,7 @@ use super::*;
 
 use crate::hub::relay::daemon::fake::{Daemon, hub_with};
 use crate::hub::testlog;
-use crate::proto::AttachEvent;
+use crate::proto::{AttachEvent, NETWORK};
 
 /// What a client was told so far, once its reader caught up.
 async fn told(
@@ -200,7 +200,7 @@ async fn a_given_up_build_answers_its_clients_in_the_core_as_in_the_hub() {
         let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
         // A fixed-output build goes only to a worker giving it a network
         // (submit.rs job_features): w1 does.
-        let network = HashSet::from([crate::proto::NETWORK.to_owned()]);
+        let network = HashSet::from([NETWORK.to_owned()]);
         let caps = WorkerCaps {
             name: "w1".into(),
             connected_at: Instant::now(),

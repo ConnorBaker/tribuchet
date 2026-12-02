@@ -4,6 +4,7 @@
 use super::super::super::losses::{self, Dispatch, Run};
 use super::super::super::submit::dedupe_key;
 use super::*;
+use crate::hub::give_up;
 use crate::proto::{BuildResult, DECLINE_EXIT_CODE, Need};
 
 /// A producer's request whose client's Nix says `can_local`.
@@ -232,7 +233,7 @@ async fn a_relayed_resubmission_unsaid_fails_where_the_hub_cannot_carry_it() {
         let (tx, mut events) = submit_open(&state, req).await;
         let job = state.take_job_by_key(&serving_caps(), back.id).await;
         let job = job.expect("not handed back by key");
-        let kept = crate::hub::give_up(&state, job, "the hub's error".into(), false).await;
+        let kept = give_up(&state, job, "the hub's error".into(), false).await;
         assert!(kept.is_none(), "kept");
         drop(tx);
         let got = verdict(&mut events).await;

@@ -404,14 +404,13 @@ impl Replay {
         Some((rx, client))
     }
 
-    /// Decide the build's answer at this instant: each client still
-    /// listening whose own Nix can build the key, if `local`, is declined:
-    /// its reader sends it the log so far, then `events`, and ends its
-    /// stream; the others listen on. No client joins after it (`join`),
-    /// unless `keep` and others listen: one that comes later starts a build
-    /// of its own. When no other is left, `events` are published as the
-    /// build's own, as a decline of every client was. How many were
-    /// declined, and how many others still listen.
+    /// Decide the build's answer now: each listening client whose own Nix
+    /// can build the key, if `local`, is declined (its reader sends the log
+    /// so far, then `events`, and ends its stream); the others listen on.
+    /// No client joins after (`join`) unless `keep` and others listen: a
+    /// later one starts a build of its own. With none left, `events` are
+    /// published as the build's own. How many were declined, how many
+    /// still listen.
     pub(in crate::hub) async fn decide(
         &self,
         events: Vec<attach_event::Event>,

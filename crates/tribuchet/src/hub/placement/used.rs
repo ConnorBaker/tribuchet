@@ -232,13 +232,11 @@ impl Used {
     }
 
     /// A run that succeeded on the worker named `on` and was delivered,
-    /// which `ran` already took: what follows a build is learned from
-    /// its running seconds (wall time less frozen time) in a worker of
-    /// factor 1's time, not longer for having run on a slow worker; from
-    /// its outputs and inputs; and from `sources`, the digest of the
-    /// content-addressed inputs it consumed. One without running time
-    /// measured nothing; nor one its worker's kernel OOM-killed, which
-    /// did not finish though it exited 0.
+    /// which `ran` already took: a build's follow is learned from its
+    /// running seconds (wall less frozen) at factor 1's time, from its
+    /// outputs and inputs, and from `sources`, the digest of the
+    /// content-addressed inputs it consumed. Not from a run that measured
+    /// no running time, nor one its kernel OOM-killed though it exited 0.
     pub(in crate::hub) fn follow(
         &self,
         req: &BuildRequest,

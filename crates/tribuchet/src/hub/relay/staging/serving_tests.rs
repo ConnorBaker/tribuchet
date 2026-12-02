@@ -14,6 +14,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, tim
 use super::tests::{info, test_job};
 use super::*;
 use crate::hub::link::one_stream;
+use crate::hub::losses::Dispatch;
 use crate::hub::relay::run_job;
 use crate::hub::{Router, route_loop, testlog, worker_loop};
 use crate::proto::{BuildResult, Register, WorkerMessage, worker_message};
@@ -482,7 +483,7 @@ async fn the_needs_line_comes_when_the_worker_says_the_build_starts() {
     // run_job sends the staging's traffic on the session's bulk: held open.
     let (bulk, _bulk_rx) = mpsc::channel(8);
     let sess = Arc::new(WorkerSession::new(chunkio::Bulk(bulk)));
-    let mut dispatch = crate::hub::losses::Dispatch::default();
+    let mut dispatch = Dispatch::default();
     let to = (&out_tx, "w", 1);
     let run = run_job(&state, &job, to, in_rx, sess, false, &mut dispatch);
     // Pinned here and not dropped below: the staging has not ended.

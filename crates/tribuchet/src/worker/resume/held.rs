@@ -11,15 +11,13 @@ use crate::errors::chain;
 use crate::proto::{BuildResult, worker_message};
 use crate::worker::{CANCELLED, WorkerCtx, agents, msg, unix_now};
 
-/// Ask the agent of the held build `st` again, waiting until `deadline`
-/// (a second at least: a socket takes no bound of zero). A hub cancel
-/// wakes the call (handle_cancel): the build fails to the hub at once,
-/// and is killed once its agent answers unless its key was assigned
-/// again. Err: whether its agent goes down (true: silent to the
-/// deadline, so the rescan that reaches it cleans the build up; its
-/// lease ends down), why it fails (its agent no longer has it, or was
-/// silent), None if the hub was told, and whether its agent answered
-/// without it (one that does not answer may have it still).
+/// Ask the agent of the held build `st` again, until `deadline` (a
+/// second at least: a socket takes no zero bound). A hub cancel wakes it
+/// (handle_cancel): the build fails to the hub at once and is killed once
+/// its agent answers, unless its key was assigned again. Err: whether its
+/// agent goes down (silent to the deadline; its lease ends down), why it
+/// fails (gone from its agent, or silent), None if the hub was told, and
+/// whether its agent answered without it.
 pub(super) fn wait_for_agent(
     ctx: &Arc<WorkerCtx>,
     st: &ResumeState,

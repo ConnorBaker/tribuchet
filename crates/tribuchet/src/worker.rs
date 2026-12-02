@@ -189,13 +189,12 @@ impl WorkerCtx {
     }
 
     /// Re-point an already-held build (same dedupe key) at the
-    /// assignment's new build_id and session: if one existed, its
-    /// adoption number and whether its run has finished. Nothing is
-    /// delivered to it before it asks (try_deliver).
-    /// A tailer streams the log to the new session from the persisted
-    /// offset and keeps following it. A cancel belongs to the job it
-    /// was sent for: its kept result is no other job's (the build is
-    /// dropped: None), and one not yet acted on ends with the adoption.
+    /// assignment's build_id and session: its adoption number and whether
+    /// its run finished, if held; nothing is delivered before it asks
+    /// (try_deliver). A tailer streams the log to the new session from the
+    /// persisted offset on. A cancel belongs to its job: a result killed for
+    /// it is no other job's (dropped: None), and one not yet acted on ends
+    /// with the adoption.
     fn adopt_assignment(
         self: &Arc<Self>,
         a: &BuildAssignment,

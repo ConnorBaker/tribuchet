@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -81,7 +82,7 @@ fn another_job_does_not_adopt_a_cancelled_result() {
             began.elapsed() < Duration::from_mins(1),
             "the build dir is kept"
         );
-        std::thread::yield_now();
+        thread::yield_now();
     }
 }
 

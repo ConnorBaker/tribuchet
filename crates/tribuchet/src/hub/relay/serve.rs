@@ -257,6 +257,7 @@ fn frame_for(cache: &ChunkCache, chunk: &Chunk) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::chunkio;
     use crate::chunkstore::probe;
 
     /// Also: no store I/O on the runtime's thread, the test's own.
@@ -274,7 +275,7 @@ mod tests {
         let io_here = probe::record(|| true);
 
         let (tx, mut rx) = mpsc::channel(8);
-        let sess = WorkerSession::new(crate::chunkio::Bulk(tx.clone()));
+        let sess = WorkerSession::new(chunkio::Bulk(tx.clone()));
         let to = (&sess, &Served::default());
         let mut waits = Waits::default();
 

@@ -206,10 +206,10 @@ async fn a_build_left_again_is_logged_once() {
     let state = hub();
     let (a, _x) = (full(&state), idle(&state, 1));
     let _client = queue(&state, 0).await;
-    crate::hub::testlog::capture();
+    testlog::capture();
     assert!(take(&state, &a).await.is_none());
     assert!(take(&state, &a).await.is_none());
-    let left = crate::hub::testlog::count("leaving a build to a better room");
+    let left = testlog::count("leaving a build to a better room");
     assert_eq!(left, 1, "logged at each pass");
 }
 

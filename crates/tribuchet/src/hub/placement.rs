@@ -403,16 +403,13 @@ impl<'a> Scan<'a> {
         }
     }
 
-    /// Whether the asking session takes `job` if it comes to it. If
-    /// not, the session it is left to is woken and has a slot less
-    /// and a build more, and the leave is told in `left` if `first`. A
-    /// session with an idle slot that would take it were its builds with
-    /// no client given up, and does not, wants it. Where no seat with an
-    /// idle slot admits it (Seat::admits) nor the asker, it waits. Past
-    /// AGE it keeps the limited seat serving it that has room for it
-    /// soonest (frees; a tie, the oldest), one build to a seat, which
-    /// takes later builds of this scan only as EASY's backfill (Mu'alem
-    /// and Feitelson, 2001).
+    /// Whether the asking session takes `job` if it comes to it; if not,
+    /// the session it is left to is woken with a slot less and a build
+    /// more, and the leave told in `left` if `first`. A session with an
+    /// idle slot that would take it bar its clientless builds wants it.
+    /// With no idle seat admitting it (Seat::admits) nor the asker, it
+    /// waits; past AGE the limited seat with room soonest keeps it, one
+    /// build a seat, later ones only as EASY backfill (Mu'alem, Feitelson).
     pub(super) fn keeps(&mut self, job: &Job, first: bool) -> bool {
         if self.own.is_some_and(|keys| keys.contains(&job.key)) {
             return true;

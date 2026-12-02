@@ -4,8 +4,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::mpsc::channel;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use sandbox_proto::agent::{ExitNotice, StartReply, reply};
 use sandbox_proto::framing;
@@ -148,7 +149,7 @@ fn a_started_build_keeps_its_run_in_its_state() {
     let tmp = tempfile::tempdir().unwrap();
     let socket = tmp.path().join("agent.sock");
     let listener = sockpath::bind(&socket).unwrap();
-    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (release, held) = channel::<()>();
     thread::spawn(move || {
         let (conn, _) = listener.accept().unwrap();
         drop(listener);
@@ -161,7 +162,7 @@ fn a_started_build_keeps_its_run_in_its_state() {
         framing::send_reply(&conn, started, &[]).unwrap();
         // The bound ends a test that never releases it (cef
         // state/tests.rs:166-187's 10 s recv_timeout).
-        let _ = held.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = held.recv_timeout(Duration::from_secs(10));
         let exit = reply::Reply::Exit(ExitNotice {
             exit_code: 1,
             ..ExitNotice::default()
@@ -195,7 +196,7 @@ fn a_started_build_keeps_its_run_in_its_state() {
         if serde_json::from_str::<BuildState>(&state).is_ok() {
             break;
         }
-        thread::sleep(std::time::Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(10));
     }
     release.send(()).unwrap();
     ran.join().unwrap();

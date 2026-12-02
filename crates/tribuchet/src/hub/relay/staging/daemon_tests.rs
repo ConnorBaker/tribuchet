@@ -1,8 +1,10 @@
 //! A build's path info query against a nix-daemon that closes
 //! connections, fails, or keeps them all busy (relay/daemon.rs).
 
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::time::timeout;
 
@@ -10,6 +12,7 @@ use super::{Info, query_path_infos};
 use crate::errors::{Result, chain};
 use crate::hub::relay::DAEMON_ANSWER;
 use crate::hub::relay::daemon::fake::{Daemon, hub_scripted, hub_with, job, told};
+use crate::hub::state::WorkerCaps;
 
 const PATH: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-x";
 /// Long enough for a run of failed attempts, backoffs and all.
@@ -158,11 +161,11 @@ async fn a_silent_daemon_and_a_refused_handshake_are_waited_on() {
 #[tokio::test(start_paused = true)]
 async fn a_wait_ends_once_its_clients_left() {
     let dir = tempfile::tempdir().unwrap();
-    let state = std::sync::Arc::new(hub_with(dir.path(), Daemon::Drops, 1));
-    let caps = crate::hub::state::WorkerCaps {
+    let state = Arc::new(hub_with(dir.path(), Daemon::Drops, 1));
+    let caps = WorkerCaps {
         name: "w".into(),
-        connected_at: std::time::Instant::now(),
-        systems: [(String::new(), std::collections::HashSet::new())].into(),
+        connected_at: Instant::now(),
+        systems: [(String::new(), HashSet::new())].into(),
         max_jobs: 1,
     };
     state.worker_caps.lock().unwrap().insert(0, caps);

@@ -5,7 +5,8 @@ use super::*;
 use state::Replay;
 
 use crate::proto::{
-    BuildRequest, BuildResult, DECLINE_EXIT_CODE, Heartbeat, Manifest, Need, Resumed, Started,
+    AttachEvent, BuildRequest, BuildResult, DECLINE_EXIT_CODE, Heartbeat, Manifest, Need, Resumed,
+    Started,
 };
 use Said::{Delivered, Done, Holds, Nothing, Runs, Staged};
 use Take::{Back, Fresh};
@@ -172,7 +173,7 @@ fn resumed(finished: bool) -> worker_message::Msg {
 /// while the test yields to it, until a yield brings none. The events are
 /// finite, so the loop ends.
 async fn so_far(
-    client: &mut mpsc::Receiver<Result<crate::proto::AttachEvent, Status>>,
+    client: &mut mpsc::Receiver<Result<AttachEvent, Status>>,
 ) -> Vec<attach_event::Event> {
     let mut told = Vec::new();
     loop {
@@ -190,7 +191,7 @@ async fn so_far(
 /// Everything `client` is told until its stream ends, as a build's answer
 /// ends it, within a minute: its reader may wait between sends.
 async fn to_end(
-    client: &mut mpsc::Receiver<Result<crate::proto::AttachEvent, Status>>,
+    client: &mut mpsc::Receiver<Result<AttachEvent, Status>>,
 ) -> Vec<attach_event::Event> {
     let mut told = Vec::new();
     let all = async {

@@ -251,14 +251,13 @@ fn failed(dir: PathBuf, error: String) -> FinishedBuild {
     }
 }
 
-/// Clean up builds that agents in the pool still hold: one without an
-/// on-disk record, left by a Start that raced the previous worker's
-/// shutdown, or one whose record is a finished result, left by a
-/// worker stopped before the agent's Cleanup. They fail every later
-/// Start on their agent with Busy. Runs after adoption, so adopted
-/// agents are already out of the pool. The query activates every agent,
-/// so idle ones are told to exit again. `sockets` are idle or down;
-/// those that answer join the free list, the others are marked down.
+/// Clean up builds agents still hold: one with no on-disk record, left by
+/// a Start that raced the previous worker's shutdown, or with a finished
+/// record, left by a worker stopped before its Cleanup. They fail every
+/// later Start on their agent with Busy. Runs after adoption, so adopted
+/// agents are out of the pool. The query activates every agent, so idle
+/// ones are told to exit again. `sockets` are idle or down; those that
+/// answer join the free list, the others are marked down.
 pub(super) fn sweep_orphaned_agent_builds(ctx: &Arc<WorkerCtx>, sockets: Vec<PathBuf>) {
     for socket in sockets {
         let id = match agents::current_build(&socket) {

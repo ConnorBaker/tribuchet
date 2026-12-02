@@ -13,6 +13,7 @@ use super::losses::Dispatch;
 use super::relay::{Inbox, WorkerSession, run_job};
 use super::state::{HubState, Inflight, Job, Replay, WorkerCaps};
 use super::worker_loop;
+use crate::chunkio;
 use crate::proto::{
     BuildRequest, CancelBuild, Heartbeat, HubMessage, Register, RequestJob, SystemCaps,
     WorkerMessage, hub_message, worker_message,
@@ -54,7 +55,7 @@ fn run_listed(job: Job) -> Sent {
         // Held open: the worker's session lives for the whole test.
         let _in_tx = (in_tx, bulk_tx);
         let _listed = state.list_dispatch(&job, 0, false);
-        let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
+        let sess = Arc::new(WorkerSession::new(chunkio::Bulk(out_tx.clone())));
         let mut dispatch = Dispatch::default();
         let in_rx = Inbox { ctl, bulk };
         let to = (&out_tx, "w", 0);

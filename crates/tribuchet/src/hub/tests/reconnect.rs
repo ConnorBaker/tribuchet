@@ -18,7 +18,7 @@ async fn requeue_lost(state: &Arc<HubState>, job: Job, session: (u64, String)) {
     let in_rx = router.register(&job.id, (0, 0), None, None, None, Vec::new());
     let (out_tx, _out_rx) = mpsc::channel(64);
     router.close_all();
-    let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
+    let sess = Arc::new(WorkerSession::new(chunkio::Bulk(out_tx.clone())));
     let (worker, adm) = ((session.0, session.1, false), Arc::default());
     supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
 }
@@ -156,7 +156,7 @@ async fn an_assignment_whose_send_fails_is_kept_for_no_worker() {
     let (out_tx, out_rx) = mpsc::channel(64);
     drop(out_rx);
     router.close_all();
-    let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
+    let sess = Arc::new(WorkerSession::new(chunkio::Bulk(out_tx.clone())));
     let (worker, adm) = ((session.0, session.1, false), Arc::default());
     supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
     assert!(
