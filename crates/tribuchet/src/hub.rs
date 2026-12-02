@@ -33,6 +33,7 @@ mod chunkcache;
 mod departure;
 mod metrics;
 mod naming;
+mod placement;
 mod relay;
 #[cfg(test)]
 mod result_gone;
@@ -47,6 +48,7 @@ pub use serve::run;
 
 use crate::errors::{Error, Result, chain};
 use metrics::Metrics;
+use placement::{Room, hand_over, wake_all};
 use relay::{WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
 
@@ -93,16 +95,24 @@ struct CapsGuard {
     state: Arc<HubState>,
     id: u64,
     caps: WorkerCaps,
+    room: Arc<Room>,
 }
 
 impl CapsGuard {
-    fn new(state: Arc<HubState>, caps: WorkerCaps) -> Self {
+    fn new(state: Arc<HubState>, caps: WorkerCaps, admission: Arc<Mutex<Admission>>) -> Self {
         let id = state.next_worker_id.fetch_add(1, Ordering::Relaxed);
         state.worker_caps.lock().unwrap().insert(id, caps.clone());
+        let room = Arc::new(Room::new(admission, caps.clone()));
+        state.rooms.lock().unwrap().insert(id, room.clone());
         // Wake submissions waiting for a capable worker to appear.
         state.caps_changed.notify_waiters();
         state.regen_nix_config();
-        Self { state, id, caps }
+        Self {
+            state,
+            id,
+            caps,
+            room,
+        }
     }
 }
 
@@ -114,6 +124,8 @@ impl Drop for CapsGuard {
         // keeps another task from finding its platform unservable.
         self.state.record_departed(self.caps.clone());
         self.state.worker_caps.lock().unwrap().remove(&self.id);
+        self.state.rooms.lock().unwrap().remove(&self.id);
+        wake_all(&self.state.rooms);
         self.state.held.lock().unwrap().remove(&self.id);
         self.state.regen_nix_config();
     }
@@ -161,6 +173,9 @@ struct Admission {
     free: u32,
     /// Builds handed to this session, each sent as one assignment.
     sent: u64,
+    /// The one build `free` held beyond the worker's free slots at its
+    /// last declaration. A worker that does not tell them has none.
+    lookahead: Option<u32>,
 }
 
 impl Admission {
@@ -176,6 +191,12 @@ impl Admission {
         self.free = r
             .capacity
             .saturating_sub(u32::try_from(unseen).unwrap_or(u32::MAX));
+        self.lookahead = r.free_slots.map(|free| r.capacity.saturating_sub(free));
+    }
+
+    /// Build slots with no build in them or on its way to them.
+    fn idle(&self) -> Option<u32> {
+        self.lookahead.map(|ahead| self.free.saturating_sub(ahead))
     }
 }
 
@@ -233,6 +254,7 @@ async fn route_loop(
                 "capacity declared"
             );
             state.notify.notify_waiters();
+            wake_all(&state.rooms);
             continue;
         }
         if let worker_message::Msg::Heartbeat(h) = &m {
@@ -354,7 +376,8 @@ async fn worker_loop(
             .collect(),
         max_jobs: register.max_jobs,
     };
-    let caps_guard = CapsGuard::new(state.clone(), caps.clone());
+    let admission = Arc::new(Mutex::new(Admission::default()));
+    let caps_guard = CapsGuard::new(state.clone(), caps.clone(), admission.clone());
     let router = Router::default();
     // Builds this worker still holds from before a hub restart; jobs
     // with these keys go to it regardless of capacity (their slots are
@@ -365,7 +388,6 @@ async fn worker_loop(
         .lock()
         .unwrap()
         .insert(worker_id, register.resumable_keys.iter().cloned().collect());
-    let admission = Arc::new(Mutex::new(Admission::default()));
     let mut route = tokio::spawn(route_loop(
         in_rx,
         router.clone(),
@@ -403,6 +425,7 @@ async fn worker_loop(
             // closes the race between checking the queue and awaiting.
             tokio::select! {
                 () = state.notify.notified() => {}
+                () = caps_guard.room.wake.notified() => {}
                 () = tokio::time::sleep(Duration::from_secs(1)) => {}
                 _ = &mut route => break 'outer,
             }
@@ -419,15 +442,14 @@ async fn worker_loop(
             "dispatching build"
         );
         // Tell the attach client where its build runs.
-        job.replay
-            .publish(attach_event::Event::Dispatched(
-                register.worker_name.clone(),
-            ))
-            .await;
+        let told = attach_event::Event::Dispatched(register.worker_name.clone());
+        let told = job.replay.publish(told);
+        hand_over(&state.rooms, &caps_guard.room, told).await;
         state
             .metrics
             .observe_queue(&job.req.system, job.queued_at.elapsed());
         let in_rx = router.register(&job.id);
+        wake_all(&state.rooms);
         tokio::spawn(supervise_job(
             state.clone(),
             job,

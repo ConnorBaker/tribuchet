@@ -13,8 +13,9 @@ use tonic::Status;
 use super::Loss;
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
-use super::submit::resumes;
+use super::placement::{Rooms, Scan};
 use super::relay::{DAEMON_ANSWER, DaemonEvidence};
+use super::submit::resumes;
 use crate::config::NixConfig;
 
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
@@ -92,6 +93,8 @@ pub(super) struct HubState {
     /// submissions no worker can serve fail fast instead of queueing
     /// forever.
     pub(super) worker_caps: StdMutex<HashMap<u64, WorkerCaps>>,
+    /// What each connected session may still take, for the others' scans.
+    pub(super) rooms: Rooms,
     pub(super) next_worker_id: atomic::AtomicU64,
     /// How long a build waits for a platform expected back (hub
     /// restart, worker reconnect). Never-seen platforms decline at once.
@@ -184,6 +187,7 @@ impl HubState {
             ),
             daemon_evidence: DaemonEvidence::default(),
             worker_caps: StdMutex::default(),
+            rooms: Rooms::default(),
             next_worker_id: atomic::AtomicU64::default(),
             worker_grace,
             started_at: Instant::now(),
@@ -268,6 +272,7 @@ impl HubState {
                 let all = self.worker_caps.lock().unwrap();
                 // A key is left to a holder that may be handed the job.
                 let serves = |id, j: &Job| all.get(id).is_none_or(|c| resumes(c, j));
+                let mut scan = Scan::new(&self.rooms, worker, held.get(&worker));
                 let elsewhere = |j: &Job| {
                     held.iter()
                         .any(|(id, keys)| *id != worker && keys.contains(&j.key) && serves(id, j))
@@ -276,6 +281,7 @@ impl HubState {
                     caps.serves(&j.req.system, &j.features)
                         && !elsewhere(j)
                         && !(j.loss.as_ref()).is_some_and(|r| r.awaited(&all, &held))
+                        && scan.keeps(j)
                 })?;
                 queue.remove(pos)?
             };

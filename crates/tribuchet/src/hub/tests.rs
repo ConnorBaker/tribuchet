@@ -5,6 +5,8 @@ use std::process::Command;
 
 use super::*;
 
+mod placement;
+
 use state::Replay;
 
 use crate::config::NixConfig;
@@ -40,7 +42,7 @@ async fn heartbeat_updates_the_advertised_capacity() {
         systems: HashMap::new(),
         max_jobs: 2,
     };
-    let guard = CapsGuard::new(state.clone(), caps);
+    let guard = CapsGuard::new(state.clone(), caps, Arc::default());
     let id = guard.id;
     let (tx, rx) = mpsc::channel(4);
     tx.send(heartbeat(Some(3))).await.unwrap();
@@ -67,7 +69,7 @@ fn caps(name: &str) -> WorkerCaps {
 
 /// A worker session as worker_loop registers it.
 fn register(state: &Arc<HubState>, name: &str, held: &[&str]) -> CapsGuard {
-    let guard = CapsGuard::new(state.clone(), caps(name));
+    let guard = CapsGuard::new(state.clone(), caps(name), Arc::default());
     let keys = held.iter().map(|k| (*k).to_owned()).collect();
     state.held.lock().unwrap().insert(guard.id, keys);
     guard
@@ -242,6 +244,7 @@ fn request_job(capacity: u32, assignments: Option<u64>) -> WorkerMessage {
         msg: Some(worker_message::Msg::RequestJob(RequestJob {
             capacity,
             assignments,
+            free_slots: None,
         })),
     }
 }
