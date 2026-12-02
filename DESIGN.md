@@ -376,6 +376,14 @@ it on a 4-vCPU mix of small builds found no measurable benefit, a
 harness that could not test oversubscription. The form here was not
 measured as it stands.
 
+On Linux a worker also reads `/proc/net/unix` every 10 s and sets
+aside each free agent whose socket nothing listens on, as a build
+started on it would; the agent is back once it answers a probe. The
+table lists the sockets of the worker's own network namespace, each
+under the path it was bound by. A live agent bound in another
+namespace, or whose socket file was renamed or is mounted at another
+path, is therefore set aside and returned at every rescan.
+
 ## Known limitations (MVP)
 
 * Workers run up to `max-jobs` concurrent builds over one session; a

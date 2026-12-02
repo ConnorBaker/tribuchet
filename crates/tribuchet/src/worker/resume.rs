@@ -6,6 +6,8 @@ mod adopted_slot_tests;
 mod delivery;
 #[cfg(test)]
 mod reaper_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod idle_agent_tests;
 #[cfg(test)]
 mod silent_adopt_tests;
 
@@ -19,6 +21,8 @@ use harmonia_store_path::StoreDir;
 use harmonia_store_remote::{DaemonClient, DaemonStore};
 
 use super::build::supervise_agent;
+#[cfg(target_os = "linux")]
+use super::listening;
 use super::{DaemonConn, WorkerCtx, agent_sockets_in, agents, remove_build_dir, sandbox};
 use crate::errors::chain;
 use crate::fsutil::io_ctx;
@@ -171,7 +175,8 @@ pub(super) fn sweep_orphaned_agent_builds(ctx: &Arc<WorkerCtx>, sockets: Vec<Pat
 
 /// Every 10 s, probe the agents marked down and the sockets new in
 /// agent-sockets-dir. Those that answer join the pool, so neither a
-/// restarted nor an added socket unit is missed.
+/// restarted nor an added socket unit is missed. On Linux the free
+/// agents whose socket nothing listens on are marked down first.
 pub(super) fn spawn_agent_rescan(ctx: Arc<WorkerCtx>, dir: Option<PathBuf>) {
     tokio::spawn(async move {
         loop {
@@ -191,6 +196,10 @@ fn rescan_agents(ctx: &Arc<WorkerCtx>, dir: Option<&Path>) {
             Ok(found) => ctx.agents.discover(found),
             Err(e) => tracing::warn!("agent-sockets-dir {}: {e}", dir.display()),
         }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(table) = fs::read_to_string("/proc/net/unix") {
+        listening::set_aside(ctx, &table);
     }
     let before = ctx.agents.usable();
     sweep_orphaned_agent_builds(ctx, ctx.agents.down_sockets());

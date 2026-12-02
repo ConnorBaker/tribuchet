@@ -19,6 +19,8 @@ pub mod binfmt;
 mod build;
 mod caps;
 mod frozen;
+#[cfg(target_os = "linux")]
+mod listening;
 mod logtail;
 mod pins;
 mod resume;
