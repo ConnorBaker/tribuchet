@@ -294,6 +294,53 @@ pub fn write_file(node: Node, path: &str, content: &str) {
     succeed(node, &format!("cat > {path} <<'TTEOF'\n{content}\nTTEOF"));
 }
 
+/// Runs `cmd` on the hub in the background as the unit `unit`: its output
+/// in /tmp/`unit`.out, its pid in .pid, its exit status in .rc.
+pub fn submit(unit: &str, cmd: &str) {
+    succeed(
+        Node::Hub,
+        &format!(
+            "systemd-run --unit={unit} bash -lc '{cmd} > /tmp/{unit}.out 2>&1 & echo $! > /tmp/{unit}.pid; \
+             rc=0; wait $! || rc=$?; echo $rc > /tmp/{unit}.rc'"
+        ),
+    );
+}
+
+/// The exit status of `submit`'s `unit`, once it ended, within `secs`.
+pub fn ended(unit: &str, secs: u64) -> String {
+    wait_until_succeeds(Node::Hub, &format!("test -s /tmp/{unit}.rc"), secs);
+    succeed(Node::Hub, &format!("cat /tmp/{unit}.rc"))
+        .trim()
+        .to_owned()
+}
+
+/// `submit`, then the worker that took the build, by hostname, once it
+/// holds it: the client's "building on" line names it, and its journal
+/// then has a "build assigned" more than before. The hub counts a build
+/// against its worker before it sends the assignment, so a build
+/// submitted after this returns is placed with this one counted. The
+/// workers are the worker VM's and the one a phase runs on the hub VM.
+pub fn submit_placed(unit: &str, cmd: &str) -> String {
+    let node = |worker: &str| {
+        if worker == "hub" {
+            Node::Hub
+        } else {
+            Node::Worker
+        }
+    };
+    let assigned = |worker: &str| count(node(worker), "tribuchet-worker", "build assigned");
+    let before = [("hub", assigned("hub")), ("worker", assigned("worker"))];
+    submit(unit, cmd);
+    let on = format!("grep -o 'tribuchet: building on [a-z]*' /tmp/{unit}.out");
+    wait_until_succeeds(Node::Hub, &on, 120);
+    let line = succeed(Node::Hub, &on);
+    let worker = line.lines().last().unwrap().rsplit(' ').next().unwrap();
+    let (_, n) = before.iter().find(|(w, _)| *w == worker).expect(&line);
+    let more = more_than("tribuchet-worker", "build assigned", *n);
+    wait_until_succeeds(node(worker), &more, 60);
+    worker.to_owned()
+}
+
 pub fn build_grep(nixfile: &str, needle: &str) {
     let out = succeed(Node::Hub, &format!("nix-build {nixfile} --no-out-link"));
     let out = out.trim();

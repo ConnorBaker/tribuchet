@@ -135,6 +135,7 @@
           spec-refute-hubBlock = specRefute "hubBlock";
           spec-refute-hubDrop = specRefute "hubDrop";
           nixos-test-builds = vmTest ./nix/test.nix { phase = "builds"; };
+          nixos-test-spread = vmTest ./nix/test.nix { phase = "spread"; };
           nixos-test-nspawn = vmTest ./nix/test.nix { phase = "nspawn"; };
           nixos-test-lifecycle = vmTest ./nix/test.nix { phase = "lifecycle"; };
           nixos-test-daemon = vmTest ./nix/test.nix { phase = "daemon"; };
