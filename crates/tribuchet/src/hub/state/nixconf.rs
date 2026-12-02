@@ -1,12 +1,8 @@
 //! The nix.conf fragment's file, written off the runtime.
 
-use std::fs;
-use std::io::{self, Write};
-use std::path::Path;
 use std::sync::Arc;
 
 use super::{HubState, machines, render_nix_config};
-use crate::fsutil::io_ctx;
 
 /// A write of the fragment that `regen_nix_config` asked for, made when
 /// this is dropped: on a blocking thread, or, once a stopping runtime
@@ -23,42 +19,22 @@ impl Drop for FragmentWrite {
         // last one renders after every change that asked for a write, so
         // concurrent register/deregister never leave stale content behind.
         let _turn = self.0.nix_writers.lock().unwrap();
-        let content = {
+        // The known workers as machines, at the farm-path.
+        self.0.regen_machines(cfg);
+        // Rendered under both locks, in a registration's order.
+        let content = self.0.known.with_systems(|systems| {
             let caps = self.0.worker_caps.lock().unwrap();
-            // The connected workers as machines, beside the fragment (#241).
-            let machines = machines::render(&caps, cfg);
-            machines::write_changed(&machines::path(&cfg.path), &machines);
-            render_nix_config([&caps, &self.0.away.lock().unwrap()], cfg)
-        };
-        // Skip the write, and the daemon restart the watching path unit
-        // would trigger, when nothing changed (e.g. a worker reconnects
-        // with the same capabilities).
-        if fs::read_to_string(&cfg.path).is_ok_and(|cur| cur == content) {
-            return;
-        }
-        if let Err(e) = write_atomic(&cfg.path, &content) {
-            tracing::warn!(
-                error = %e,
-                path = %cfg.path.display(),
-                "failed to write nix.conf fragment"
-            );
-        }
+            render_nix_config(systems, &caps, cfg)
+        });
+        machines::write_changed(&cfg.path, &content);
     }
-}
-
-fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    {
-        let mut f = fs::File::create(&tmp).map_err(io_ctx("creating", &tmp))?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, path).map_err(io_ctx("renaming into", path))
 }
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::fs;
     use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
@@ -74,6 +50,7 @@ mod tests {
             attach_program: "/attach".into(),
             oversubscribe_percent: 100,
             max_jobs_cap: 1,
+            farm_path: None,
         });
         Arc::new(state)
     }

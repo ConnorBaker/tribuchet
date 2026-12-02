@@ -133,6 +133,7 @@ fn nix_config_union_systems_and_capped_oversubscribed_jobs() {
         attach_program: "/nix/store/attach".into(),
         oversubscribe_percent: 200,
         max_jobs_cap: 256,
+        farm_path: None,
     };
     let mut workers = HashMap::new();
     workers.insert(1, {
@@ -145,7 +146,8 @@ fn nix_config_union_systems_and_capped_oversubscribed_jobs() {
         c.max_jobs = 50;
         c
     });
-    let out = render_nix_config([&workers, &HashMap::new()], &cfg);
+    let systems = BTreeSet::from(["aarch64-linux", "x86_64-linux"]);
+    let out = render_nix_config(&systems, &workers, &cfg);
     assert!(
         out.contains(r#""systems":["aarch64-linux","x86_64-linux"]"#),
         "{out}"
@@ -162,10 +164,11 @@ fn nix_config_json_escapes_peer_supplied_systems() {
         attach_program: r"/nix/store/at\tach".into(),
         oversubscribe_percent: 100,
         max_jobs_cap: 1,
+        farm_path: None,
     };
     let mut workers = HashMap::new();
     workers.insert(1, caps("x86_64-linux\u{2028}\"", &[]));
-    let out = render_nix_config([&workers, &HashMap::new()], &cfg);
+    let out = render_nix_config(&BTreeSet::from(["x86_64-linux\u{2028}\""]), &workers, &cfg);
     let json = out
         .strip_prefix("external-builders = ")
         .and_then(|s| s.lines().next())
@@ -184,8 +187,9 @@ fn nix_config_without_workers_omits_max_jobs() {
         attach_program: "/nix/store/attach".into(),
         oversubscribe_percent: 200,
         max_jobs_cap: 256,
+        farm_path: None,
     };
-    let out = render_nix_config([&HashMap::new(), &HashMap::new()], &cfg);
+    let out = render_nix_config(&BTreeSet::new(), &HashMap::new(), &cfg);
     assert!(out.contains(r#""systems":[]"#), "{out}");
     // No worker -> leave max-jobs to the base nix.conf default so a
     // local fallback build is not run at the offload capacity.

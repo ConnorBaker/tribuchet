@@ -92,13 +92,12 @@ in
     externalBuilders = {
       enable = lib.mkEnableOption "routing this machine's nix-daemon builds through the hub (experimental external-builders feature)";
       dynamic = lib.mkEnableOption ''
-        deriving external-builders and max-jobs from the workers
-        currently connected to the hub instead of the static `systems`
-        list. The hub writes a nix.conf fragment on every worker
-        register/deregister; a path unit restarts nix-daemon to apply
-        it (in-flight build children survive the restart). A departed
-        worker's systems stay listed for `worker-grace-secs`, while
-        builds for them wait for it
+        deriving external-builders from the workers the hub knows, and
+        max-jobs from those connected, instead of the static `systems`
+        list. The hub writes a nix.conf fragment as it starts and on every
+        worker register, deregister or decommission; a path unit restarts
+        nix-daemon to apply a changed one (in-flight build children survive
+        the restart)
       '';
       systems = lib.mkOption {
         type = lib.types.listOf lib.types.str;
@@ -109,7 +108,19 @@ in
       nixConfigPath = lib.mkOption {
         type = lib.types.path;
         default = "/run/tribuchet/nix.conf";
-        description = "Path of the hub-generated nix.conf fragment (dynamic mode). The hub also keeps `<path>.machines.json`: the connected workers as machines with their job slots.";
+        description = "Path of the hub-generated nix.conf fragment (dynamic mode).";
+      };
+      farmPath = lib.mkOption {
+        type = lib.types.nullOr lib.types.path;
+        default = null;
+        example = "/run/tribuchet/farm.json";
+        description = ''
+          Where the hub also writes its known workers as machines (dynamic
+          mode), for a scheduler that places builds by their free slots:
+          per worker, the features it honors for each system and its
+          max-jobs scaled by `oversubscribePercent` (at least 1), 0 while
+          it is away.
+        '';
       };
       oversubscribePercent = lib.mkOption {
         type = lib.types.ints.positive;
@@ -275,6 +286,9 @@ in
         attach-program = toString attachWrapper;
         oversubscribe-percent = hub.externalBuilders.oversubscribePercent;
         max-jobs-cap = hub.externalBuilders.maxJobsCap;
+      }
+      // lib.optionalAttrs (hub.externalBuilders.farmPath != null) {
+        farm-path = toString hub.externalBuilders.farmPath;
       };
       # Apply a regenerated fragment: restart swaps only the daemon's
       # accept loop, in-flight build children keep running.

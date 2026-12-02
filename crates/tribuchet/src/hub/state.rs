@@ -2,6 +2,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic;
@@ -12,12 +15,14 @@ use tonic::Status;
 
 use super::Loss;
 use super::chunkcache::ChunkCache;
+use super::known::Known;
 use super::metrics::Metrics;
 use super::placement::{Rooms, Scan, Used, enqueue};
 use super::record::Record;
 use super::relay::{DAEMON_ANSWER, DaemonEvidence};
 use super::submit::resumes;
 use crate::config::NixConfig;
+use crate::fsutil::io_ctx;
 
 use super::strays::Run;
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
@@ -119,7 +124,8 @@ pub(super) struct HubState {
     /// still worth waiting for after a restart or a worker drop.
     pub(super) started_at: Instant,
     pub(super) departed: StdMutex<Vec<(WorkerCaps, Instant)>>,
-    pub(super) away: StdMutex<HashMap<u64, WorkerCaps>>,
+    /// Every worker that registered, kept across hub restarts.
+    pub(super) known: Known,
     /// worker id -> dedupe keys it can resume
     pub(super) held: StdMutex<HashMap<u64, HashSet<String>>>,
     /// worker name -> dedupe key -> the build last dispatched to that
@@ -133,8 +139,8 @@ pub(super) struct HubState {
     pub(super) caps_changed: Notify,
     /// Build lifecycle counters scraped by the metrics endpoint.
     pub(super) metrics: Metrics,
-    /// When set, the connected workers and `away` (the departed ones
-    /// still awaited, by session id) are mirrored to this fragment.
+    /// When set, the known workers' systems and the connected workers'
+    /// capacity are mirrored to this nix.conf fragment.
     pub(super) nix_config: Option<NixConfig>,
     /// Held by the one `FragmentWrite` that writes the fragment at a time.
     nix_writers: StdMutex<()>,
@@ -156,15 +162,15 @@ pub(super) struct WorkerCaps {
     pub(super) max_jobs: u32,
 }
 
-/// nix.conf fragment: external-builders over every system a connected
-/// or an `away` worker serves, and max-jobs at the oversubscribed, capped
-/// capacity of the connected ones. max-jobs is omitted with none, leaving
-/// the base nix.conf default to govern local fallback builds.
-fn render_nix_config([caps, away]: [&HashMap<u64, WorkerCaps>; 2], cfg: &NixConfig) -> String {
-    let workers = caps.values().chain(away.values());
-    let systems: BTreeSet<&str> = workers
-        .flat_map(|c| c.systems.keys().map(String::as_str))
-        .collect();
+/// nix.conf fragment: external-builders over `systems`, the known
+/// workers', and max-jobs at the oversubscribed, capped capacity of the
+/// connected ones. max-jobs is omitted with none, leaving the base
+/// nix.conf default to govern local fallback builds.
+fn render_nix_config(
+    systems: &BTreeSet<&str>,
+    caps: &HashMap<u64, WorkerCaps>,
+    cfg: &NixConfig,
+) -> String {
     // System names are peer-supplied; Rust Debug is not valid JSON.
     let builders = serde_json::json!([{
         "systems": systems,
@@ -179,6 +185,20 @@ fn render_nix_config([caps, away]: [&HashMap<u64, WorkerCaps>; 2], cfg: &NixConf
         let _ = writeln!(out, "max-jobs = {jobs}");
     }
     out
+}
+
+/// Replace `path` with `content`, written beside it first as its name and
+/// .tmp, which no other file's write shares.
+pub(super) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut f = fs::File::create(&tmp).map_err(io_ctx("creating", &tmp))?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path).map_err(io_ctx("renaming into", path))
 }
 
 impl WorkerCaps {
@@ -216,7 +236,7 @@ impl HubState {
             worker_grace,
             started_at: Instant::now(),
             departed: StdMutex::default(),
-            away: StdMutex::default(),
+            known: Known::default(),
             held: StdMutex::default(),
             ran: StdMutex::default(),
             frozen_by: StdMutex::default(),
@@ -230,10 +250,12 @@ impl HubState {
         }
     }
 
-    /// Mirror the connected-worker set to the nix.conf fragment. Called
-    /// after a register/deregister mutates `worker_caps`. A blocking
-    /// thread writes the file (see `FragmentWrite`): `worker_caps` is not
-    /// held across file I/O, and no runtime thread does any before the
+    /// Mirror the known workers' systems and the connected workers'
+    /// capacity to the nix.conf fragment, and the known workers to the
+    /// farm-path (regen_machines). Called as the hub starts and after a
+    /// register, deregister, decommission or capacity change. A blocking
+    /// thread writes the files (see `FragmentWrite`): no lock is held
+    /// across file I/O by a runtime thread, and none does any before the
     /// hub stops.
     pub(super) fn regen_nix_config(self: &Arc<Self>) {
         if self.nix_config.is_some() {

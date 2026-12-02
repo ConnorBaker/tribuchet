@@ -63,6 +63,9 @@ mod submit;
 #[cfg(test)]
 mod testlog;
 pub use serve::run;
+mod admin;
+pub use admin::decommission;
+mod known;
 
 use crate::errors::{Error, Result, chain};
 use crate::proto::DECLINE_EXIT_CODE;
@@ -134,7 +137,9 @@ impl CapsGuard {
 
     fn new(state: Arc<HubState>, caps: WorkerCaps, room: Room) -> Self {
         let id = state.next_worker_id.fetch_add(1, Ordering::Relaxed);
-        state.worker_caps.lock().unwrap().insert(id, caps.clone());
+        // Known before it is connected, under the known set's lock.
+        let connect = || _ = state.worker_caps.lock().unwrap().insert(id, caps.clone());
+        state.known.join(&caps, connect);
         let room = Arc::new(room);
         state.rooms.lock().unwrap().insert(id, room.clone());
         // Wake submissions waiting for a capable worker to appear.
@@ -161,27 +166,6 @@ impl Drop for CapsGuard {
         wake_all(&self.state.rooms);
         self.state.held.lock().unwrap().remove(&self.id);
         self.state.frozen_by.lock().unwrap().remove(&self.id);
-        self.state.regen_nix_config();
-    }
-}
-
-/// Keeps a departed worker's systems in the nix.conf fragment until
-/// dropped: Nix hands the hub the builds that wait for the worker.
-struct Away {
-    state: Arc<HubState>,
-    id: u64,
-}
-
-impl Away {
-    fn new(state: Arc<HubState>, id: u64, caps: WorkerCaps) -> Self {
-        state.away.lock().unwrap().insert(id, caps);
-        Self { state, id }
-    }
-}
-
-impl Drop for Away {
-    fn drop(&mut self) {
-        self.state.away.lock().unwrap().remove(&self.id);
         self.state.regen_nix_config();
     }
 }
@@ -647,15 +631,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
     route.abort();
     bulk.abort();
     router.close_all();
-    // The worker is awaited for the grace, and listed that long. A hub
-    // that stops drops the task, and with it the listing.
-    let away = Away::new(state.clone(), worker_id, caps);
     drop(caps_guard);
-    let grace = state.worker_grace;
-    tokio::spawn(async move {
-        tokio::time::sleep(grace).await;
-        drop(away);
-    });
     state.fail_unservable().await;
     Metrics::inc(&state.metrics.disconnected);
     tracing::info!(worker = register.worker_name, "worker disconnected");
