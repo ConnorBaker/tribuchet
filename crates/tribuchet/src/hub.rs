@@ -76,7 +76,7 @@ use state::{HubState, Job, WorkerCaps};
 /// A build that waits for room to send that worker something other
 /// than its assignment, in a send not raced with its channel's read,
 /// is still pinned until the worker makes room or the connection ends.
-const WORKER_SILENCE_TIMEOUT: Duration = chunkio::SILENCE_TIMEOUT;
+pub(crate) const WORKER_SILENCE_TIMEOUT: Duration = chunkio::SILENCE_TIMEOUT;
 /// A job is requeued at most this many times, not counting a session
 /// that died before the job's assignment was sent.
 const MAX_JOB_ATTEMPTS: u32 = 3;

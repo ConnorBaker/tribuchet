@@ -70,7 +70,7 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
     let mut session = vec![0; 16];
     getrandom::fill(&mut session).map_err(|e| err_msg(format!("randomness: {e}")))?;
 
-    let (out_tx, out_rx) = mpsc::channel::<WorkerMessage>(64);
+    let (out_tx, out) = chunkio::outbound();
     // Register must be the first message the hub reads; it fits in the
     // channel buffer, so queue it before the stream is consumed.
     out_tx
@@ -93,8 +93,9 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         .send(msg(worker_message::Msg::Register(register)))
         .await?;
 
-    // Control first: the hub then expects its Session.
-    let mut inbound = (control.control(ReceiverStream::new(out_rx)).await?).into_inner();
+    // Control first: the hub then expects its Session. Control's
+    // outbound ends a session the hub takes nothing from (#239).
+    let mut inbound = (control.control(out).await?).into_inner();
     let mut bulk_in = (bulk.session(ReceiverStream::new(bulk_rx)).await?).into_inner();
     tracing::info!(hub = opts.hub, systems = ?opts.systems, "connected to hub");
     sd::notify_status(CONNECTED_STATUS);
