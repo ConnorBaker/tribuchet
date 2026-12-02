@@ -94,7 +94,8 @@ fn a_plain_record_of_version_1_is_carried_over() {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let into = "INSERT INTO result VALUES";
     let row = "'x86_64-linux', 'hello-2.12', 0, 1000";
-    let run_of = |n: u64| format!("({n}, {row}, {n}000000, 0, 0)");
+    // Each with a peak measured: a run without one teaches nothing.
+    let run_of = |n: u64| format!("({n}, {row}, {n}000000, 1, 0)");
     let runs: Vec<String> = (1..=9).rev().map(run_of).collect();
     let runs = runs.join(", ");
     let plain = format!("{PLAIN_1}; PRAGMA user_version = 1; {into} {runs};");

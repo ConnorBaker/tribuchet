@@ -228,7 +228,8 @@ fn a_record_of_either_version_3_gains_what_it_lacks() {
     let widened = format!("{TABLE}; {WIDEN} {DISPATCH_TABLE}; PRAGMA user_version = 3;");
     let into = "INSERT INTO result (at_ms, system, name, exit_code, wall_ms, cpu_usec, \
                 peak_memory_bytes, oom_killed";
-    let row = "1, 'x86_64-linux', 'hello-2.12', 0, 2000, 8000000, 0, 0";
+    // A peak measured: a run without one teaches nothing.
+    let row = "1, 'x86_64-linux', 'hello-2.12', 0, 2000, 8000000, 1, 0";
     let cases = [
         (
             workers,
@@ -633,7 +634,7 @@ fn a_profile_is_a_row_by_its_results_at_ms_and_id_and_an_older_record_gains_its_
     run(&path, &format!("{TABLE}; PRAGMA user_version = 2;"));
     run(
         &path,
-        "INSERT INTO result VALUES (7, 1, 'x86_64-linux', 'hello-2.12', 0, 1000, 2000000, 0, 0)",
+        "INSERT INTO result VALUES (7, 1, 'x86_64-linux', 'hello-2.12', 0, 1000, 2000000, 1, 0)",
     );
     let (record, used) = opened(&path);
     assert_eq!(used.expect(&named("hello-2.12")), 2000, "the old row folds");
