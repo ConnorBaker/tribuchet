@@ -154,10 +154,13 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   agent, but not with the worker or other builds. Since the agent, not
   the worker, owns the builder process, running builds survive worker
   restarts and are re-adopted.
-* Fixed-output derivations are detected via the `outputHash` env var —
-  or, under `__structuredAttrs`, inside the `__json` env blob — and get
-  network access (no NEWNET on Linux, network allowance in the macOS
-  profile).
+* A build has network iff it is fixed-output, told from the path Nix
+  chose for its one output, `out`, never from the environment it sets
+  for itself (`build_json.rs`): fixed-output where that path is the
+  store path of the content hash the derivation declares. An `__impure`
+  one gets none. Such a build gets network access (no NEWNET on Linux,
+  network allowance in the macOS profile); a Linux worker tells it
+  again from the assignment, not by the hub's word.
 
 Accepted tradeoffs: no recursive-nix, sandbox parity is ours to maintain,
 trusted worker pool assumed (output authenticity rests on the
@@ -599,6 +602,11 @@ completion.
   (Placement). A new worker gets a factor once one of its quiet runs
   and another worker's of the same key reach 1 s in their mean, in ln;
   until then each build it could take is placed by fullness alone.
+* A build's network is told from its output path, which build.json
+  does not say the type of: a fixed-output build Nix runs at another
+  path (`--check`, `--rebuild` or `--repair` of a valid output) or
+  under git hashing is not told fixed-output, and gets none; attach
+  says so in its log, where Nix reports the fetch or hash mismatch.
 
 ## Deployment
 
