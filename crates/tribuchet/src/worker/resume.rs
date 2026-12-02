@@ -287,16 +287,9 @@ pub(super) fn sweep_orphaned_agent_builds(ctx: &Arc<WorkerCtx>, sockets: Vec<Pat
         let within = orphan_cleanup_time(ctx.build_timeout);
         tokio::task::spawn_blocking(move || {
             let _ = agents::kill(&socket, &id);
-            let cleaned = agents::cleanup(&socket, &id, within);
             // As after a build: an agent lost in a bounded Cleanup goes
             // to the rescan, not to the next build.
-            let hung = within.is_some() && cleaned.as_ref().is_err_and(agents::unreachable);
-            if let Err(e) = cleaned {
-                tracing::warn!(id, "orphaned build cleanup failed: {}", chain(&e));
-            } else if let Err(e) = agents::shutdown(&socket) {
-                tracing::warn!(id, "agent shutdown failed: {}", chain(&e));
-            }
-            if hung {
+            if agents::retire(&socket, &id, within, "orphaned build cleanup") {
                 lease.end_down();
             } else {
                 drop(lease);

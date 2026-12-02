@@ -435,13 +435,7 @@ pub(in crate::worker) fn supervise_agent(
     // (packing above already read them) and forgets the build, within
     // the packing time where the build has a limit.
     let within = packing_time(st.deadline_unix, unix_now(), tracking.frozen());
-    let cleaned = agents::cleanup(socket, &st.build_id, within);
-    hung |= within.is_some() && cleaned.as_ref().is_err_and(agents::unreachable);
-    if let Err(e) = cleaned {
-        tracing::warn!(id = st.build_id, "agent cleanup failed: {}", chain(&e));
-    } else if let Err(e) = agents::shutdown(socket) {
-        tracing::warn!(id = st.build_id, "agent shutdown failed: {}", chain(&e));
-    }
+    hung |= agents::retire(socket, &st.build_id, within, "agent cleanup");
     // A hung agent goes to the rescan once its lease ends, which
     // returns it once it answers; any other is free for the next build.
     if hung {

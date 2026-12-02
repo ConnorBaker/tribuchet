@@ -25,7 +25,7 @@ use sandbox_proto::agent::{
 };
 use sandbox_proto::framing;
 
-use crate::errors::{Error, Result, err_ctx, err_msg};
+use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::sockpath;
 
 /// How long the worker waits on an agent call it bounds (Status,
@@ -351,6 +351,21 @@ pub(super) fn cleanup(socket: &Path, build_id: &str, within: Option<Duration>) -
             build_id: build_id.into(),
         }),
     )
+}
+
+/// Have the agent at `socket` forget build `id` (Cleanup, within
+/// `within`), then exit (Shutdown), warning of the first that fails: a
+/// failed Cleanup as `what` failed. Whether a bounded Cleanup found the
+/// agent unreachable.
+pub(super) fn retire(socket: &Path, id: &str, within: Option<Duration>, what: &str) -> bool {
+    let cleaned = cleanup(socket, id, within);
+    let hung = within.is_some() && cleaned.as_ref().is_err_and(unreachable);
+    if let Err(e) = cleaned {
+        tracing::warn!(id, "{what} failed: {}", chain(&e));
+    } else if let Err(e) = shutdown(socket) {
+        tracing::warn!(id, "agent shutdown failed: {}", chain(&e));
+    }
+    hung
 }
 
 /// Ask an idle activated agent to exit, within AGENT_ANSWER. Sent
