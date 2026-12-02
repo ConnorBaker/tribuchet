@@ -237,7 +237,8 @@ impl Used {
     /// factor 1's time, not longer for having run on a slow worker; from
     /// its outputs and inputs; and from `sources`, the digest of the
     /// content-addressed inputs it consumed. One without running time
-    /// measured nothing.
+    /// measured nothing; nor one its worker's kernel OOM-killed, which
+    /// did not finish though it exited 0.
     pub(in crate::hub) fn follow(
         &self,
         req: &BuildRequest,
@@ -246,7 +247,7 @@ impl Used {
         sources: Option<&str>,
     ) {
         let running = usage.wall_ms.saturating_sub(usage.frozen_ms);
-        let (Some(key), true) = (key(req), running > 0) else {
+        let (Some(key), true) = (key(req), running > 0 && !usage.oom_killed) else {
             return;
         };
         let secs = Duration::from_millis(running).as_secs_f64();
