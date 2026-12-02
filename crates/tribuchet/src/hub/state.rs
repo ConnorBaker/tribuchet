@@ -24,6 +24,8 @@ use crate::proto::{AttachEvent, BuildRequest, attach_event};
 
 #[path = "state/inflight.rs"]
 mod inflight;
+#[path = "state/machines.rs"]
+mod machines;
 #[path = "state/nixconf.rs"]
 mod nixconf;
 #[path = "state/replay.rs"]

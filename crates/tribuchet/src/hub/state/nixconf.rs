@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use super::{HubState, render_nix_config};
+use super::{HubState, machines, render_nix_config};
 use crate::fsutil::io_ctx;
 
 /// A write of the fragment that `regen_nix_config` asked for, made when
@@ -25,6 +25,9 @@ impl Drop for FragmentWrite {
         let _turn = self.0.nix_writers.lock().unwrap();
         let content = {
             let caps = self.0.worker_caps.lock().unwrap();
+            // The connected workers as machines, beside the fragment (#241).
+            let machines = machines::render(&caps, cfg);
+            machines::write_changed(&machines::path(&cfg.path), &machines);
             render_nix_config([&caps, &self.0.away.lock().unwrap()], cfg)
         };
         // Skip the write, and the daemon restart the watching path unit
