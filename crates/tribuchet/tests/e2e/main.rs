@@ -30,6 +30,7 @@ mod syscalls;
 mod limits;
 mod spread;
 mod pairs;
+mod history;
 
 use std::thread;
 use std::time::{Duration, Instant};
