@@ -27,12 +27,12 @@ use std::env;
 use std::error;
 use std::fs;
 use std::io::{self, IsTerminal as _};
-use std::num::NonZero;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(test)]
 use std::slice;
+#[cfg(test)]
 use std::thread;
 
 use clap::{Parser, Subcommand};
@@ -104,7 +104,7 @@ enum Command {
         #[arg(long)]
         dedicated_uid: bool,
     },
-    /// systemd generator: want one agent socket per CPU.
+    /// systemd generator: want one agent socket per CPU, and a spare.
     AgentGenerator {
         /// Unit the sockets are ordered before and wanted by, e.g. tribuchet-worker.service.
         #[arg(long)]
@@ -112,7 +112,7 @@ enum Command {
         /// Socket template, e.g. tribuchet-agent@.socket.
         #[arg(long)]
         template: String,
-        /// Exactly this many agents instead of one per CPU.
+        /// Exactly this many agents instead of one per CPU and a spare.
         #[arg(long)]
         count: Option<usize>,
         /// Upper bound on the count.
@@ -205,8 +205,7 @@ fn run() -> Result<(), Error> {
             uid_base,
             dirs,
         } => {
-            let mut n =
-                count.unwrap_or_else(|| thread::available_parallelism().map_or(1, NonZero::get));
+            let mut n = count.unwrap_or_else(config::auto_agents);
             if let Some(max) = max {
                 n = n.min(max);
             }
@@ -445,5 +444,19 @@ fn a_generator_error_goes_to_the_kernel_log() -> Result<(), Box<dyn error::Error
         fs::read_to_string(&kmsg)?,
         "<3>tribuchet agent-generator: agent uid below 0\n"
     );
+    Ok(())
+}
+
+/// The generator wants one agent socket per CPU, and a spare.
+#[test]
+fn generator_wants_an_agent_per_cpu_and_a_spare() -> Result<(), Box<dyn error::Error>> {
+    let out = tempfile::tempdir()?;
+    let n = config::auto_agents();
+    agent_generator("w.service", "a@.socket", n, &[out.path().to_path_buf()])?;
+    let cpus = thread::available_parallelism()?.get();
+    for wants in ["sockets.target.wants", "w.service.wants"] {
+        let n = fs::read_dir(out.path().join(wants))?.count();
+        assert_eq!(n, cpus + 1, "agent sockets {wants} wants");
+    }
     Ok(())
 }

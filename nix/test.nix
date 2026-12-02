@@ -29,10 +29,11 @@ let
       f = ./tests + "/phase-${phase}.nix";
     in
     if builtins.pathExists f then import f { inherit pkgs lib tribuchet; } else { };
-  # one agent socket per core with agents = "auto", else the phase's count
+  # one agent socket per agent: per core and a spare with agents = "auto",
+  # whose worker takes one build per core
   inherit (nodes.worker.virtualisation) cores;
   auto = nodes.worker.services.tribuchet-worker.agents == "auto";
-  agents = if auto then cores else nodes.worker.services.tribuchet-worker.agents;
+  agents = if auto then cores + 1 else nodes.worker.services.tribuchet-worker.agents;
   # A phase whose filter matches no test fails before any VM boots,
   # instead of passing with "0 passed".
   listed = lib.optionalString (!upstreamPhase) ''
@@ -253,8 +254,12 @@ in
         ];
         services.tribuchet-hub = {
           enable = true;
-          # keep the no-worker decline quick for the fallback subtest
-          settings.worker-grace-secs = 2;
+          settings = {
+            # keep the no-worker decline quick for the fallback subtest
+            worker-grace-secs = 2;
+            # the workers' max-jobs as the hub has them, at /workers
+            metrics-listen = "127.0.0.1:9437";
+          };
           externalBuilders = {
             enable = true;
             systems = [
@@ -321,7 +326,7 @@ in
         # the memhog subtest relies on a plain memcg OOM kill
         boot.kernel.sysctl."vm.panic_on_oom" = lib.mkForce 0;
         virtualisation.diskSize = 4096;
-        # agents = "auto": one agent per core
+        # agents = "auto": one build per core, and an agent more
         virtualisation.cores = 2;
         virtualisation.additionalPaths = nspawnPaths;
 
@@ -339,7 +344,6 @@ in
             hub = "https://hub:7437";
             cert = "/etc/tribuchet/tls/worker.crt";
             ca-cert = "/etc/tribuchet/tls/ca.crt";
-            max-jobs = 2;
             # a declared limit (a lost key runs alone here): the driver's
             # bound on the whole test, which no build outlives
             build-timeout-secs = config.globalTimeout;
@@ -441,8 +445,9 @@ in
             "ProtectSystem=strict",
             "RemoveIPC=yes",
         ], confined
-        # the generator made one agent socket per core, or the phase's
-        # count (the lifecycle phase's 2)
+        # the generator made one agent socket per core and a spare, or the
+        # phase's count (the lifecycle phase's 2); the hub has the
+        # worker's max-jobs, one per core
         worker.succeed(
             # one unit per call: with several, is-active succeeds if any is
             "systemctl is-active tribuchet-agent@1.socket && systemctl is-active tribuchet-agent@${toString agents}.socket"
@@ -459,6 +464,7 @@ in
             "test $(systemctl list-units --state=active --no-legend 'tribuchet-agent@*.service' | wc -l) = 0",
             timeout=30,
         )
+        hub.wait_until_succeeds("[ $(printf 'GET /workers HTTP/1.0\\r\\n\\r\\n' | socat - TCP:127.0.0.1:9437 | grep -c '\"max_jobs\": ${toString cores},') -gt 0 ]", timeout=60)
 
     with subtest("worker sshd reachable for the harness backdoor"):
         hub.wait_for_unit("sshd.service")
