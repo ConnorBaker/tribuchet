@@ -365,9 +365,10 @@ impl HubState {
             let job = {
                 let mut queue = self.queue.lock().await;
                 let held = self.held.lock().unwrap();
+                let limits = self.build_timeouts.lock().unwrap();
                 let all = self.worker_caps.lock().unwrap();
                 let (own, now) = (held.get(&worker), Instant::now());
-                let mut scan = Scan::new(&self.rooms, &self.used, worker, own, &open, now);
+                let mut scan = Scan::new(&self.rooms, &self.used, worker, own, &open, &limits, now);
                 let pos = queue.iter_mut().position(|j| {
                     if !may_take(caps, &held, &all, worker, j) {
                         return false;
