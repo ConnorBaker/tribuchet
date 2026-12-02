@@ -34,20 +34,20 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tonic::Status;
 
-use super::WORKER_SILENCE_TIMEOUT;
 use super::losses::{Dispatch, Run};
 use super::metrics::Metrics;
 use super::naming::{drv_name, named_output};
 use super::producer;
 use super::record::Of;
 use super::state::{HubState, Job, Replay};
+use super::{WORKER_SILENCE_TIMEOUT, cancel};
 use crate::errors::{Error, Result, err_msg};
 use crate::proto::DECLINE_EXIT_CODE;
 #[cfg(test)]
 use crate::proto::Manifest;
 use crate::proto::{
-    BuildAssignment, BuildRequest, BuildResult, BuildUsage, CancelBuild, HubMessage, ResultAck,
-    attach_event, hub_message, worker_message,
+    BuildAssignment, BuildRequest, BuildResult, BuildUsage, HubMessage, ResultAck, attach_event,
+    hub_message, worker_message,
 };
 
 /// How long a run a worker holds may go unwanted before the hub cancels
@@ -135,14 +135,7 @@ pub(super) async fn run_job(
                 tracing::info!(id = job.id, "no attach client left; cancelling build");
                 state.shadow.abort("clientless give-up", Some(&run));
                 job.unlist();
-                send(
-                    out_tx,
-                    hub_message::Msg::Cancel(CancelBuild {
-                        build_id: job.id.clone(),
-                        dedupe_key: job.key.clone(),
-                    }),
-                )
-                .await?;
+                cancel(out_tx, job).await?;
                 cancel_sent = true;
                 continue;
             }
@@ -222,11 +215,7 @@ pub(super) async fn run_job(
                     tracing::info!(id = job.id, "no attach client left; giving the build up");
                     state.shadow.abort("clientless give-up", Some(&run));
                     if !cancel_sent {
-                        let cancel = CancelBuild {
-                            build_id: job.id.clone(),
-                            dedupe_key: job.key.clone(),
-                        };
-                        send(out_tx, hub_message::Msg::Cancel(cancel)).await?;
+                        let _ = cancel(out_tx, job).await;
                     }
                     return Ok(None);
                 }
