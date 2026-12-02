@@ -249,24 +249,18 @@ impl ActiveBuild {
     }
 }
 
-/// When a build started at `now_unix` has run out its time: the lesser
-/// of the worker's `timeout` and the one its client asked for (`asked`,
-/// 0 for none); none where neither sets one.
+/// When a build started at `now_unix` has run out the lesser of the
+/// worker's `timeout` and the one its client `asked` for (limit); none
+/// where neither sets a limit.
 fn deadline_at(now_unix: u64, timeout: Option<Duration>, asked: u64) -> Option<u64> {
-    let asked = Some(Duration::from_secs(asked)).filter(|a| !a.is_zero());
-    let lesser = match (timeout, asked) {
-        (Some(own), Some(asked)) => Some(own.min(asked)),
-        (own, asked) => own.or(asked),
-    };
-    lesser.map(|t| now_unix + t.as_secs())
+    let t = limit(timeout.unwrap_or_default(), asked);
+    (!t.is_zero()).then(|| now_unix + t.as_secs())
 }
 
-/// Whether a build has run out its time; never without a deadline.
-/// (The supervision loop asks past_deadline, which leaves out frozen
-/// time.)
-#[cfg(test)]
-fn ran_out(deadline_unix: Option<u64>, now_unix: u64) -> bool {
-    deadline_unix.is_some_and(|d| now_unix >= d)
+/// Whether a build has run out its time, `frozen` left out
+/// (past_deadline); never without a deadline.
+fn ran_out(deadline_unix: Option<u64>, now_unix: u64, frozen: Duration) -> bool {
+    deadline_unix.is_some_and(|d| past_deadline(d, now_unix, frozen))
 }
 
 /// How long a finished build's outputs may take to pack: what is left
@@ -320,8 +314,7 @@ pub(in crate::worker) fn supervise_agent(
     while !waiter.is_finished() {
         if aborted.is_none() {
             let frozen = tracking.frozen();
-            let timed_out = (st.deadline_unix)
-                .is_some_and(|d| past_deadline(d, unix_now(), frozen))
+            let timed_out = ran_out(st.deadline_unix, unix_now(), frozen)
                 .then(|| "build timed out".to_string());
             let silent = silence.observe(&log_path, Instant::now(), frozen);
             let silent = (!max_silent.is_zero() && silent > max_silent)

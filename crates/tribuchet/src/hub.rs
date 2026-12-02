@@ -57,13 +57,13 @@ mod result_gone;
 mod runs;
 #[cfg(test)]
 mod route_wait_tests;
-#[cfg(test)]
 mod semantics;
 #[cfg(test)]
 mod send_wait_tests;
 mod serve;
 #[cfg(test)]
 mod session_end_tests;
+mod shadow;
 mod sources;
 mod state;
 #[cfg(test)]
@@ -420,6 +420,7 @@ async fn route_loop(
             let keys: HashSet<String> = h.resumable_keys.iter().cloned().collect();
             state.beat(worker, keys.clone());
             state.held.lock().unwrap().insert(worker, keys);
+            state.shadow.lost(&h.lost);
             let changed = h.max_jobs.is_some_and(|jobs| {
                 let mut caps = state.worker_caps.lock().unwrap();
                 caps.get_mut(&worker)
@@ -560,6 +561,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
         .lock()
         .unwrap()
         .insert(worker_id, register.resumable_keys.iter().cloned().collect());
+    state.shadow.register(&register);
     let mut route = tokio::spawn(route_loop(
         in_rx,
         router.clone(),
@@ -777,7 +779,8 @@ async fn supervise_job(
     let mut dispatch = Dispatch::default();
     let bulk = sess.bulk.0.clone();
     let quiet = router.runs_quiet(&job.id);
-    let res = run_job(&state, &job, &out_tx, worker.0, in_rx, sess, quiet, &mut dispatch).await;
+    let to = (&out_tx, worker.1.as_str(), worker.0);
+    let res = run_job(&state, &job, to, in_rx, sess, quiet, &mut dispatch).await;
     // Before a requeue lists the build again elsewhere.
     drop(listed);
     router.unregister(&job.id);

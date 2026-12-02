@@ -12,13 +12,13 @@ use std::time::Instant;
 
 use prost::Message;
 use sha2::{Digest, Sha256};
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::metrics::Metrics;
 use super::placement::enqueue;
 use super::producer;
+use super::shadow::{Attached, Client};
 use super::state::{HubState, Inflight, Job, Replay, Servability, WorkerCaps};
 use crate::proto::{
     AttachEvent, BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, NETWORK,
@@ -178,9 +178,11 @@ fn new_id() -> String {
 
 /// A queued build's first line. A build that is never dispatched has no
 /// other that could say which derivation it is.
-pub(super) fn log_queued(job: &Job) {
+pub(super) fn log_queued(job: &Job, client: u32) {
     tracing::info!(
         id = job.id,
+        key = job.key,
+        client,
         system = job.req.system,
         drv = super::naming::drv_name(&job.req).unwrap_or_default(),
         owner = job.req.client.as_deref().unwrap_or_default(),
@@ -192,7 +194,7 @@ pub(super) struct AttachSvc {
     pub(super) state: Arc<HubState>,
 }
 
-type BuildStream = ReceiverStream<Result<AttachEvent, Status>>;
+type BuildStream = Attached;
 
 /// What a declined client reads in its build's log. Without it a
 /// client whose Nix cannot build the derivation either is left with a
@@ -228,7 +230,7 @@ impl AttachSvc {
             let _ = tx.try_send(Ok(AttachEvent {
                 event: Some(attach_event::Event::ExitCode(DECLINE_EXIT_CODE)),
             }));
-            marked(ReceiverStream::new(rx))
+            marked(Attached::new(rx, Client::untracked()))
         };
         loop {
             // Arm the wakeup before checking, else a worker registering
@@ -252,7 +254,7 @@ impl AttachSvc {
 
 #[tonic::async_trait]
 impl attach_hub_server::AttachHub for AttachSvc {
-    type BuildStream = ReceiverStream<Result<AttachEvent, Status>>;
+    type BuildStream = Attached;
 
     async fn build(
         &self,
@@ -292,7 +294,7 @@ impl AttachSvc {
 
         let paths = producer::claims(&req);
         let owner: Option<Arc<str>> = req.client.as_deref().map(Arc::from);
-        let rx = loop {
+        let (rx, client) = loop {
             // Registered before the checks so a release in between
             // is not missed.
             let released = self.state.inflight.lock().unwrap().released.clone();
@@ -309,9 +311,11 @@ impl AttachSvc {
                 .get(&key)
                 .cloned();
             if let Some(replay) = existing {
-                tracing::info!(key, "deduplicating build submission");
                 if let Some(rx) = replay.join(can_local, owner.clone()).await {
-                    break rx;
+                    let sys = (req.system.as_str(), features.as_slice());
+                    let client = self.state.shadow.submit(&key, sys, can_local);
+                    tracing::info!(key, client = client.id, "deduplicating build submission");
+                    break (rx, client);
                 }
                 // Its answer was decided before this client came: once it
                 // is unlisted, this client starts a build of its own.
@@ -332,6 +336,8 @@ impl AttachSvc {
                 notified.await;
                 continue;
             };
+            let sys = (req.system.as_str(), features.as_slice());
+            let client = self.state.shadow.submit(&key, sys, can_local);
             let rx = replay.subscribe_named(can_local, owner.clone()).await;
             let path = self.state.used.path(&req);
             let job = Job {
@@ -349,340 +355,19 @@ impl AttachSvc {
                 loss: None,
                 deferred: None,
             };
-            log_queued(&job);
+            log_queued(&job, client.id);
             Metrics::inc(&self.state.metrics.submitted);
             enqueue(&mut *self.state.queue.lock().await, job);
             self.state.notify.notify_waiters();
-            break rx;
+            break (rx, client);
         };
         // Close the check-then-queue race: the last capable worker may
         // have disconnected (and swept the queue) between the capability
         // check above and the push.
         self.state.fail_unservable().await;
-        Ok(marked(ReceiverStream::new(rx)))
+        Ok(marked(Attached::new(rx, client)))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::hub::state::WorkerCaps;
-    use std::collections::BTreeMap;
-    use std::time::Duration;
-
-    /// 32-char base32 hash part for synthetic store paths.
-    const H: &str = "00000000000000000000000000000000";
-
-    fn base_request() -> BuildRequest {
-        BuildRequest {
-            system: "x86_64-linux".into(),
-            builder: format!("/nix/store/{H}-bash/bin/bash"),
-            args: vec!["-c".into(), "true".into()],
-            env: BTreeMap::default(),
-            outputs: [("out".to_string(), format!("/nix/store/{H}-out"))].into(),
-            input_paths: vec![format!("/nix/store/{H}-dep")],
-            tmp_dir_in_sandbox: "/build".into(),
-            store_dir: "/nix/store".into(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn request_validation() {
-        assert!(validate_request(&base_request()).is_ok());
-
-        let mut req = base_request();
-        req.store_dir = "/etc".into();
-        req.input_paths = vec!["/etc/shadow".into()];
-        req.outputs = [("out".to_string(), "/etc/out".to_string())].into();
-        assert!(validate_request(&req).is_err());
-
-        let mut req = base_request();
-        req.builder = "-p".into();
-        assert!(validate_request(&req).is_err());
-
-        let mut req = base_request();
-        req.tmp_dir_in_sandbox = "relative".into();
-        assert!(validate_request(&req).is_err());
-
-        // Darwin clients send the real per-build tmp dir path.
-        let mut req = base_request();
-        req.tmp_dir_in_sandbox = "/private/tmp/nix-build-foo.drv-0".into();
-        assert!(validate_request(&req).is_ok());
-
-        let mut req = base_request();
-        req.tmp_dir_in_sandbox = "/build/../etc".into();
-        assert!(validate_request(&req).is_err());
-
-        let mut req = base_request();
-        req.tmp_dir_in_sandbox = format!("/nix/store/{H}-x");
-        assert!(validate_request(&req).is_err());
-
-        let mut req = base_request();
-        req.input_paths = vec![format!("/nix/store/{H}-dep"), format!("/nix/store/{H}-dep")];
-        assert!(validate_request(&req).is_err());
-
-        let mut req = base_request();
-        req.outputs
-            .insert("doc".into(), format!("/nix/store/{H}-out"));
-        assert!(validate_request(&req).is_err());
-
-        let mut req = base_request();
-        req.outputs = [("out".to_string(), format!("/nix/store/{H}-dep"))].into();
-        assert!(validate_request(&req).is_err());
-    }
-
-    #[test]
-    fn dedupe_key_binds_full_request() {
-        let a = dedupe_key(&base_request(), b"");
-        assert_eq!(a, dedupe_key(&base_request(), b""));
-        let mut req = base_request();
-        req.args = vec!["-c".into(), "false".into()];
-        assert_ne!(a, dedupe_key(&req, b""));
-        let mut req = base_request();
-        req.env.insert("X".into(), "1".into());
-        assert_ne!(a, dedupe_key(&req, b""));
-        assert_ne!(a, dedupe_key(&base_request(), b"other .attrs.sh"));
-        let req = BuildRequest {
-            timeout_secs: 600,
-            max_silent_secs: 60,
-            ..base_request()
-        };
-        assert_eq!(a, dedupe_key(&req, b""));
-        for can_local in [Some(true), Some(false)] {
-            let req = BuildRequest {
-                can_local,
-                ..base_request()
-            };
-            assert_eq!(a, dedupe_key(&req, b""), "can_local {can_local:?}");
-        }
-    }
-
-    /// Who asked is not the build: a client of another name joins it.
-    #[test]
-    fn the_client_is_not_in_the_dedupe_key() {
-        let named = BuildRequest {
-            client: Some("boot/1/2".into()),
-            ..base_request()
-        };
-        assert_eq!(dedupe_key(&base_request(), b""), dedupe_key(&named, b""));
-    }
-
-    /// A client's limit makes the build one for workers that apply
-    /// limits; a build without one is for any worker of its system.
-    #[test]
-    fn a_limit_requires_a_worker_that_applies_it() {
-        assert!(job_features(&base_request()).is_empty());
-        let mut req = base_request();
-        req.timeout_secs = 600;
-        assert_eq!(job_features(&req), [CLIENT_LIMITS]);
-        let mut req = base_request();
-        req.max_silent_secs = 60;
-        assert_eq!(job_features(&req), [CLIENT_LIMITS]);
-    }
-
-    /// A worker for `base_request`'s system advertising `features`.
-    fn worker(features: &[&str]) -> WorkerCaps {
-        let features = features.iter().map(|f| (*f).to_owned()).collect();
-        WorkerCaps {
-            name: "w".into(),
-            connected_at: Instant::now(),
-            systems: [("x86_64-linux".to_owned(), features)].into(),
-            max_jobs: 1,
-        }
-    }
-
-    /// A hub past its startup window with `workers` connected, ids from 1.
-    fn hub(workers: &[&WorkerCaps]) -> AttachSvc {
-        let state = Arc::new(HubState::for_test(Duration::ZERO));
-        let ids = (1..).zip(workers.iter().map(|w| (*w).clone()));
-        state.worker_caps.lock().unwrap().extend(ids);
-        AttachSvc { state }
-    }
-
-    fn limited() -> BuildRequest {
-        BuildRequest {
-            timeout_secs: 600,
-            ..base_request()
-        }
-    }
-
-    /// With only a worker predating the limits, a submission that carries
-    /// one is declined, so that Nix counts it in its own build; one without
-    /// is queued as before. The decline is this hub's, and says so.
-    #[tokio::test]
-    async fn a_limit_is_declined_where_no_worker_applies_it() {
-        let svc = hub(&[&worker(&[])]);
-        let declined = svc.admit(limited(), Vec::new()).await.unwrap();
-        assert!(
-            svc.state.queue.lock().await.is_empty(),
-            "queued for a worker that ignores its limit"
-        );
-        assert!(declined.metadata().contains_key(CLIENT_LIMITS));
-        let mut events = declined.into_inner().into_inner();
-        let code = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
-        assert_eq!(events.try_recv().unwrap().unwrap().event, Some(code));
-        let _client = svc.admit(base_request(), Vec::new()).await.unwrap();
-        assert!(svc.state.queue.lock().await[0].features.is_empty());
-    }
-
-    /// canLocal is each client's: clients whose Nix can and cannot build a
-    /// request share its build, each declined or not as it said, or by the
-    /// rule before canLocal (a build without network) if unsaid.
-    #[tokio::test(start_paused = true)]
-    async fn each_client_of_a_build_says_whether_its_nix_builds_it() {
-        let svc = hub(&[&worker(&[])]);
-        let mut clients = Vec::new();
-        for can_local in [Some(true), Some(false), None] {
-            let req = BuildRequest {
-                can_local,
-                ..base_request()
-            };
-            // A client kept from the build in flight waits for it to end.
-            let admitted =
-                tokio::time::timeout(Duration::from_secs(10), svc.admit(req, Vec::new()));
-            clients.push(admitted.await.expect("joined no build").unwrap());
-        }
-        assert_eq!(svc.state.queue.lock().await.len(), 1, "not one build");
-        let replay = svc.state.queue.lock().await[0].replay.clone();
-        let decline = vec![attach_event::Event::ExitCode(DECLINE_EXIT_CODE)];
-        assert_eq!(
-            replay.decide(decline, true, true).await,
-            (2, 1),
-            "declined, waiting"
-        );
-    }
-
-    /// With a worker that applies limits, the submission is queued for such
-    /// a worker and the response says that this hub passes the limits on.
-    #[tokio::test]
-    async fn a_limit_is_admitted_for_a_worker_that_applies_it() {
-        let svc = hub(&[&worker(&[CLIENT_LIMITS])]);
-        let admitted = svc.admit(limited(), Vec::new()).await.unwrap();
-        assert_eq!(svc.state.queue.lock().await[0].features, [CLIENT_LIMITS]);
-        assert!(admitted.metadata().contains_key(CLIENT_LIMITS));
-    }
-
-    /// A worker predating the limits whose key the hub still lists is not
-    /// handed a resubmission that carries one, and does not keep it from a
-    /// worker that applies limits.
-    #[tokio::test]
-    async fn a_held_key_hands_no_limit_to_a_worker_predating_limits() {
-        let (old, new) = (worker(&["kvm"]), worker(&[CLIENT_LIMITS, "kvm"]));
-        let svc = hub(&[&old, &new]);
-        let state = &svc.state;
-        let req = BuildRequest {
-            required_features: vec!["kvm".into()],
-            ..limited()
-        };
-        let _client = svc.admit(req.clone(), Vec::new()).await.unwrap();
-        let key = dedupe_key(&req, b"");
-        state.held.lock().unwrap().insert(1, [key].into());
-        assert!(
-            state.take_job_by_key(&old, 1).await.is_none(),
-            "handed by key to a worker that ignores its limit"
-        );
-        assert!(
-            state.take_job(&new, 2).await.is_some(),
-            "kept for a worker that is not handed it"
-        );
-    }
-
-    /// A build without a limit is its holder's by key whatever the holder
-    /// advertises now, as before the limits: a worker that registered again
-    /// without a feature the build requires resumes it, and no other takes it.
-    #[tokio::test]
-    async fn a_held_key_without_a_limit_stays_with_its_holder() {
-        let (holder, other) = (worker(&[]), worker(&["kvm"]));
-        let svc = hub(&[&holder, &other]);
-        let state = &svc.state;
-        let req = BuildRequest {
-            required_features: vec!["kvm".into()],
-            ..base_request()
-        };
-        let _client = svc.admit(req.clone(), Vec::new()).await.unwrap();
-        let key = dedupe_key(&req, b"");
-        state.held.lock().unwrap().insert(1, [key].into());
-        assert!(
-            state.take_job(&other, 2).await.is_none(),
-            "taken from the worker that holds its key"
-        );
-        assert!(
-            state.take_job_by_key(&holder, 1).await.is_some(),
-            "not resumed by the worker that holds its key"
-        );
-    }
-
-    /// A build that carries a limit stays its holder's by key too where the
-    /// holder applies limits: no other such worker takes it, and its holder
-    /// resumes it.
-    #[tokio::test]
-    async fn a_held_key_with_a_limit_stays_with_a_holder_that_applies_it() {
-        let (holder, other) = (worker(&[CLIENT_LIMITS]), worker(&[CLIENT_LIMITS, "kvm"]));
-        let svc = hub(&[&holder, &other]);
-        let state = &svc.state;
-        let req = BuildRequest {
-            required_features: vec!["kvm".into()],
-            ..limited()
-        };
-        let _client = svc.admit(req.clone(), Vec::new()).await.unwrap();
-        let key = dedupe_key(&req, b"");
-        state.held.lock().unwrap().insert(1, [key].into());
-        assert!(
-            state.take_job(&other, 2).await.is_none(),
-            "taken from the worker that holds its key"
-        );
-        assert!(
-            state.take_job_by_key(&holder, 1).await.is_some(),
-            "not resumed by the worker that holds its key"
-        );
-    }
-
-    /// Strings shifted between adjacent sections must not collide:
-    /// args `["-c", "K", "V"]` with no env and args `["-c"]` with
-    /// env `{K: V}` would feed identical bytes without section counts.
-    #[test]
-    fn dedupe_key_separates_sections() {
-        let mut a = base_request();
-        a.args = vec!["-c".into(), "K".into(), "V".into()];
-        a.env.clear();
-        let mut b = base_request();
-        b.args = vec!["-c".into()];
-        b.env = [("K".to_string(), "V".to_string())].into();
-        assert_ne!(dedupe_key(&a, b""), dedupe_key(&b, b""));
-    }
-
-    /// A build with network goes only to a worker that gives it a network
-    /// of its own, as it advertises: one that does not, though it serves
-    /// the build's system, is not handed it. A build without network goes
-    /// to either.
-    #[test]
-    fn a_build_with_network_goes_only_to_a_worker_that_gives_it_one() {
-        let worker = |features: &[&str]| WorkerCaps {
-            name: "w".into(),
-            connected_at: Instant::now(),
-            systems: [(
-                "x86_64-linux".to_owned(),
-                features.iter().map(|f| (*f).to_owned()).collect(),
-            )]
-            .into(),
-            max_jobs: 1,
-        };
-        let fod = BuildRequest {
-            fixed_output: true,
-            ..base_request()
-        };
-        let served = |w: &WorkerCaps, req: &BuildRequest| w.serves(&req.system, &job_features(req));
-        let (without, with) = (worker(&[]), worker(&[NETWORK]));
-        assert!(
-            !served(&without, &fod),
-            "handed to a worker without network"
-        );
-        assert!(served(&with, &fod), "not handed to one with");
-        let plain = base_request();
-        assert!(
-            served(&without, &plain) && served(&with, &plain),
-            "a build without network"
-        );
-    }
-}
+mod tests;

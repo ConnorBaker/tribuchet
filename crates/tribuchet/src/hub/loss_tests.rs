@@ -525,7 +525,8 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
     let replay = Arc::new(Replay::default());
     let client = replay.subscribe().await;
     state.queue.lock().await.push_back(job(replay.clone()));
-    let j1 = state.take_job_by_key(w1.id).await.expect("not held");
+    let j1 = state.take_job_by_key(&w1.caps, w1.id).await;
+    let j1 = j1.expect("not held");
     let router = Router::default();
     let in_rx = router.register(&j1.id, (0, 0), None, None, None, Vec::new());
     let (out_tx, mut out_rx) = mpsc::channel(64);
@@ -557,7 +558,7 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
     tokio::time::sleep(Duration::from_secs(10)).await;
     // Another build of the key, handed to w1 as held: still listed.
     state.queue.lock().await.push_back(job(Arc::default()));
-    let again = state.take_job_by_key(w1.id).await;
+    let again = state.take_job_by_key(&w1.caps, w1.id).await;
     assert!(again.is_some(), "the key not held again");
     tokio::time::sleep(Duration::from_secs(5)).await;
     assert_eq!(requeued(), 0, "requeued while listed");

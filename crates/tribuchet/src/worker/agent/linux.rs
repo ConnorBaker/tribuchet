@@ -574,6 +574,7 @@ mod tests {
                 outputs: Vec::new(),
                 exit: Arc::new((Mutex::new(Some(ExitNotice::default())), Condvar::new())),
             })),
+            work: Mutex::new(()),
             dedicated_uid: false,
         });
         let (worker, lease) = UnixStream::pair().unwrap();

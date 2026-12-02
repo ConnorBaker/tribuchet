@@ -57,7 +57,8 @@ async fn the_usage_line_says_how_long_the_build_was_frozen() {
     drop(in_tx);
     let sess = Arc::new(WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)));
     let mut dispatch = Dispatch::default();
-    let ran = run_job(&state, &job, &out_tx, in_rx, sess, false, &mut dispatch).await;
+    let to = (&out_tx, "w", 1);
+    let ran = run_job(&state, &job, to, in_rx, sess, false, &mut dispatch).await;
     ran.unwrap();
     let line = testlog::line("build usage");
     assert!(line.contains(" frozen_ms=500"), "the usage line: {line}");

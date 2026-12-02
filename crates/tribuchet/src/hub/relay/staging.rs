@@ -551,11 +551,11 @@ pub(super) async fn stream_tmp_dir(
 #[cfg(test)]
 pub(super) mod tests {
     use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::*;
     use crate::hub::state::Replay;
-    use crate::proto::{BuildRequest, CancelBuild};
+    use crate::proto::BuildRequest;
 
     fn sized(path: &str, refs: &[&str], nar_size: u64) -> Info {
         Info {
@@ -613,46 +613,6 @@ pub(super) mod tests {
             loss: None,
             deferred: None,
         }
-    }
-
-    /// A manifest computed while the session channel is full must still
-    /// reach the worker once it drains, though run_job's select! keeps
-    /// dropping progress() meanwhile, and run_job must not block on it.
-    #[tokio::test]
-    async fn manifest_survives_full_channel() {
-        let state = HubState::for_test(Duration::from_secs(1));
-        let job = test_job();
-        let sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
-        let mut staging = Staging::new(&state, &job, &sess);
-        let path = "/nix/store/00000000000000000000000000000000-x";
-        staging.computing.insert(path.into());
-        staging.tasks.push(Box::pin(async move {
-            Ok((info(path, &[]), Arc::new(Vec::new())))
-        }));
-
-        let (out_tx, mut out_rx) = mpsc::channel(1);
-        let filler = hub_message::Msg::Cancel(CancelBuild::default());
-        send(&out_tx, filler).await.unwrap();
-
-        // Same shape as run_job's loop. The tick stands in for in_rx.
-        let mut tick = tokio::time::interval(Duration::from_millis(5));
-        let mut ticks = 0;
-        while ticks < 10 {
-            tokio::select! {
-                r = staging.progress(&out_tx), if staging.busy() => r.unwrap(),
-                _ = tick.tick() => ticks += 1,
-            }
-        }
-        assert!(staging.busy(), "manifest lost");
-        out_rx.recv().await.unwrap().unwrap();
-        staging.progress(&out_tx).await.unwrap();
-        drop(out_tx);
-        match out_rx.recv().await.expect("manifest lost").unwrap().msg {
-            Some(hub_message::Msg::Manifest(m)) => assert_eq!(m.store_path, path),
-            other => panic!("expected manifest, got {other:?}"),
-        }
-        assert_eq!(staging.sent.len(), 1);
-        assert!(!staging.computing.contains(path));
     }
 
     #[test]

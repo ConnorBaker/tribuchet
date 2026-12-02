@@ -404,8 +404,8 @@ pub(super) struct ResumeState {
     /// oldest build leads; absent from a state persisted before it, 0.
     #[serde(default)]
     pub(super) started_unix: u64,
-    /// When the build runs out its time; none where the worker set no
-    /// limit.
+    /// When the build runs out its time; none where neither the worker
+    /// nor its client set a limit.
     pub(super) deadline_unix: Option<u64>,
     /// The client's max-silent-time (BuildAssignment's); absent from a
     /// state persisted before it, 0.

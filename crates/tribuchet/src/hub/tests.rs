@@ -283,7 +283,7 @@ struct Session {
     state: Arc<HubState>,
     to_hub: mpsc::Sender<WorkerMessage>,
     from_hub: mpsc::Receiver<Result<HubMessage, Status>>,
-    _clients: Vec<mpsc::Receiver<Result<AttachEvent, Status>>>,
+    clients: Vec<mpsc::Receiver<Result<AttachEvent, Status>>>,
 }
 
 /// The worker registers holding the builds `held`. The channels are as
@@ -323,7 +323,7 @@ async fn session(jobs: Vec<Job>, held: &[&str]) -> Session {
         state,
         to_hub,
         from_hub,
-        _clients: clients,
+        clients,
     }
 }
 
@@ -427,6 +427,11 @@ async fn an_assignment_never_sent_is_not_counted() {
     s.to_hub.send(request_job(1, Some(0))).await.unwrap();
     let unsent = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(unsent.len(), 0, "the first build was sent");
+    // The hub waits for its daemon while the build has a client. Its
+    // client leaves; once gone CANCEL_GRACE (10 s, checked every 2 s),
+    // the build is given up unsent.
+    drop(s.clients.remove(0));
+    tokio::time::sleep(Duration::from_secs(14)).await;
     s.to_hub.send(request_job(1, Some(0))).await.unwrap();
     let sent = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(
@@ -507,7 +512,10 @@ async fn an_assignment_never_sent_leaves_the_others_counted() {
     let first = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(first, [format!("{:032x}", 0)], "the second build was sent");
     // Declared again before the first arrived: one of the two is on its
-    // way, the other never will be.
+    // way, the other never will be (its client leaves, and once gone
+    // CANCEL_GRACE, 10 s checked every 2 s, it is given up unsent).
+    drop(s.clients.remove(1));
+    tokio::time::sleep(Duration::from_secs(14)).await;
     s.to_hub.send(request_job(2, Some(0))).await.unwrap();
     let sent = assignments(&mut s.from_hub, QUIET).await;
     assert_eq!(sent, [format!("{:032x}", 2)], "one unsent, one in flight");
@@ -662,4 +670,35 @@ async fn a_build_its_worker_drops_is_requeued() {
     tokio::time::sleep(2 * QUIET).await;
     let requeued = s.state.metrics.requeued.load(Ordering::Relaxed);
     assert_eq!(requeued, 1, "the build not requeued");
+}
+
+/// A run its worker's heartbeat says it lost ended with no known cause,
+/// though the hub never heard it start: the core runs its key alone.
+#[tokio::test(start_paused = true)]
+async fn a_run_a_heartbeat_says_lost_isolates_its_key() {
+    let mut j = job(0, Arc::new(Replay::default()));
+    j.key = "0".repeat(64);
+    let mut s = session(vec![j], &[]).await;
+    let _client = s
+        .state
+        .shadow
+        .submit(&"0".repeat(64), ("x86_64-linux", &[]), false);
+    s.to_hub.send(request_job(1, Some(0))).await.unwrap();
+    let run = loop {
+        match tokio::time::timeout(QUIET, s.from_hub.recv()).await {
+            Ok(Some(Ok(HubMessage {
+                msg: Some(hub_message::Msg::Assignment(a)),
+            }))) => break a.run.expect("an assignment names its run"),
+            Ok(Some(_)) => {}
+            other => panic!("no assignment: {other:?}"),
+        }
+    };
+    let lost = Heartbeat {
+        lost: vec![run],
+        ..Heartbeat::default()
+    };
+    let msg = Some(worker_message::Msg::Heartbeat(lost));
+    s.to_hub.send(WorkerMessage { msg }).await.unwrap();
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(s.state.shadow.isolated(&"0".repeat(64)), Some(true));
 }

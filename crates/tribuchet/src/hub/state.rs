@@ -17,6 +17,7 @@ use super::placement::{Rooms, Scan, Used, enqueue};
 use super::record::Record;
 use super::relay::{DAEMON_ANSWER, DaemonEvidence};
 use super::runs::Runs;
+use super::shadow::Shadow;
 use super::submit::resumes;
 use crate::config::NixConfig;
 pub(super) use crate::fsutil::write_atomic;
@@ -166,6 +167,7 @@ pub(super) struct HubState {
     pub(super) residence: StdMutex<Residence>,
     /// Numbers each dispatch's run.
     pub(super) runs: Runs,
+    pub(super) shadow: Arc<Shadow>,
 }
 
 #[derive(Clone)]
@@ -263,6 +265,7 @@ impl HubState {
             lost: Lost::default(),
             residence: StdMutex::default(),
             runs: Runs::default(),
+            shadow: Arc::default(),
         }
     }
 

@@ -79,7 +79,7 @@ async fn the_dispatch_line_lists_the_required_features() {
 #[test]
 fn the_queueing_line_names_the_build() {
     testlog::capture();
-    submit::log_queued(&with_outputs(0, &[("lib", LIB), ("dev", DEV)]));
+    submit::log_queued(&with_outputs(0, &[("lib", LIB), ("dev", DEV)]), 0);
     let line = testlog::line("queueing build");
     carries(&line, &[r#"drv="hello-2.12""#]);
     no_out_path(&line);
