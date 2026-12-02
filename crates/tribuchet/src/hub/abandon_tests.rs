@@ -8,8 +8,9 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tonic::Status;
 
+use super::link::one_stream;
 use super::losses::Dispatch;
-use super::relay::{WorkerSession, run_job};
+use super::relay::{Inbox, WorkerSession, run_job};
 use super::state::{HubState, Inflight, Job, Replay, WorkerCaps};
 use super::worker_loop;
 use crate::proto::{
@@ -24,10 +25,14 @@ fn job(replay: Arc<Replay>) -> Job {
         req: BuildRequest::default(),
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay,
         listing: Mutex::default(),
         attempts: 0,
+        transport_losses: 0,
         queued_at: Instant::now(),
+        loss: None,
+        deferred: None,
     }
 }
 
@@ -43,14 +48,17 @@ fn run_listed(job: Job) -> Sent {
     };
     state.worker_caps.lock().unwrap().insert(0, caps);
     let (out_tx, out_rx) = mpsc::channel(64);
-    let (in_tx, in_rx) = mpsc::channel(1);
+    let (in_tx, ctl) = mpsc::unbounded_channel();
+    let (bulk_tx, bulk) = mpsc::channel(1);
     tokio::spawn(async move {
         // Held open: the worker's session lives for the whole test.
-        let _in_tx = in_tx;
+        let _in_tx = (in_tx, bulk_tx);
         let _listed = state.list_dispatch(&job, 0, false);
         let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
         let mut dispatch = Dispatch::default();
-        let _ = run_job(&state, &job, &out_tx, in_rx, sess, false, &mut dispatch).await;
+        let in_rx = Inbox { ctl, bulk };
+        let to = (&out_tx, "w", 0);
+        let _ = run_job(&state, &job, to, in_rx, sess, false, &mut dispatch).await;
     });
     out_rx
 }
@@ -113,7 +121,8 @@ async fn a_build_whose_clients_left_is_cancelled_for_a_clients_build_that_waits(
         caps: vec![SystemCaps::default()],
         ..Default::default()
     };
-    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     let slot = RequestJob {
         capacity: 1,
         ..Default::default()
@@ -167,9 +176,13 @@ async fn cancelled_as_leader(leader: &str, frozen: &str, stays: bool, own: bool)
         caps: vec![SystemCaps::default()],
         ..Default::default()
     };
-    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     let send = |msg| WorkerMessage { msg: Some(msg) };
-    let slots = worker_message::Msg::RequestJob(RequestJob { capacity: 2 });
+    let slots = worker_message::Msg::RequestJob(RequestJob {
+        capacity: 2,
+        ..Default::default()
+    });
     in_tx.send(send(slots)).await.unwrap();
     let mut assigned = 0;
     while assigned < 2 {
@@ -210,7 +223,8 @@ async fn what_a_session_holds_frozen_is_forgotten_with_it() {
         caps: vec![SystemCaps::default()],
         ..Default::default()
     };
-    let session = tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    let session = tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     let beat = Heartbeat {
         frozen_keys: vec!["k2".into()],
         leader_key: Some("k1".into()),

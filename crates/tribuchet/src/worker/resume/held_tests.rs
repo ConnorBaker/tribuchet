@@ -535,7 +535,8 @@ fn a_key_assigned_again_while_its_cancelled_held_build_is_killed_keeps_the_new_r
         ..BuildAssignment::default()
     };
     let (tx, _rx) = tokio_mpsc::channel(16);
-    assert!(!ctx.adopt_assignment(&a, &tx), "the dying run was adopted");
+    let adopted = ctx.adopt_assignment(&a, &tx);
+    assert!(adopted.is_none(), "the dying run was adopted");
     let new = tmp.path().join("builds/b2");
     ResumableBuild::insert(&ctx, "k".into(), "b2".into(), new.clone(), None);
     answer_the_rest(calls);
@@ -572,7 +573,7 @@ fn a_held_build_assigned_again_after_a_cancel_runs_on() {
     let (tx, _rx) = tokio_mpsc::channel(16);
     let _in_rt = runtime().enter();
     assert!(
-        ctx.adopt_assignment(&a, &tx),
+        ctx.adopt_assignment(&a, &tx).is_some(),
         "the assignment took no build"
     );
 
@@ -614,7 +615,7 @@ fn a_held_build_tells_its_session_its_agent_does_not_answer() {
     };
     let (tx, mut rx) = tokio_mpsc::channel(16);
     let _in_rt = runtime().enter();
-    assert!(ctx.adopt_assignment(&a, &tx), "no build taken");
+    assert!(ctx.adopt_assignment(&a, &tx).is_some(), "no build taken");
 
     let since = Instant::now();
     let note = loop {

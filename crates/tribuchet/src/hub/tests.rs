@@ -96,7 +96,6 @@ fn job(n: usize, replay: Arc<Replay>) -> Job {
         listing: Mutex::default(),
         attempts: 0,
         transport_losses: 0,
-        loss: None,
         queued_at: Instant::now(),
         loss: None,
         deferred: None,
@@ -119,7 +118,8 @@ async fn requeue_lost(state: &Arc<HubState>, job: Job, session: (u64, String)) {
     let (out_tx, _out_rx) = mpsc::channel(64);
     router.close_all();
     let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, session).await;
+    let (worker, adm) = ((session.0, session.1, false), Arc::default());
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
 }
 
 #[tokio::test]
@@ -135,7 +135,7 @@ async fn restarted_worker_gets_its_build_back() {
     );
     let back = register(&state, "w1", &["k1"]);
     assert!(state.take_job(&caps("w2"), other.id).await.is_none());
-    let resumed = state.take_job_by_key(back.id).await;
+    let resumed = state.take_job_by_key(&back.caps, back.id).await;
     assert_eq!(resumed.map(|j| j.attempts), Some(1));
 }
 
@@ -254,7 +254,8 @@ async fn an_assignment_whose_send_fails_is_kept_for_no_worker() {
     drop(out_rx);
     router.close_all();
     let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, session).await;
+    let (worker, adm) = ((session.0, session.1, false), Arc::default());
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
     assert!(
         state.take_job(&caps("w2"), other.id).await.is_some(),
         "kept for a worker whose assignment was never sent"
@@ -314,6 +315,7 @@ async fn session(jobs: Vec<Job>, held: &[&str]) -> Session {
         build_timeout_secs: None,
         held: vec![],
         lost: vec![],
+        session: vec![],
     };
     let (out_tx, from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);

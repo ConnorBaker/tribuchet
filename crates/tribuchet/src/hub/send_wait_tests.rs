@@ -7,7 +7,8 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::link::one_stream;
-use super::relay::{WorkerSession, run_job, send};
+use super::losses::Dispatch;
+use super::relay::{Inbox, WorkerSession, run_job, send};
 use super::state::{HubState, Job, Replay};
 use super::{WORKER_SILENCE_TIMEOUT, worker_loop};
 use crate::proto::{
@@ -29,10 +30,14 @@ fn job(replay: Arc<Replay>) -> Job {
         },
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay,
         listing: Mutex::default(),
         attempts: 0,
+        transport_losses: 0,
         queued_at: Instant::now(),
+        loss: None,
+        deferred: None,
     }
 }
 
@@ -55,7 +60,10 @@ async fn a_build_waiting_for_room_is_settled_when_its_silent_session_ends() {
     let (in_tx, in_rx) = mpsc::channel(64);
     in_tx
         .send(WorkerMessage {
-            msg: Some(worker_message::Msg::RequestJob(RequestJob { capacity: 1 })),
+            msg: Some(worker_message::Msg::RequestJob(RequestJob {
+                capacity: 1,
+                ..Default::default()
+            })),
         })
         .await
         .unwrap();
@@ -67,6 +75,7 @@ async fn a_build_waiting_for_room_is_settled_when_its_silent_session_ends() {
         }],
         resumable_keys: vec![],
         max_jobs: 1,
+        ..Default::default()
     };
     let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
     let session = tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
@@ -102,10 +111,15 @@ async fn an_assignment_that_has_room_is_sent_though_its_session_ended() {
     // must take the room.
     for round in 0..64 {
         let (out_tx, mut out_rx) = mpsc::channel(64);
-        let (in_tx, in_rx) = mpsc::channel(1);
-        drop(in_tx);
+        // Both halves closed: the session has ended.
+        let in_rx = Inbox {
+            ctl: mpsc::unbounded_channel().1,
+            bulk: mpsc::channel(1).1,
+        };
         let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
-        let res = run_job(&state, &job, &out_tx, in_rx, sess, false, &mut false).await;
+        let mut dispatch = Dispatch::default();
+        let to = (&out_tx, "w", 0);
+        let res = run_job(&state, &job, to, in_rx, sess, false, &mut dispatch).await;
         assert!(res.is_err(), "round {round}: the session had ended");
         let sent = out_rx.try_recv().ok().and_then(Result::ok);
         assert!(

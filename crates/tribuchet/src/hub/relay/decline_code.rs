@@ -20,10 +20,14 @@ async fn client_sees(exit_code: i32) -> (String, i32) {
         req: BuildRequest::default(),
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay: Arc::new(Replay::default()),
         listing: Mutex::default(),
         attempts: 0,
+        transport_losses: 0,
         queued_at: Instant::now(),
+        loss: None,
+        deferred: None,
     };
     let mut client = job.replay.subscribe().await;
     let (out_tx, _out_rx) = mpsc::channel(1);

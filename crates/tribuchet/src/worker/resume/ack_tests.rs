@@ -95,7 +95,7 @@ fn a_dir_that_cannot_be_moved_is_removed_at_once() {
 fn an_ack_while_the_result_is_read_keeps_it() {
     one_blocking_thread().block_on(async {
         let state = tempfile::tempdir().unwrap();
-        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]).unwrap();
         let dir = finished(&ctx, 32);
         let held = |ctx: &WorkerCtx| ctx.resumable.lock().unwrap().contains_key("k");
         let delivering = |on| {
@@ -132,7 +132,7 @@ fn states(ctx: &WorkerCtx) -> usize {
 fn an_acks_state_json_goes_before_its_key() {
     one_blocking_thread().block_on(async {
         let state = tempfile::tempdir().unwrap();
-        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]).unwrap();
         let dir = finished(&ctx, 32);
         fs::write(dir.join("state.json"), "{}").unwrap();
 
@@ -149,7 +149,7 @@ fn an_acks_state_json_goes_before_its_key() {
 fn an_ack_whose_state_json_stays_keeps_the_result() {
     one_blocking_thread().block_on(async {
         let state = tempfile::tempdir().unwrap();
-        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]).unwrap();
         let dir = finished(&ctx, 32);
         fs::create_dir_all(dir.join("state.json/stuck")).unwrap();
         let held = |ctx: &WorkerCtx| ctx.resumable.lock().unwrap().contains_key("k");
@@ -172,13 +172,15 @@ fn record(dir: &Path) {
         usage: Usage::default(),
         error: String::new(),
         outputs: vec![],
+        run: None,
+        handoff_expired: false,
     };
     fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
 }
 
 /// Whether a worker started anew on `state` adopts a result of key "k".
 async fn adopted_after_a_restart(state: &Path) -> bool {
-    let ctx = WorkerCtx::for_test(state, 1, vec![]);
+    let ctx = WorkerCtx::for_test(state, 1, vec![]).unwrap();
     adopt_builds(&ctx).await;
     ctx.resumable.lock().unwrap().contains_key("k")
 }
@@ -189,7 +191,7 @@ async fn adopted_after_a_restart(state: &Path) -> bool {
 fn an_ack_while_the_result_is_read_removes_its_state_json() {
     one_blocking_thread().block_on(async {
         let state = tempfile::tempdir().unwrap();
-        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]).unwrap();
         let dir = finished(&ctx, 32);
         record(&dir);
         if let Some(e) = ctx.resumable.lock().unwrap().get_mut("k") {
@@ -217,7 +219,7 @@ fn searchable(ctx: &WorkerCtx) {
 fn an_ack_that_cannot_see_its_state_json_keeps_the_key() {
     one_blocking_thread().block_on(async {
         let state = tempfile::tempdir().unwrap();
-        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]);
+        let ctx = WorkerCtx::for_test(state.path(), 1, vec![]).unwrap();
         let dir = finished(&ctx, 32);
         record(&dir);
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o600)).unwrap();

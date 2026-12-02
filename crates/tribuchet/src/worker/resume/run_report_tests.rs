@@ -173,8 +173,9 @@ fn a_started_build_keeps_its_run_in_its_state() {
         ..Default::default()
     };
     let wake = mpsc::unbounded_channel().0;
-    let build = ActiveBuild::new(a, ctx, wake).unwrap();
-    build.execute(&mpsc::channel(64).0, None).unwrap();
+    let build = ActiveBuild::new(a, ctx.clone(), wake).unwrap();
+    let mut lease = ctx.agents.lease().expect("a free slot");
+    build.execute(&mut lease, &mpsc::channel(64).0, None).unwrap();
     let path = tmp.path().join("builds/b/state.json");
     let state = fs::read_to_string(path).unwrap();
     let Ok(BuildState::Running(st)) = serde_json::from_str(&state) else {

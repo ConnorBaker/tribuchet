@@ -447,7 +447,8 @@ async fn share_after(requests: Vec<BuildRequest>, owner: &str) -> String {
     };
     let (out_tx, mut from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);
-    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     to_hub.send(two_free_slots()).await.unwrap();
     loop {
         let m = timeout(QUIET, from_hub.recv()).await;

@@ -42,12 +42,14 @@ fn job(n: usize, chunks: usize) -> Job {
         },
         tmp_dir_pack: Arc::new(vec![0; chunks * CHUNK_SIZE]),
         features: vec![],
+        path: Duration::ZERO,
         replay: Arc::new(Replay::default()),
         listing: Mutex::default(),
         attempts: 0,
         transport_losses: 0,
         loss: None,
         queued_at: Instant::now(),
+        deferred: None,
     }
 }
 
@@ -238,7 +240,7 @@ fn capable_worker(state: &Arc<HubState>) -> CapsGuard {
         systems: HashMap::from([("x86_64-linux".into(), HashSet::new())]),
         max_jobs: 1,
     };
-    CapsGuard::new(state.clone(), caps)
+    CapsGuard::bare(state.clone(), caps)
 }
 
 /// A dispatch whose Session cannot take its bulk (the tmp dir, at the
@@ -273,6 +275,8 @@ async fn lose_bulk(bulk: mpsc::Sender<Result<HubMessage, Status>>) {
         out_tx,
         in_rx,
         sess,
+        (0, "w".to_owned(), false),
+        Arc::default(),
     ));
     let m = tokio::time::timeout(Duration::from_mins(1), from_hub.recv()).await;
     let m = m.ok().flatten().and_then(|m| m.ok()?.msg);

@@ -44,15 +44,15 @@ fn caps(name: &str, system: &str, features: &[&str], max_jobs: u32) -> WorkerCap
 fn known_workers_are_machines_with_scaled_job_slots() {
     let dir = tempfile::tempdir().unwrap();
     let (state, file) = hub(dir.path(), true);
-    let left = CapsGuard::new(state.clone(), caps("c", "aarch64-linux", &[], 2));
+    let left = CapsGuard::bare(state.clone(), caps("c", "aarch64-linux", &[], 2));
     drop(left);
     let a = |max_jobs| {
         let mut w = caps("a", "x86_64-linux", &["kvm", "big-parallel"], max_jobs);
         w.systems.insert("i686-linux".to_owned(), HashSet::new());
-        CapsGuard::new(state.clone(), w)
+        CapsGuard::bare(state.clone(), w)
     };
     let (_small, _wide) = (a(3), a(1000));
-    let _idle = CapsGuard::new(state, caps("b", "aarch64-linux", &[], 0));
+    let _idle = CapsGuard::bare(state, caps("b", "aarch64-linux", &[], 0));
 
     let arm = r#""systems":{"aarch64-linux":[]}"#;
     let x86 = r#""systems":{"i686-linux":[],"x86_64-linux":["big-parallel","kvm"]}"#;
@@ -73,7 +73,7 @@ fn the_file_follows_a_worker() {
     let at = |jobs: u32| {
         format!("{{\"machines\":[{{\"jobs\":{jobs},\"systems\":{{\"x86_64-linux\":[]}}}}]}}\n")
     };
-    let worker = CapsGuard::new(state.clone(), caps("w", "x86_64-linux", &[], 2));
+    let worker = CapsGuard::bare(state.clone(), caps("w", "x86_64-linux", &[], 2));
     assert_eq!(read(), at(3), "a worker is connected");
 
     let written = fs::metadata(&file).unwrap().ino();
@@ -94,7 +94,7 @@ fn the_file_follows_a_worker() {
 fn no_farm_path_writes_no_machines_file() {
     let dir = tempfile::tempdir().unwrap();
     let (state, _) = hub(dir.path(), false);
-    let _worker = CapsGuard::new(state, caps("w", "x86_64-linux", &[], 1));
+    let _worker = CapsGuard::bare(state, caps("w", "x86_64-linux", &[], 1));
     let names: Vec<_> = (fs::read_dir(dir.path()).unwrap())
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();

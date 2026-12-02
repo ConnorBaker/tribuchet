@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+use super::link::one_stream;
 use super::state::HubState;
 use super::worker_loop;
 use crate::proto::Register;
@@ -21,7 +22,8 @@ async fn the_hub_holds_each_sessions_declared_build_timeout() {
         };
         let (out_tx, out_rx) = mpsc::channel(1);
         let (in_tx, in_rx) = mpsc::channel(1);
-        let run = tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+        let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+        let run = tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
         sessions.push((run, in_tx, out_rx));
     }
     // Runs once both sessions wait for work.

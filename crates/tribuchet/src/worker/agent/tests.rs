@@ -184,7 +184,7 @@ fn a_producers_listener_reaches_the_worker_only() -> Result<(), Box<dyn StdError
     let script = "for f in /proc/self/fd/*; do readlink $f; done > fds; true".to_owned();
     let mut req = start_request(ID, script, vec![]);
     req.rpc_socket = Some(".nix-socket".into());
-    let mut build = AgentBuild::start(&socket, &req, &fs::File::open(&pack)?, &log)?;
+    let mut build = AgentBuild::start(&socket, &req, &fs::File::open(&pack)?, &log, None)?;
     let held = build
         .listener
         .take()
@@ -204,5 +204,5 @@ fn a_producers_listener_reaches_the_worker_only() -> Result<(), Box<dyn StdError
         .filter(|f| fs::read_link(f.path()).is_ok_and(|l| l.to_string_lossy() == name))
         .count();
     assert_eq!(ours, 1, "the agent kept a copy of the listener");
-    Ok(cleanup(&socket, ID)?)
+    Ok(cleanup(&socket, ID, None)?)
 }

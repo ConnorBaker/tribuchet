@@ -18,7 +18,15 @@ struct Hub(Mutex<Option<ToWorker>>);
 
 #[tonic::async_trait]
 impl WorkerHub for Hub {
+    type ControlStream = ReceiverStream<Result<HubMessage, Status>>;
     type SessionStream = ReceiverStream<Result<HubMessage, Status>>;
+
+    async fn control(
+        &self,
+        r: Request<Streaming<WorkerMessage>>,
+    ) -> Result<Response<Self::ControlStream>, Status> {
+        self.session(r).await
+    }
 
     async fn session(
         &self,
@@ -78,7 +86,11 @@ async fn a_declaration_counts_the_assignments_received() {
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let mut active = HashMap::new();
     let build_timeout = Some(Duration::from_mins(1));
-    let session = session_loop(&mut inbound, &mut active, &out_tx, &ctx, build_timeout);
+    // The Session is held open, its bulk on the Control's channel.
+    let (_to_bulk, from_bulk) = mpsc::channel(1);
+    let mut bulk_in = hub_stream(from_bulk).await;
+    let (streams, bulk) = ((&mut inbound, &mut bulk_in), chunkio::Bulk(out_tx.clone()));
+    let session = session_loop(streams, &mut active, &out_tx, &bulk, &ctx, build_timeout);
     let declared = |m| match m {
         worker_message::Msg::RequestJob(r) => Some(r),
         _ => None,
@@ -146,7 +158,11 @@ async fn resumed_is_counted(finished: bool) {
     let mut inbound = hub_stream(from_hub).await;
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let mut active = HashMap::new();
-    let session = session_loop(&mut inbound, &mut active, &out_tx, &ctx, None);
+    // The Session is held open, its bulk on the Control's channel.
+    let (_to_bulk, from_bulk) = mpsc::channel(1);
+    let mut bulk_in = hub_stream(from_bulk).await;
+    let (streams, bulk) = ((&mut inbound, &mut bulk_in), chunkio::Bulk(out_tx.clone()));
+    let session = session_loop(streams, &mut active, &out_tx, &bulk, &ctx, None);
     let by_key = hub_message::Msg::Assignment(BuildAssignment {
         dedupe_key: "k".into(),
         ..Default::default()

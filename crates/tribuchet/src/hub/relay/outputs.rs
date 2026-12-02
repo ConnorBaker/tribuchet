@@ -224,11 +224,14 @@ mod tests {
             req: BuildRequest::default(),
             tmp_dir_pack: Arc::new(Vec::new()),
             features: vec![],
+            path: Duration::ZERO,
             replay: Arc::new(Replay::default()),
             listing: StdMutex::default(),
             attempts: 0,
+            transport_losses: 0,
             queued_at: Instant::now(),
             loss: None,
+            deferred: None,
         };
         let data = b"an output chunk".to_vec();
         let hash: Hash = *blake3::hash(&data).as_bytes();
@@ -249,16 +252,9 @@ mod tests {
             in_tx.send(worker_message::Msg::Chunk(c)).await.unwrap();
         }
         let io_here = probe::record(|| true);
-        deliver_outputs(
-            &state,
-            &job,
-            &out_tx,
-            &mut in_rx,
-            vec![announced],
-            Vec::new(),
-        )
-        .await
-        .unwrap();
+        deliver_outputs(&state, &job, &out_tx, &mut in_rx, vec![announced])
+            .await
+            .unwrap();
         assert!(io_here.borrow().is_empty(), "store I/O on the runtime");
         let Some(hub_message::Msg::Need(need)) = out_rx.recv().await.unwrap().unwrap().msg else {
             panic!("expected a Need");

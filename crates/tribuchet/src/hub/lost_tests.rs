@@ -19,12 +19,14 @@ fn job(n: u32) -> Job {
         },
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay: Arc::new(Replay::default()),
         listing: Mutex::default(),
         attempts: 0,
         transport_losses: 0,
         queued_at: Instant::now(),
         loss: None,
+        deferred: None,
     }
 }
 
@@ -36,7 +38,7 @@ fn session(state: &Arc<HubState>, name: &str, limit: Option<Duration>, keys: &[&
         systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
         max_jobs: 1,
     };
-    let s = CapsGuard::new(state.clone(), caps);
+    let s = CapsGuard::bare(state.clone(), caps);
     state.build_timeouts.lock().unwrap().insert(s.id, limit);
     let keys = keys.iter().map(|&k| k.to_owned()).collect();
     state.held.lock().unwrap().insert(s.id, keys);
@@ -167,15 +169,31 @@ async fn run(state: &Arc<HubState>, job: Job, said: Vec<worker_message::Msg>) {
             .unwrap();
     }
     drop(worker_tx);
-    route_loop(worker_rx, router.clone(), Arc::default(), state.clone(), 0).await;
-    let sess = Arc::new(WorkerSession::new());
-    let worker = (u64::MAX, "w1".to_owned());
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker).await;
+    // No stray is cancelled on this channel: nothing reads it.
+    let strays = mpsc::channel(1).0;
+    let name = "w1".to_owned();
+    route_loop(
+        worker_rx,
+        router.clone(),
+        Arc::default(),
+        state.clone(),
+        0,
+        name,
+        strays,
+    )
+    .await;
+    let sess = Arc::new(WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)));
+    let worker = (u64::MAX, "w1".to_owned(), false);
+    let adm = Arc::default();
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
 }
 
 fn started() -> worker_message::Msg {
     let build_id = "j1".into();
-    worker_message::Msg::Started(Started { build_id })
+    worker_message::Msg::Started(Started {
+        build_id,
+        run: None,
+    })
 }
 
 fn staged() -> worker_message::Msg {
@@ -208,7 +226,7 @@ async fn a_started_run_ended_without_a_cause_marks_its_key() {
         let keys: &[&str] = if by_key { &["k1"] } else { &[] };
         let w1 = session(&state, "w1", None, keys);
         let j = if by_key {
-            state.take_job_by_key(w1.id).await
+            state.take_job_by_key(&w1.caps, w1.id).await
         } else {
             take(&state, &w1).await
         };
@@ -265,8 +283,12 @@ async fn a_dispatched_build_is_held_on_its_session_until_it_settles() {
     };
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (in_tx, in_rx) = mpsc::channel(8);
-    let run = tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
-    let ask = worker_message::Msg::RequestJob(RequestJob { capacity: 1 });
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), link::one_stream(out_tx));
+    let run = tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
+    let ask = worker_message::Msg::RequestJob(RequestJob {
+        capacity: 1,
+        ..Default::default()
+    });
     in_tx.send(WorkerMessage { msg: Some(ask) }).await.unwrap();
     let assigned = tokio::time::timeout(BOUND, async {
         while let Some(Ok(m)) = out_rx.recv().await {

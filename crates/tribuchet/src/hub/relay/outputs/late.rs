@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zstd::bulk::compress;
 
-use super::{Announced, deliver_outputs};
+use super::{Announced, Inbox, deliver_outputs};
 use crate::chunkstore::Hash;
 use crate::hub::state::{HubState, Job, Replay};
 use crate::proto::{BuildRequest, ChunkFrame, OutputNar, attach_event, worker_message};
@@ -38,14 +38,20 @@ async fn joins_late() {
         req: BuildRequest::default(),
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         // Room for two or three of the events below.
         replay: Arc::new(Replay::capped(200)),
         listing: Mutex::default(),
         attempts: 0,
+        transport_losses: 0,
         queued_at: Instant::now(),
+        loss: None,
+        deferred: None,
     };
     let (out_tx, _out_rx) = mpsc::channel(8);
-    let (in_tx, mut in_rx) = mpsc::channel(8);
+    let (in_tx, bulk) = mpsc::channel(8);
+    let ctl = mpsc::unbounded_channel().1;
+    let mut in_rx = Inbox { ctl, bulk };
     let (mut hashes, mut sizes, mut frames) = (Vec::new(), Vec::new(), Vec::new());
     for i in 0..6 {
         let data = format!("chunk {i}").into_bytes();
@@ -70,16 +76,9 @@ async fn joins_late() {
     };
     in_tx.send(worker_message::Msg::Chunk(end)).await.unwrap();
     let announced = Announced::new(OUT.into(), &hashes, &sizes).unwrap();
-    deliver_outputs(
-        &state,
-        &job,
-        &out_tx,
-        &mut in_rx,
-        vec![announced],
-        Vec::new(),
-    )
-    .await
-    .unwrap();
+    deliver_outputs(&state, &job, &out_tx, &mut in_rx, vec![announced])
+        .await
+        .unwrap();
 
     let mut late = job.replay.subscribe().await;
     job.replay.finish().await;

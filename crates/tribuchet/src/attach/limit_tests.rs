@@ -60,7 +60,6 @@ async fn a_limit_is_not_left_to_a_hub_predating_limits() {
             b"",
             Ok(channel.clone()),
             &[],
-            Path::new("."),
             &mut written,
         );
         let done = tokio::time::timeout(Duration::from_mins(1), attempt).await;

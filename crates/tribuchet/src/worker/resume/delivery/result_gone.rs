@@ -38,7 +38,8 @@ fn hold_result(ctx: &Arc<WorkerCtx>, state: &Path) -> PathBuf {
 /// None if it sends none.
 async fn answer(ctx: &Arc<WorkerCtx>, hashes: &[u8]) -> Option<worker_message::Msg> {
     let (tx, mut rx) = mpsc::channel(8);
-    serve_chunks(ctx, "b".into(), hashes, tx);
+    // Control and bulk on one channel: the test reads both in order.
+    serve_chunks(ctx, "b".into(), hashes, (tx.clone(), tx));
     rx.recv().await?.msg
 }
 
@@ -137,7 +138,7 @@ async fn a_result_is_served_under_its_latest_build_id_alone() {
     let dir = hold_result(&ctx, state.path());
     fs::write(dir.join("frames"), [0]).unwrap();
     let (tx, mut rx) = mpsc::channel(8);
-    serve_chunks(&ctx, "b".into(), &HASH, tx);
+    serve_chunks(&ctx, "b".into(), &HASH, (tx.clone(), tx));
     let mut eofs = Vec::new();
     while let Some(m) = rx.recv().await {
         eofs.push(match m.msg {

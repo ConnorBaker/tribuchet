@@ -10,7 +10,8 @@ use tokio::time::{advance, timeout};
 use super::report::worker_agents;
 use super::tests::test_job;
 use super::*;
-use crate::hub::relay::run_job;
+use crate::hub::losses::Dispatch;
+use crate::hub::relay::{Inbox, run_job};
 use crate::hub::testlog;
 use crate::proto::{Started, worker_message};
 use crate::report::{REPORT, Ticker};
@@ -24,17 +25,23 @@ async fn a_second_past_a_report(started: bool) {
     let job = test_job();
     // An attach client listens: the build is not abandoned.
     let _client = job.replay.subscribe().await;
-    let (in_tx, in_rx) = mpsc::channel(1);
+    let (in_tx, ctl) = mpsc::unbounded_channel();
     if started {
         let s = Started {
             build_id: job.id.clone(),
+            run: None,
         };
-        in_tx.send(worker_message::Msg::Started(s)).await.unwrap();
+        in_tx.send(worker_message::Msg::Started(s)).unwrap();
     }
+    let in_rx = Inbox {
+        ctl,
+        bulk: mpsc::channel(1).1,
+    };
     let (out_tx, _out_rx) = mpsc::channel(8);
-    let sess = Arc::new(WorkerSession::new());
-    let mut dispatched = false;
-    let run = run_job(&state, &job, &out_tx, in_rx, sess, &mut dispatched);
+    let sess = Arc::new(WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)));
+    let mut dispatch = Dispatch::default();
+    let to = (&out_tx, "w", 0);
+    let run = run_job(&state, &job, to, in_rx, sess, false, &mut dispatch);
     let ended = timeout(REPORT + Duration::from_secs(1), run).await;
     assert!(ended.is_err(), "run_job ended");
 }
@@ -79,7 +86,7 @@ async fn a_report_says_where_the_staging_stands() {
     testlog::capture();
     let state = HubState::for_test(Duration::from_secs(1));
     let job = test_job();
-    let mut sess = WorkerSession::new();
+    let mut sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
     sess.worker = "w1".into();
     let mut s = Staging::new(&state, &job, &sess);
     let sums = [
@@ -98,7 +105,7 @@ async fn a_report_says_where_the_staging_stands() {
     for _ in 0..3 {
         s.queued.push_back(HashSet::new());
     }
-    s.serving = Some(Box::pin(pending::<Result<usize>>()));
+    s.serving = Some(Box::pin(pending::<Result<(usize, Waits)>>()));
     s.needs = 4;
     s.chunks = 5;
     advance(REPORT).await;
@@ -158,7 +165,7 @@ async fn a_report_of_a_session_gone_knows_no_slot() {
     testlog::capture();
     let state = HubState::for_test(Duration::from_secs(1));
     let job = test_job();
-    let sess = WorkerSession::new();
+    let sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
     let mut s = Staging::new(&state, &job, &sess);
     advance(REPORT).await;
     s.report_if_due();

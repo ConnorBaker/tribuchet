@@ -17,11 +17,14 @@ fn job(n: usize, replay: Arc<Replay>) -> Job {
         },
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay,
         listing: Mutex::default(),
         attempts: 0,
         transport_losses: 0,
         queued_at: Instant::now(),
+        loss: None,
+        deferred: None,
     }
 }
 
@@ -57,6 +60,7 @@ async fn session(jobs: Vec<Job>, held: &[&str]) -> Session {
         }],
         resumable_keys: held.iter().map(|k| (*k).to_owned()).collect(),
         max_jobs: 2,
+        ..Default::default()
     };
     let (out_tx, from_hub) = mpsc::channel(64);
     let (to_hub, in_rx) = mpsc::channel(64);
@@ -118,6 +122,7 @@ async fn outcome_of(
     });
     let started = worker_message::Msg::Started(Started {
         build_id: build_id.clone(),
+        run: None,
     });
     let answer = answer(build_id);
     for msg in [started, result, answer] {

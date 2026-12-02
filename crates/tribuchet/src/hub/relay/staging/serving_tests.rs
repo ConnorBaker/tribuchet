@@ -227,7 +227,7 @@ async fn a_staging_logs_how_its_chunks_were_served() {
     testlog::capture();
     let state = HubState::for_test(Duration::from_secs(1));
     let job = test_job();
-    let mut sess = WorkerSession::new();
+    let mut sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
     sess.worker = "w1".into();
     let cache = state.chunks.clone();
     spawn_blocking(move || {
@@ -392,7 +392,8 @@ async fn line_after_waits(mut staging: Staging<'_>, needs: [&[(u64, u64)]; 2]) -
 #[tokio::test(start_paused = true)]
 async fn a_staging_logs_what_its_frames_waited_for() {
     let state = HubState::for_test(Duration::from_secs(1));
-    let (job, sess) = (test_job(), WorkerSession::new());
+    let job = test_job();
+    let sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
     let path = "/nix/store/00000000000000000000000000000000-x";
     let staging = staged(&state, &job, &sess, path, 0..3).await;
     let waits: [&[(u64, u64)]; 2] = [&[(200, 500), (300, 1200)], &[(1100, 400)]];
@@ -408,7 +409,8 @@ async fn a_staging_logs_what_its_frames_waited_for() {
 #[tokio::test(start_paused = true)]
 async fn a_staging_logs_what_repacked_frames_waited_for() {
     let state = HubState::for_test(Duration::from_secs(1));
-    let (job, sess) = (test_job(), WorkerSession::new());
+    let job = test_job();
+    let sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("file"), [7u8; 64]).unwrap();
     let path = dir.path().to_str().unwrap();
@@ -428,7 +430,8 @@ async fn a_staging_logs_what_repacked_frames_waited_for() {
 async fn a_staging_logs_its_waits_in_microseconds() {
     testlog::capture();
     let state = HubState::for_test(Duration::from_secs(1));
-    let (job, sess) = (test_job(), WorkerSession::new());
+    let job = test_job();
+    let sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
     let mut staging = Staging::new(&state, &job, &sess);
     staging.waits.permit = Duration::from_micros(1500);
     staging.waits.stream = Duration::from_micros(700);

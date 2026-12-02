@@ -29,12 +29,14 @@ async fn the_usage_line_says_how_long_the_build_was_frozen() {
         req,
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay: Arc::new(Replay::default()),
         listing: Mutex::default(),
         attempts: 0,
         transport_losses: 0,
         queued_at: Instant::now(),
         loss: None,
+        deferred: None,
     };
     let (out_tx, _out_rx) = mpsc::channel(8);
     let (in_tx, ctl) = mpsc::unbounded_channel();

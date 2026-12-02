@@ -22,12 +22,14 @@ fn job(replay: Arc<Replay>) -> Job {
         },
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay,
         listing: Mutex::default(),
         attempts: 0,
         transport_losses: 0,
         queued_at: Instant::now(),
         loss: None,
+        deferred: None,
     }
 }
 
@@ -58,10 +60,23 @@ async fn lose_as(
             .unwrap();
     }
     drop(worker_tx);
-    route_loop(worker_rx, router.clone(), Arc::default(), state.clone(), 0).await;
+    // No stray is cancelled on this channel: nothing reads it.
+    let strays = mpsc::channel(1).0;
+    let name = worker.1.clone();
+    route_loop(
+        worker_rx,
+        router.clone(),
+        Arc::default(),
+        state.clone(),
+        0,
+        name,
+        strays,
+    )
+    .await;
     let sess = session();
+    let worker = (worker.0, worker.1, false);
     let adm = Arc::default();
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, adm, worker).await;
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
     let first = out_rx.try_recv().ok().and_then(Result::ok);
     assert!(
         matches!(
@@ -79,7 +94,7 @@ fn session() -> Arc<WorkerSession> {
 
 /// The guard of a session of a worker with `caps`.
 fn guard(state: &Arc<HubState>, caps: WorkerCaps) -> CapsGuard {
-    let room = Room::new(Arc::default(), caps.clone(), &Router::default(), None);
+    let room = Room::new(Arc::default(), caps.clone(), &Router::default(), None, None);
     CapsGuard::new(state.clone(), caps, room)
 }
 
@@ -277,9 +292,9 @@ async fn an_error_on_a_live_session_declines_the_build() {
         .unwrap();
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let sess = session();
-    let worker = (0, "w1".to_owned());
+    let worker = (0, "w1".to_owned(), false);
     let adm = Arc::default();
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, adm, worker).await;
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
     let mut told = Vec::new();
     while let Ok(Ok(e)) = client.try_recv() {
         told.extend(e.event);
@@ -531,10 +546,20 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
     let in_rx = router.register(&j1.id, (0, 0), None, None, None, Vec::new());
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let (to_hub, rx) = mpsc::channel(8);
-    let routes = route_loop(rx, router.clone(), Arc::default(), state.clone(), w1.id);
+    // No stray is cancelled on this channel: nothing reads it.
+    let strays = mpsc::channel(1).0;
+    let routes = route_loop(
+        rx,
+        router.clone(),
+        Arc::default(),
+        state.clone(),
+        w1.id,
+        "w1".to_owned(),
+        strays,
+    );
     tokio::spawn(routes);
     let sess = session();
-    let session = (w1.id, "w1".to_owned());
+    let session = (w1.id, "w1".to_owned(), false);
     let admission = Arc::default();
     let supervised = supervise_job(
         state.clone(),
@@ -543,8 +568,8 @@ async fn unlisted(finished: bool, cancelled: bool) -> [(u32, u32); 2] {
         out_tx,
         in_rx,
         sess,
-        admission,
         session,
+        admission,
     );
     tokio::spawn(supervised);
     // A heartbeat from before the Resumed tells nothing of the build.

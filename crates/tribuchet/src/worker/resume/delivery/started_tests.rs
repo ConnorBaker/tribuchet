@@ -84,7 +84,7 @@ fn a_run_and_its_result_name_their_run() {
 #[test]
 fn an_adoption_says_whether_the_run_finished() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]);
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
     let (out_tx, _out_rx) = mpsc::channel(8);
     let a = BuildAssignment {
         build_id: "b2".into(),
@@ -104,7 +104,8 @@ fn an_adoption_says_whether_the_run_finished() {
     for finished in [None, Some(fin)] {
         let done = finished.is_some();
         ResumableBuild::insert(&ctx, "k".into(), "b1".into(), dir.path().into(), finished);
-        assert_eq!(ctx.adopt_assignment(&a, &out_tx), Some(done));
+        let adopted = ctx.adopt_assignment(&a, &out_tx);
+        assert_eq!(adopted.map(|(_, finished)| finished), Some(done));
     }
     // Gone from the registry, the log tailer stops.
     ctx.resumable.lock().unwrap().clear();

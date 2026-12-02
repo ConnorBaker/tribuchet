@@ -14,7 +14,7 @@ async fn answer(system: &str, features: &[&str]) -> Vec<String> {
     let state = Arc::new(HubState::for_test(Duration::ZERO));
     let features: Vec<String> = features.iter().map(|f| (*f).to_owned()).collect();
     let declined = AttachSvc { state }
-        .await_capable_worker(system, &features)
+        .await_capable_worker(("k", system), &features, true)
         .await
         .expect("no worker serves it");
     let mut events = declined.into_inner().into_inner();

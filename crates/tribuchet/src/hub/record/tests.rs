@@ -556,7 +556,7 @@ fn a_failed_batch_is_kept_and_committed_with_the_next() {
 
 /// A record whose writer's channel is `rows`, the writer's end told
 /// by the sender returned.
-fn written_to(rows: mpsc::Sender<Row>) -> (Record, oneshot::Sender<()>) {
+fn written_to(rows: mpsc::Sender<Vec<Row>>) -> (Record, oneshot::Sender<()>) {
     let record = Record::default();
     let (done, written) = oneshot::channel();
     *record.writer.lock().unwrap() = Some((rows, written));

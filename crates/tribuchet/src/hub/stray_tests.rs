@@ -41,10 +41,14 @@ fn job(replay: Arc<Replay>) -> Job {
         },
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay,
         listing: Mutex::default(),
         attempts: 0,
+        transport_losses: 0,
         queued_at: Instant::now(),
+        loss: None,
+        deferred: None,
     }
 }
 
@@ -58,6 +62,7 @@ fn register(held: &[&str]) -> Register {
         }],
         resumable_keys: held.iter().map(|k| (*k).to_owned()).collect(),
         max_jobs: 1,
+        ..Default::default()
     }
 }
 
@@ -117,7 +122,10 @@ async fn a_run_of_a_build_the_hub_ended_is_cancelled_once_its_worker_is_back() {
     state.queue.lock().await.push_back(job(replay));
 
     let (to_hub, mut from_hub) = connect(&state, &[]);
-    let one = worker_message::Msg::RequestJob(RequestJob { capacity: 1 });
+    let one = worker_message::Msg::RequestJob(RequestJob {
+        capacity: 1,
+        ..Default::default()
+    });
     to_hub.send(WorkerMessage { msg: Some(one) }).await.unwrap();
     let sent = said(&mut from_hub).await;
     assert!(

@@ -40,7 +40,7 @@ fn register(state: &Arc<HubState>, name: &str) -> CapsGuard {
         systems: [("x86_64-linux".to_owned(), [].into())].into(),
         max_jobs: 1,
     };
-    CapsGuard::new(state.clone(), caps)
+    CapsGuard::bare(state.clone(), caps)
 }
 
 /// The hub's answer to decommissioning `name`.
@@ -101,12 +101,14 @@ async fn a_decommissioned_worker_is_unlisted_forgotten_and_not_awaited() {
         },
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay: replay.clone(),
         listing: Mutex::default(),
         attempts: 0,
         transport_losses: 0,
         queued_at: Instant::now(),
         loss: None,
+        deferred: None,
     };
     state.queue.lock().await.push_back(job);
     state.fail_unservable().await;

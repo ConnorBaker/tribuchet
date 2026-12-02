@@ -61,6 +61,7 @@ fn start_waits_for_the_build_limit() {
     let started = StartReply {
         pid: 1,
         scratch_dir: "/scratch".into(),
+        rpc_listener: false,
     };
     fake_agent(&slow, move |_| {
         Some((late, reply::Reply::Start(started.clone())))

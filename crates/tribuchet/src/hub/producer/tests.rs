@@ -61,7 +61,7 @@ fn serving_caps() -> WorkerCaps {
 /// A session of a worker serving producers.
 fn worker(state: &Arc<HubState>) -> CapsGuard {
     let caps = serving_caps();
-    let room = Room::new(Arc::default(), caps.clone(), &Router::default(), None);
+    let room = Room::new(Arc::default(), caps.clone(), &Router::default(), None, None);
     CapsGuard::new(state.clone(), caps, room)
 }
 
@@ -191,7 +191,7 @@ async fn dispatch(
     said: Vec<worker_message::Msg>,
 ) -> Vec<hub_message::Msg> {
     let router = Router::default();
-    let in_rx = router.register(&job.id, 0);
+    let in_rx = router.register(&job.id, (0, 0), None, None, None, Vec::new());
     let (worker_tx, worker_rx) = mpsc::channel(8);
     for msg in said {
         worker_tx
@@ -199,13 +199,25 @@ async fn dispatch(
             .unwrap();
     }
     drop(worker_tx);
-    route_loop(worker_rx, router.clone(), Arc::default(), state.clone(), 0).await;
+    // No stray is cancelled on this channel: nothing reads it.
+    let strays = mpsc::channel(1).0;
+    let name = w.caps.name.clone();
+    route_loop(
+        worker_rx,
+        router.clone(),
+        Arc::default(),
+        state.clone(),
+        0,
+        name,
+        strays,
+    )
+    .await;
     let (out_tx, mut out_rx) = mpsc::channel(64);
     let sess = Arc::new(WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)));
-    let worker = (w.id, w.caps.name.clone());
+    let worker = (w.id, w.caps.name.clone(), false);
     drop(w);
     let adm = Arc::default();
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, adm, worker).await;
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
     let mut sent = Vec::new();
     while let Ok(Ok(m)) = out_rx.try_recv() {
         sent.extend(m.msg);

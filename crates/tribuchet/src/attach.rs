@@ -595,7 +595,7 @@ mod tests {
         });
         let build = serde_json::from_value(build).unwrap();
         let no_hub = dir.path().join("no-hub.sock");
-        let code = run_async(build, no_hub, dir.path().join("build.json")).await;
+        let code = run_async(build, no_hub).await;
         assert_eq!(code.map_err(|e| e.to_string()), Ok(DECLINE_EXIT_CODE));
     }
 }

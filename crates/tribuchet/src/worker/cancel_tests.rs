@@ -36,7 +36,7 @@ fn holding(state: &Path, cancelled: bool) -> (Arc<WorkerCtx>, PathBuf) {
         FinishedBuild {
             exit_code: 1,
             usage: Usage::default(),
-            error: ctx.abort_reason(KEY, &dir.join("build.log"), None).unwrap(),
+            error: ctx.abort_reason(KEY, &dir.join("build.log"), None, None).unwrap(),
             outputs: vec![],
             dir: dir.clone(),
             finished_at: Instant::now(),
@@ -56,7 +56,7 @@ fn another_job_does_not_adopt_a_cancelled_result() {
     let (ctx, dir) = holding(state.path(), true);
     let (tx, _rx) = mpsc::channel(1);
     assert!(
-        !ctx.adopt_assignment(&assignment("second"), &tx),
+        ctx.adopt_assignment(&assignment("second"), &tx).is_none(),
         "another job was handed the cancelled result"
     );
     assert!(
@@ -93,7 +93,7 @@ fn another_job_adopts_a_result_that_is_not_a_cancel() {
         );
         let (tx, _rx) = mpsc::channel(1);
         assert!(
-            ctx.adopt_assignment(&assignment("second"), &tx),
+            ctx.adopt_assignment(&assignment("second"), &tx).is_some(),
             "another job was not handed a result that is no cancel: exit code {exit_code}"
         );
         assert!(dir.exists(), "the build dir is gone");
@@ -108,9 +108,9 @@ fn adopting_a_running_build_ends_a_cancel_not_yet_acted_on() {
     let (ctx, dir) = holding(state.path(), false);
     ctx.cancelled.lock().unwrap().insert(KEY.into());
     let (tx, _rx) = mpsc::channel(1);
-    assert!(ctx.adopt_assignment(&assignment("second"), &tx));
+    assert!(ctx.adopt_assignment(&assignment("second"), &tx).is_some());
     assert!(
-        ctx.abort_reason(KEY, &dir.join("build.log"), None)
+        ctx.abort_reason(KEY, &dir.join("build.log"), None, None)
             .is_none(),
         "the adopted run is still to be killed for the earlier cancel"
     );

@@ -689,7 +689,7 @@ mod tests {
         else {
             panic!("finished state did not round trip");
         };
-        assert_eq!((usage, run), (u, Some(RunId { epoch: 1, seq: 2 })));
+        assert_eq!((usage, run), (u.clone(), Some(RunId { epoch: 1, seq: 2 })));
         // A usage persisted before profiles has none.
         let old = r#"{"wall_ms":1,"cpu_usec":2,"peak_memory_bytes":3,"oom_killed":false}"#;
         let old: Usage = serde_json::from_str(old).unwrap();

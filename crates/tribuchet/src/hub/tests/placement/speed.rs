@@ -377,7 +377,12 @@ async fn m_runs(cores: Option<u32>, held: bool, resumed: bool, beside: bool) -> 
     ];
     if resumed {
         let finished = true;
-        ended.insert(0, worker_message::Msg::Resumed(Resumed { build_id, finished }));
+        let resumed = Resumed {
+            build_id,
+            finished,
+            run: None,
+        };
+        ended.insert(0, worker_message::Msg::Resumed(resumed));
     }
     for msg in ended {
         to_hub.send(WorkerMessage { msg: Some(msg) }).await.unwrap();

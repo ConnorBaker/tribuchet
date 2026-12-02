@@ -14,7 +14,8 @@ async fn never_sent(state: &Arc<HubState>, job: Job) {
     drop(out_rx);
     router.close_all();
     let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, session).await;
+    let (worker, adm) = ((session.0, session.1, false), Arc::default());
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
 }
 
 /// A session that dies before the assignment is sent costs the build
@@ -46,7 +47,7 @@ async fn an_assignment_never_sent_fails_no_build_at_the_cap() {
     for _ in 0..MAX_JOB_ATTEMPTS {
         lose_session(&state, job, w1).await;
         w1 = register(&state, "w1", &["k1"]);
-        let resumed = state.take_job_by_key(w1.id).await;
+        let resumed = state.take_job_by_key(&w1.caps, w1.id).await;
         job = resumed.expect("not handed back to its worker");
     }
     assert_eq!(job.attempts, MAX_JOB_ATTEMPTS);
@@ -83,7 +84,8 @@ async fn an_assignment_the_hub_cannot_prepare_fails_the_build_at_once() {
     let (out_tx, _out_rx) = mpsc::channel(64);
     let sess = Arc::new(WorkerSession::new(crate::chunkio::Bulk(out_tx.clone())));
     let session = (live.id, live.caps.name.clone());
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, session).await;
+    let (worker, adm) = ((session.0, session.1, false), Arc::default());
+    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
     let requeued = state.take_job(&caps("w2"), live.id).await;
     assert!(requeued.is_none(), "requeued after the hub's own failure");
     let ev = client.recv().await.unwrap().unwrap().event;

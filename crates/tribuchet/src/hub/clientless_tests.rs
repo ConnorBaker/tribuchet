@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 use tonic::Status;
 
+use super::link::one_stream;
 use super::state::{HubState, Job, Replay};
 use super::worker_loop;
 use crate::proto::{
@@ -34,7 +35,8 @@ fn connect(state: &Arc<HubState>, slots: u32, held: &[&str]) -> Worker {
         max_jobs: slots,
         ..Default::default()
     };
-    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     Worker { to_hub, from_hub }
 }
 
@@ -62,10 +64,14 @@ async fn queue(state: &HubState, id: &str, key: &str) -> (Client, Arc<Replay>) {
         req: BuildRequest::default(),
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay: replay.clone(),
         listing: Mutex::default(),
         attempts: 0,
+        transport_losses: 0,
         queued_at: Instant::now(),
+        loss: None,
+        deferred: None,
     });
     state.notify.notify_waiters();
     (client, replay)
@@ -271,7 +277,8 @@ async fn sized(state: &Arc<HubState>, cores: u32, slots: u32) -> Worker {
         cores: Some(cores),
         ..Default::default()
     };
-    tokio::spawn(worker_loop(state.clone(), register, out_tx, in_rx));
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     let w = Worker { to_hub, from_hub };
     let idle = RequestJob {
         capacity: slots,

@@ -403,6 +403,7 @@ async fn ack_result(out_tx: &mpsc::Sender<Result<HubMessage, Status>>, job: &Job
 mod tests {
     use std::io;
     use std::sync::Mutex;
+    use std::time::Instant;
 
     use tracing::subscriber::DefaultGuard;
 
@@ -446,10 +447,14 @@ mod tests {
             },
             tmp_dir_pack: Arc::new(Vec::new()),
             features: vec![],
+            path: Duration::ZERO,
             replay: Arc::new(Replay::default()),
             listing: Mutex::default(),
             attempts: 0,
+            transport_losses: 0,
             queued_at: Instant::now(),
+            loss: None,
+            deferred: None,
         }
     }
 

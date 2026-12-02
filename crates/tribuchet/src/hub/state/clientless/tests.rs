@@ -24,10 +24,14 @@ fn job(n: usize, replay: Arc<Replay>) -> Job {
         req,
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay,
         listing: StdMutex::default(),
         attempts: 0,
+        transport_losses: 0,
         queued_at: Now::now(),
+        loss: None,
+        deferred: None,
     }
 }
 
