@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, Notify, mpsc};
@@ -20,6 +20,9 @@ use crate::proto::{AttachEvent, attach_event};
 #[derive(Default)]
 pub(in crate::hub) struct Replay {
     shared: Arc<Shared>,
+    /// The waits (`Wait` bits) the clients were told of since the build
+    /// was last dispatched.
+    told_waiting: AtomicU8,
 }
 
 /// What a Replay shares with its subscribers' readers.
@@ -41,6 +44,13 @@ struct Sub {
     tx: EventTx,
     /// The number of the event its reader takes next.
     next: usize,
+}
+
+/// What a build can wait for, told to its clients once per dispatch.
+#[derive(Clone, Copy)]
+pub(in crate::hub) enum Wait {
+    /// The hub's own nix-daemon.
+    Daemon = 1,
 }
 
 #[derive(Default)]
@@ -162,6 +172,9 @@ impl Replay {
     /// streams end.
     pub(in crate::hub) async fn publish(&self, ev: attach_event::Event) {
         let sz = event_size(&ev);
+        if matches!(ev, attach_event::Event::Dispatched(_)) {
+            self.told_waiting.store(0, Ordering::Relaxed);
+        }
         let ev = AttachEvent { event: Some(ev) };
         let mut inner = loop {
             let moved = self.shared.moved.notified();
@@ -219,6 +232,18 @@ impl Replay {
             inner.subs.push(Sub { tx, next });
         }
         rx
+    }
+
+    /// Tell the clients the build waits for `wait`, once until it is
+    /// dispatched. True if this call told them.
+    pub(in crate::hub) async fn tell_waiting(&self, wait: Wait, note: String) -> bool {
+        let bit = wait as u8;
+        if self.told_waiting.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+            return false;
+        }
+        self.publish(attach_event::Event::Log(note.into_bytes()))
+            .await;
+        true
     }
 
     /// Close all subscriber streams, each after the rest of the log.

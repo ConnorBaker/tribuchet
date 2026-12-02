@@ -137,6 +137,7 @@
           nixos-test-builds = vmTest ./nix/test.nix { phase = "builds"; };
           nixos-test-nspawn = vmTest ./nix/test.nix { phase = "nspawn"; };
           nixos-test-lifecycle = vmTest ./nix/test.nix { phase = "lifecycle"; };
+          nixos-test-daemon = vmTest ./nix/test.nix { phase = "daemon"; };
           nixos-test-container = vmTest ./nix/container-test.nix {
             workerImage = self.packages.x86_64-linux.worker-image;
             seccompProfile = self.packages.x86_64-linux.seccomp-profile;

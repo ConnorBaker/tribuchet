@@ -14,6 +14,7 @@ use super::Loss;
 use super::chunkcache::ChunkCache;
 use super::metrics::Metrics;
 use super::submit::resumes;
+use super::relay::{DAEMON_ANSWER, DaemonEvidence};
 use crate::config::NixConfig;
 
 use crate::proto::{AttachEvent, BuildRequest, attach_event};
@@ -26,7 +27,7 @@ mod nixconf;
 mod replay;
 
 pub(super) use inflight::{Inflight, Listing};
-pub(super) use replay::Replay;
+pub(super) use replay::{Replay, Wait};
 
 type EventTx = mpsc::Sender<Result<AttachEvent, Status>>;
 
@@ -84,6 +85,9 @@ pub(super) struct HubState {
     /// queries); jobs are frequent enough that per-job handshakes
     /// would add up.
     pub(super) daemon_pool: harmonia_store_remote::ConnectionPool,
+    /// What the hub reads of the daemon to tell whether waiting clears
+    /// a failure (hub/relay/daemon/evidence.rs).
+    pub(super) daemon_evidence: DaemonEvidence,
     /// Connected workers' capabilities, keyed by a per-connection id;
     /// submissions no worker can serve fail fast instead of queueing
     /// forever.
@@ -174,10 +178,11 @@ impl HubState {
                 "/nix/var/nix/daemon-socket/socket",
                 // A loaded nix-daemon can exceed the 10s default.
                 harmonia_store_remote::PoolConfig {
-                    connection_timeout: Duration::from_mins(1),
+                    connection_timeout: DAEMON_ANSWER,
                     ..Default::default()
                 },
             ),
+            daemon_evidence: DaemonEvidence::default(),
             worker_caps: StdMutex::default(),
             next_worker_id: atomic::AtomicU64::default(),
             worker_grace,
