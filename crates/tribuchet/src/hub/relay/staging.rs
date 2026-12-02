@@ -9,6 +9,7 @@ use std::future::pending;
 use std::pin::Pin;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
@@ -170,8 +171,9 @@ impl<'a> Staging<'a> {
         }
         let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
         let s = &*self.served;
-        let permit_ms = u64::try_from(self.waits.permit.as_millis()).unwrap_or(u64::MAX);
-        let stream_ms = u64::try_from(self.waits.stream.as_millis()).unwrap_or(u64::MAX);
+        // In µs: waits shorter than a millisecond show.
+        let us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        let (permit_us, send_us) = (us(self.waits.permit), us(self.waits.stream));
         tracing::info!(
             id,
             worker = self.sess.worker.as_str(),
@@ -182,8 +184,8 @@ impl<'a> Staging<'a> {
             plain_bytes = s.plain_bytes.load(Relaxed),
             wire_bytes = s.wire_bytes.load(Relaxed),
             serve_us = s.serve_us.load(Relaxed),
-            permit_ms,
-            stream_ms,
+            permit_us,
+            send_us,
             "needs served"
         );
     }
