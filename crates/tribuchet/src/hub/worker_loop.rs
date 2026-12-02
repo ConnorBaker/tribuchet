@@ -194,6 +194,10 @@ impl WorkerHub for WorkerSvc {
 }
 
 /// A worker session: its Control, and its Session.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one loop joins the drafts' take, settle, dispatch-record and hand-over arms"
+)]
 pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
     let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
     tokio::spawn(beat(out_tx.downgrade()));
