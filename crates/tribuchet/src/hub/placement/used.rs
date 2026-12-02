@@ -424,6 +424,19 @@ impl Used {
         }
     }
 
+    /// The key `req` is known by, "system/stem", if its name reads.
+    pub(in crate::hub) fn key(req: &BuildRequest) -> Option<String> {
+        key(req)
+    }
+
+    /// Whether a run of `req`'s key succeeded with its usage measured:
+    /// until one has, its builds go one at a time (Scan::keeps).
+    pub(in crate::hub) fn succeeded(&self, req: &BuildRequest) -> bool {
+        let t = self.tables.lock().unwrap();
+        let runs = key(req).and_then(|k| t.keys.get(&k));
+        runs.is_some_and(|r| r.runs.iter().any(|r| r.ok))
+    }
+
     /// The bytes a build is taken to use (expected).
     pub(in crate::hub) fn peak(&self, req: &BuildRequest) -> u64 {
         self.expected(req).bytes
@@ -432,11 +445,5 @@ impl Used {
     /// The milli-cores a build is taken to use (expected).
     pub(in crate::hub) fn expect(&self, req: &BuildRequest) -> u64 {
         self.expected(req).milli
-    }
-
-    /// The running time learned to follow a build of `req`'s name.
-    pub(in crate::hub) fn path(&self, req: &BuildRequest) -> Duration {
-        let follows = self.follows.lock().unwrap();
-        Duration::from_millis(key(req).map_or(0, |k| follows.below(&k)))
     }
 }

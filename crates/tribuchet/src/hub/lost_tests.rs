@@ -158,7 +158,7 @@ async fn an_unlimited_worker_takes_a_lost_key_as_any_other() {
 /// of it and nothing else before it was gone.
 async fn run(state: &Arc<HubState>, job: Job, said: Vec<worker_message::Msg>) {
     let router = Router::default();
-    let in_rx = router.register(&job.id);
+    let in_rx = router.register(&job.id, (0, 0), None, None, None);
     let (out_tx, _out_rx) = mpsc::channel(64);
     let (worker_tx, worker_rx) = mpsc::channel(8);
     for msg in said {

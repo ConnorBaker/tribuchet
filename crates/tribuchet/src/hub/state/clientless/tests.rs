@@ -10,6 +10,9 @@ use Queued::{Clientless, Held, Waiting};
 
 use super::super::SUB_CHANNEL_SLACK;
 
+#[path = "tests/memory.rs"]
+mod memory;
+
 fn job(n: usize, replay: Arc<Replay>) -> Job {
     let req = BuildRequest {
         system: "x86_64-linux".into(),
@@ -172,7 +175,7 @@ async fn decided(
             ..Default::default()
         };
         let admission = Arc::new(StdMutex::new(admission));
-        let room = Room::new(admission, caps, &Router::default(), None);
+        let room = Room::new(admission, caps, &Router::default(), None, None);
         state.rooms.lock().unwrap().insert(id, Arc::new(room));
     }
     let mut clients = Vec::new();

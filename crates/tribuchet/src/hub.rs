@@ -84,7 +84,7 @@ use crate::proto::DECLINE_EXIT_CODE;
 use link::{Half, Pending, beat, route_bulk};
 use losses::Dispatch;
 use metrics::Metrics;
-use placement::{Room, hand_over, log_dispatch, placed, quiet, wake_all};
+use placement::{Room, Used, hand_over, log_dispatch, placed, quiet, wake_all};
 use record::{Dispatched, Of};
 use relay::{Inbox, WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
@@ -199,12 +199,15 @@ type Inlet = (
 #[derive(Default, Clone)]
 struct Router {
     builds: Arc<Mutex<HashMap<String, Routed>>>,
+    /// The key of the build its session took and does not route yet.
+    taking: Arc<Mutex<Option<String>>>,
     closed: Arc<AtomicBool>,
 }
 
 /// A build a session routes: its channel, and the milli-cores and
 /// the bytes it was taken to use when the session took it, and when
-/// it is expected to end (its dispatch and expected seconds).
+/// it is expected to end (its dispatch and expected seconds), and the
+/// key it is known by (Used::key).
 struct Routed {
     inlet: Inlet,
     weight: u64,
@@ -213,18 +216,20 @@ struct Routed {
     /// weighed little on the worker: its run teaches the worker's speed.
     quiet: bool,
     ends: Option<Instant>,
+    key: Option<String>,
 }
 
 impl Router {
     /// Route a build taken to use `weight` and `bytes`, expected to run
-    /// `secs` from now. `cores`: the worker's, unless it held the build
-    /// before.
+    /// `secs` from now, known by `key`: the session's take of it ends.
+    /// `cores`: the worker's, unless it held the build before.
     fn register(
         &self,
         build_id: &str,
         (weight, bytes): (u64, u64),
         cores: Option<u32>,
         secs: Option<f64>,
+        key: Option<String>,
     ) -> Inbox {
         let (ctl_tx, ctl) = mpsc::unbounded_channel();
         let (bulk_tx, bulk) = mpsc::channel(64);
@@ -239,8 +244,10 @@ impl Router {
             bytes,
             quiet,
             ends,
+            key,
         };
         builds.insert(build_id.to_string(), routed);
+        self.taking.lock().unwrap().take();
         Inbox { ctl, bulk }
     }
 
@@ -585,6 +592,8 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
                 && let Some(job) = state.take_job(&caps, worker_id).await
             {
                 let Some(job) = losses::settle(&state, job, name, false).await else {
+                    // Given up at its take: its key's hold ends with it.
+                    router.taking.lock().unwrap().take();
                     continue;
                 };
                 let mut a = admission.lock().unwrap();
@@ -602,7 +611,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
                 _ = &mut bulk => break 'outer,
             }
         };
-        let expected = state.used.expected(&job.req);
+        let (expected, k) = (state.used.expected(&job.req), Used::key(&job.req));
         // The worker's size is the one it registered; `cores` stays the
         // one this build's quiet is judged by.
         let (idle_elsewhere, load, memory, size) =
@@ -632,7 +641,7 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             .observe_queue(&job.req.system, job.queued_at.elapsed());
         state.ran(&register.worker_name, &job);
         let taken = (expected.milli, expected.bytes);
-        let in_rx = router.register(&job.id, taken, cores, expected.secs);
+        let in_rx = router.register(&job.id, taken, cores, expected.secs, k);
         wake_all(&state.rooms);
         let resident = state.dispatched(worker_id, &job);
         let supervise = supervise_job(
