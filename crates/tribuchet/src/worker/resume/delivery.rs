@@ -109,6 +109,7 @@ fn unrecord(dir: &Path) -> bool {
 /// A build past staging: running, or finished with its result not yet
 /// delivered to any hub. Keyed by the assignment's dedupe_key, which
 /// survives hub restarts (build ids do not).
+#[derive(Default)]
 pub(in crate::worker) struct ResumableBuild {
     /// From the latest assignment; result messages carry this id.
     pub(in crate::worker) build_id: String,
@@ -160,6 +161,17 @@ pub(in crate::worker) struct ResumableBuild {
 }
 
 impl ResumableBuild {
+    /// Register a launched build under `key`. A finished run it replaces
+    /// (one killed for a cancel) is no result: its dir goes. An unfinished
+    /// one's goes as its kill records it (record_finished). Runs in a
+    /// tokio runtime.
+    pub(in crate::worker) fn launch(ctx: &Arc<WorkerCtx>, key: String, e: Self) {
+        let old = ctx.resumable.lock().unwrap().insert(key, e);
+        if let Some(old) = old.filter(|o| o.finished.is_some()) {
+            tokio::task::spawn_blocking(move || remove_build_dir(&old.dir));
+        }
+    }
+
     /// Register a build of no numbered run (a hub predating run ids).
     #[cfg(test)]
     pub(in crate::worker) fn insert(
