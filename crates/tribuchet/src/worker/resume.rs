@@ -4,6 +4,8 @@
 #[cfg(test)]
 mod adopted_slot_tests;
 mod delivery;
+#[cfg(test)]
+mod reaper_tests;
 
 use std::fs;
 use std::io;
