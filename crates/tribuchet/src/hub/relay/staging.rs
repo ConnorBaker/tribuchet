@@ -38,6 +38,10 @@ mod daemon_tests;
 /// Forget everything rather than track LRU. A miss costs one round trip.
 const KNOWN_CAP: usize = 1 << 18;
 
+mod report;
+#[cfg(test)]
+mod report_tests;
+
 /// Per worker session, shared by its jobs.
 pub(in crate::hub) struct WorkerSession {
     /// One permit: the Need that sends the next chunk frame. A path is
@@ -111,6 +115,7 @@ pub(super) struct Staging<'a> {
     first_need: bool,
     /// Whether the build's tmp dir goes with its first Need.
     tmp_dir: bool,
+    report: report::Ticker,
 }
 
 impl Drop for Staging<'_> {
@@ -139,6 +144,7 @@ impl<'a> Staging<'a> {
             summed: false,
             first_need: true,
             tmp_dir: false,
+            report: report::Ticker::new(),
         }
     }
 
