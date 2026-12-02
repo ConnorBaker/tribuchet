@@ -147,11 +147,12 @@ async fn session_loop(
     // Builds' negotiations with the daemon: the loop reads the hub meanwhile.
     let mut negotiations = tokio::task::JoinSet::<Negotiation>::new();
     declare_capacity(active, &ready, &env).await?;
-    // When the hub last said anything on the Control, where it beats.
-    let mut heard = tokio::time::Instant::now();
+    // When the hub last said anything on its Control and on its Session,
+    // where it beats: either one silent may mean the hub is gone.
+    let mut heard = [tokio::time::Instant::now(); 2];
     loop {
         let m = tokio::select! {
-            () = tokio::time::sleep_until(heard + chunkio::SILENCE_TIMEOUT) => {
+            () = tokio::time::sleep_until(heard[0].min(heard[1]) + chunkio::SILENCE_TIMEOUT) => {
                 return Err(err_msg("the hub sent nothing for too long; assuming it is gone"));
             }
             () = ctx.slot_freed.notified() => {
@@ -160,6 +161,7 @@ async fn session_loop(
                 continue;
             }
             _ = heartbeat.tick() => {
+                drop(bulk.0.try_send(WorkerMessage::default()));
                 let staging = active.values().filter(|b| b.slot.is_some()).count();
                 let running = ctx.held.lock().unwrap().saturating_sub(staging);
                 out_tx.send(msg(worker_message::Msg::Heartbeat(Heartbeat {
@@ -189,10 +191,11 @@ async fn session_loop(
                 continue;
             }
             m = inbound.message() => {
-                heard = tokio::time::Instant::now();
+                heard[0] = tokio::time::Instant::now();
                 m?.ok_or_else(|| err_msg("hub closed the session"))?
             }
             m = bulk_in.message() => {
+                heard[1] = tokio::time::Instant::now();
                 m?.ok_or_else(|| err_msg("hub closed the session"))?
             }
         };

@@ -460,6 +460,7 @@ impl WorkerHub for WorkerSvc {
 async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
     let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
     tokio::spawn(beat(out_tx.downgrade()));
+    tokio::spawn(beat(bulk_tx.downgrade()));
     // The Session handler took the Register off the stream; route_loop
     // counts only what follows it.
     let first = worker_message::Msg::Register(register.clone());
