@@ -26,6 +26,8 @@ use std::task::Poll;
 
 use tokio::sync::Notify;
 
+use super::naming::drv_name;
+use super::record::{Dispatched, cores};
 use super::state::Replay;
 use super::{Admission, Job, Router, WorkerCaps};
 
@@ -100,6 +102,80 @@ impl Room {
 pub(super) fn fuller((a, a_size): (u64, u64), (b, b_size): (u64, u64)) -> cmp::Ordering {
     let on = |builds: u64, size: u64| u128::from(builds) * u128::from(size);
     on(a, b_size).cmp(&on(b, a_size))
+}
+
+/// What session `to` taking `job`, taken to use `e`, finds: how many
+/// other sessions that serve it have an idle slot, its own load with
+/// it in milli-cores and bytes, its memory and its cores.
+pub(super) fn placed(
+    rooms: &Rooms,
+    to: u64,
+    job: &Job,
+    e: &Expected,
+) -> (u64, (u64, u64), Option<u64>, Option<u32>) {
+    let rooms = rooms.lock().unwrap();
+    let idle = |r: &Room| r.admission.lock().unwrap().idle().unwrap_or(0) > 0;
+    let serves = |r: &Room| r.caps.serves(&job.req.system, &job.features);
+    let others = rooms.iter().filter(|(id, _)| **id != to);
+    let others = others.filter(|(_, r)| idle(r) && serves(r)).count();
+    let elsewhere = u64::try_from(others).unwrap_or(u64::MAX);
+    let Some(room) = rooms.get(&to) else {
+        return (elsewhere, (e.milli, e.bytes), None, None);
+    };
+    let builds = room.router.builds.lock().unwrap();
+    let milli = builds.values().map(|b| b.weight);
+    let bytes = builds.values().map(|b| b.bytes);
+    let load = (
+        milli.fold(e.milli, u64::saturating_add),
+        bytes.fold(e.bytes, u64::saturating_add),
+    );
+    (elsewhere, load, room.memory, room.cores)
+}
+
+/// Log `job`'s dispatch to `worker`: the session's admission, what the
+/// build is taken to use and from which runs, how many other sessions
+/// that serve it have an idle slot, the worker's factor in `used` and
+/// the build's seconds there, and the worker's size and load with it.
+/// A load of more memory than the worker has is said so: nothing holds
+/// a build back for it.
+pub(super) fn log_dispatch(job: &Job, worker: &str, d: &Dispatched, used: &Used) {
+    let (id, e) = (&job.id, &d.expected);
+    let (load_milli, load_mem) = d.load;
+    // Sorted and each once, so that one set of features reads one way.
+    let mut features: Vec<&str> = job.features.iter().map(String::as_str).collect();
+    features.sort_unstable();
+    features.dedup();
+    // Its worker's factor, 1 if never compared, and its seconds there.
+    let speed = used.speed(worker).unwrap_or(1.0);
+    let secs_on = used.secs(&job.req).map(|unit| unit / speed);
+    let round3 = |x: f64| (x * 1000.0).round() / 1000.0;
+    tracing::info!(
+        id,
+        worker,
+        drv = drv_name(&job.req).unwrap_or_default(),
+        resumed = d.resumed,
+        capacity = d.capacity,
+        assignments = d.assignments,
+        free = d.free,
+        sent = d.sent,
+        features = (!features.is_empty()).then(|| features.join(",")),
+        idle_elsewhere = d.idle_elsewhere,
+        learned = e.level.name(),
+        expect_mem = e.bytes,
+        expect_cores = cores(e.milli),
+        expect_secs = e.secs,
+        speed = round3(speed),
+        expect_secs_on = secs_on.map(round3),
+        oom_runs = e.oom,
+        load_mem,
+        load_cores = cores(load_milli),
+        memory = d.memory,
+        cores = d.cores,
+        "dispatching build"
+    );
+    if let Some(memory) = d.memory.filter(|m| load_mem > *m) {
+        tracing::info!(id, worker, load_mem, memory, "placed over predicted memory");
+    }
 }
 
 /// Every session looks at the queue again.

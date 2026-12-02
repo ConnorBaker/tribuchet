@@ -75,7 +75,7 @@ use crate::proto::DECLINE_EXIT_CODE;
 use link::{Half, Pending, beat, route_bulk};
 use losses::Dispatch;
 use metrics::Metrics;
-use placement::{Room, hand_over, quiet, wake_all};
+use placement::{Room, hand_over, log_dispatch, placed, quiet, wake_all};
 use record::{Dispatched, Of};
 use relay::{Inbox, WorkerSession, run_job, send};
 use state::{HubState, Job, WorkerCaps};
@@ -576,29 +576,11 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
                 _ = &mut bulk => break 'outer,
             }
         };
-        // Sorted and each once, so that one set of features reads one way.
-        let mut features: Vec<&str> = job.features.iter().map(String::as_str).collect();
-        features.sort_unstable();
-        features.dedup();
-        // Its worker's factor, 1 if never compared, and its seconds there.
-        let speed = state.used.speed(&register.worker_name).unwrap_or(1.0);
-        let secs_on = state.used.secs(&job.req).map(|unit| unit / speed);
-        let round3 = |x: f64| (x * 1000.0).round() / 1000.0;
-        tracing::info!(
-            id = job.id,
-            worker = register.worker_name,
-            drv = naming::drv_name(&job.req).unwrap_or_default(),
-            resumed,
-            capacity = admitted.capacity,
-            assignments = admitted.assignments,
-            free = admitted.free,
-            sent = admitted.sent,
-            features = (!features.is_empty()).then(|| features.join(",")),
-            speed = round3(speed),
-            expect_secs_on = secs_on.map(round3),
-            "dispatching build"
-        );
         let expected = state.used.expected(&job.req);
+        // The worker's size is the one it registered; `cores` stays the
+        // one this build's quiet is judged by.
+        let (idle_elsewhere, load, memory, size) =
+            placed(&state.rooms, worker_id, &job, &expected);
         // The session's admission as this build was counted, as logged.
         let dispatched = Dispatched {
             resumed,
@@ -607,9 +589,13 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             free: admitted.free,
             sent: admitted.sent,
             expected,
-            cores: register.cores,
+            idle_elsewhere,
+            load,
+            memory,
+            cores: size,
         };
         let (of, worker) = (Of::new(&job), &register.worker_name);
+        log_dispatch(&job, worker, &dispatched, &state.used);
         state.record.dispatch(&job.req, &of, worker, &dispatched);
         // Tell the attach client where its build runs.
         let told = attach_event::Event::Dispatched(register.worker_name.clone());

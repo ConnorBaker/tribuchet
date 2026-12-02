@@ -312,6 +312,7 @@ fn log_usage(job: &Job, worker: &str, exit_code: i32, u: &BuildUsage) {
     tracing::info!(
         id = job.id,
         key = job.key,
+        system = job.req.system,
         out_path = out_path(&job.req),
         worker,
         exit_code,
