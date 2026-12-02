@@ -32,7 +32,9 @@ mod tests;
 
 /// Forget finished builds nobody resumed. Without a client
 /// resubmitting (it gave up or died), the result has no taker; the
-/// entry would otherwise pin the build dir forever.
+/// entry would otherwise pin the build dir forever. A result the hub
+/// may still ask for (`awaited`) is kept past the TTL while the
+/// session loop goes round (`live`).
 pub(in crate::worker) fn spawn_resumable_reaper(ctx: Arc<WorkerCtx>) {
     const TTL: Duration = Duration::from_mins(5);
     tokio::spawn(async move {
@@ -44,6 +46,7 @@ pub(in crate::worker) fn spawn_resumable_reaper(ctx: Arc<WorkerCtx>) {
                 map.retain(|key, e| match &e.finished {
                     Some(fin)
                         if !e.delivering
+                            && (!e.awaited || !e.live)
                             && Arc::strong_count(fin) == 1
                             && fin.finished_at.elapsed() > TTL =>
                     {
@@ -52,6 +55,10 @@ pub(in crate::worker) fn spawn_resumable_reaper(ctx: Arc<WorkerCtx>) {
                     }
                     _ => true,
                 });
+                // Until the session loop's next heartbeat.
+                for e in map.values_mut() {
+                    e.live = false;
+                }
             }
             // Removing files blocks: keep it off the runtime's workers.
             tokio::task::spawn_blocking(move || {
@@ -78,6 +85,12 @@ pub(in crate::worker) struct ResumableBuild {
     /// build *finishes* may not be the one that assigned it. None for
     /// a freshly re-adopted build no session has assigned yet.
     pub(in crate::worker) out_tx: Option<mpsc::Sender<WorkerMessage>>,
+    /// The hub may still ask for the result. Set by an assignment;
+    /// cleared by the hub's Cancel and when that session returns.
+    pub(in crate::worker) awaited: bool,
+    /// The session loop has sent a heartbeat, or assigned the build,
+    /// since the reaper's last pass; else `awaited` does not count.
+    pub(in crate::worker) live: bool,
     pub(in crate::worker) finished: Option<Arc<FinishedBuild>>,
     /// A delivery is in flight; a concurrent re-assignment must not
     /// start a second one.
@@ -107,6 +120,8 @@ impl ResumableBuild {
             Self {
                 build_id,
                 out_tx: None,
+                awaited: false,
+                live: false,
                 finished,
                 delivering: false,
                 asked_by: None,
