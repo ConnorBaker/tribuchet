@@ -347,7 +347,9 @@ impl Used {
         };
         self.result(req, 0, usage);
         let running = usage.wall_ms.saturating_sub(usage.frozen_ms);
-        let (Some(key), true) = (key(req), running > 0) else {
+        // One its worker's kernel OOM-killed did not finish, though it
+        // exited 0: it teaches no running time.
+        let (Some(key), true) = (key(req), running > 0 && !usage.oom_killed) else {
             return;
         };
         let secs = Duration::from_millis(running).as_secs_f64();
