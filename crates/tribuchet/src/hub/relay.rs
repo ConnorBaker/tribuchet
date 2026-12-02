@@ -3,14 +3,13 @@
 #[cfg(test)]
 mod decline_code;
 pub(super) mod daemon;
-mod extras;
 mod outputs;
 mod serve;
 mod staging;
 #[cfg(test)]
 mod usage_tests;
 pub(super) use daemon::{ANSWER as DAEMON_ANSWER, Evidence as DaemonEvidence};
-use outputs::{deliver_outputs, parse_extras, verify_set};
+use outputs::{deliver_outputs, verify_set};
 use staging::Staging;
 pub(super) use staging::WorkerSession;
 
@@ -186,8 +185,7 @@ pub(super) async fn run_job(
                 // The run succeeded: a loss from here on is its delivery's.
                 dispatch.reached = Run::Finished;
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
-                let extras = parse_extras(res.extras)?;
-                deliver_outputs(state, job, out_tx, &mut in_rx, outputs, extras).await?;
+                deliver_outputs(state, job, out_tx, &mut in_rx, outputs).await?;
                 finish_relay(state, out_tx, &job.replay, job).await;
                 return Ok(res.usage);
             }

@@ -28,8 +28,6 @@ const SLOW: Duration = SUB_STALL.saturating_sub(Duration::from_secs(1));
 /// its reader stays ahead of one that reads from the cache.
 const AHEAD: usize = 5;
 const PATHS: [&str; 2] = ["/nix/store/a-out", "/nix/store/b-dev"];
-/// Enough extra paths that the buffer lets go of the first ones.
-const EXTRAS: [&str; 3] = ["/nix/store/c-1", "/nix/store/d-2", "/nix/store/e-3"];
 const RESUBMIT: Read = Some(Err(Code::Unavailable));
 
 impl Replay {
@@ -41,7 +39,7 @@ impl Replay {
     }
 }
 
-/// A build whose worker delivers two outputs and three extra paths.
+/// A build whose worker delivers two outputs.
 struct Build {
     replay: Arc<Replay>,
     cache: Arc<ChunkCache>,
@@ -64,11 +62,11 @@ async fn a_build(chunks: usize) -> (Build, Delivery) {
     spawn_blocking(move || stored(chunks)).await.unwrap()
 }
 
-/// A delivery of `outputs` over the build's cache: no pin, no extra path.
+/// A delivery of `outputs` over the build's cache: no pin.
 async fn a_delivery(build: &Build, outputs: Vec<(String, Recipe)>) -> Delivery {
     let cache = build.cache.clone();
     let pin = spawn_blocking(move || cache.pin([])).await.unwrap();
-    Delivery::new(build.cache.clone(), pin, outputs, Vec::new())
+    Delivery::new(build.cache.clone(), pin, outputs)
 }
 
 fn stored(chunks: usize) -> (Build, Delivery) {
@@ -88,13 +86,11 @@ fn stored(chunks: usize) -> (Build, Delivery) {
         }
         events.push(output(PATHS[out], Vec::new(), true));
     }
-    events.extend(EXTRAS.map(|path| Event::AddedPath(path.into())));
     let cache = Arc::new(cache);
     let pin = cache.pin(recipes.iter().flatten().map(|(hash, _)| *hash));
     let paths = PATHS.map(String::from);
     let outputs = paths.into_iter().zip(recipes).collect();
-    let extras = EXTRAS.map(String::from).to_vec();
-    let delivery = Delivery::new(cache.clone(), pin, outputs, extras);
+    let delivery = Delivery::new(cache.clone(), pin, outputs);
     let build = Build {
         replay: Arc::new(Replay::capped(CAP)),
         cache,

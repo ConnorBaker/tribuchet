@@ -16,8 +16,7 @@ use crate::proto::{OutputNar, attach_event};
 pub(super) const CATCH_UP_PIN: Duration = Duration::from_mins(10);
 
 /// What one delivery publishes, in this order and with nothing between:
-/// each output's chunks in recipe order and its end, then each extra
-/// path once it is imported.
+/// each output's chunks in recipe order and its end.
 pub(in crate::hub) struct Delivery {
     /// The number of its first event in the build's log.
     pub(super) start: usize,
@@ -26,7 +25,6 @@ pub(in crate::hub) struct Delivery {
     /// the build ends.
     pub(super) pin: Mutex<Option<PinGuard>>,
     outputs: Vec<(String, Recipe)>,
-    extras: Vec<String>,
 }
 
 /// Release a finished build's outputs from the cache's pin once
@@ -43,14 +41,12 @@ impl Delivery {
         cache: Arc<ChunkCache>,
         pin: PinGuard,
         outputs: Vec<(String, Recipe)>,
-        extras: Vec<String>,
     ) -> Self {
         Self {
             start: 0,
             cache,
             pin: Mutex::new(Some(pin)),
             outputs,
-            extras,
         }
     }
 
@@ -74,13 +70,10 @@ impl Delivery {
             }
             return Some(attach_event::Event::Output(out));
         }
-        self.extras
-            .get(i)
-            .cloned()
-            .map(attach_event::Event::AddedPath)
+        None
     }
 
-    /// The output its event `i` is of; None for an extra path.
+    /// The output its event `i` is of; None past its end.
     pub(super) fn path(&self, mut i: usize) -> Option<&str> {
         for (path, recipe) in &self.outputs {
             if i <= recipe.len() {
