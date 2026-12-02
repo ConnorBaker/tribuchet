@@ -14,13 +14,15 @@ use crate::worker::{WorkerCtx, agents, msg, unix_now};
 /// (a second at least: a socket takes no bound of zero). A hub cancel
 /// wakes the call (handle_cancel): the build fails to the hub at once,
 /// and is killed once its agent answers unless its key was assigned
-/// again. Err: why it fails (its agent no longer has it, or was silent
-/// to the deadline, and is then set aside), None if the hub was told.
+/// again. Err: whether its agent goes down (true: silent to the
+/// deadline, so the rescan that reaches it cleans the build up; its
+/// lease ends down), and why it fails (its agent no longer has it, or
+/// was silent), None if the hub was told.
 pub(super) fn wait_for_agent(
     ctx: &WorkerCtx,
     st: &ResumeState,
     deadline: u64,
-) -> Result<agents::AgentBuild, Option<String>> {
+) -> Result<agents::AgentBuild, (bool, Option<String>)> {
     let (socket, key) = (&st.agent_socket, &st.dedupe_key);
     let answer = loop {
         let left = Duration::from_secs(deadline.saturating_sub(unix_now()).max(1));
@@ -53,18 +55,16 @@ pub(super) fn wait_for_agent(
             if let Err(e) = agents::cleanup(socket, &st.build_id, None) {
                 tracing::warn!(id = st.build_id, "cleaning up the build: {}", chain(&e));
             }
-            ctx.agents.release(socket.clone());
-            Err(None)
+            Err((false, None))
         }
         Ok((build, _)) => Ok(build),
-        Err(e) if agents::silent(&e) => {
-            ctx.agents.mark_down(socket);
-            Err((!told).then(|| "build timed out while its agent did not answer".into()))
-        }
+        Err(e) if agents::silent(&e) => Err((
+            true,
+            (!told).then(|| "build timed out while its agent did not answer".into()),
+        )),
         Err(e) => {
-            ctx.agents.release(socket.clone());
             let why = format!("the build's agent no longer has it: {}", chain(&e));
-            Err((!told).then_some(why))
+            Err((false, (!told).then_some(why)))
         }
     }
 }

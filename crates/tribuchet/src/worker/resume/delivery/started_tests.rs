@@ -11,20 +11,25 @@ fn is_started(m: Option<&WorkerMessage>) -> bool {
     )
 }
 
-/// A build that is run says `Started`. There is no agent to lease, so
-/// the run fails at once, and nothing else is sent here.
+/// A build that is run says `Started`. Its one agent does not answer and
+/// it is cancelled, so the run fails at once, and nothing else is sent
+/// here.
 #[test]
 fn a_run_says_started() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+    let down = dir.path().join("down.sock");
+    let ctx = WorkerCtx::for_test(dir.path(), 1, vec![down]).unwrap();
     let assignment = BuildAssignment {
         build_id: "b1".into(),
+        dedupe_key: "k".into(),
         ..Default::default()
     };
+    ctx.cancelled.lock().unwrap().insert("k".into());
+    let mut lease = ctx.agents.lease().expect("a free slot");
     let (wake, _woken) = mpsc::unbounded_channel();
     let build = ActiveBuild::new(assignment, ctx, wake).unwrap();
     let (out_tx, mut out_rx) = mpsc::channel(1);
-    execute_to_finished(&build, &out_tx, Duration::ZERO);
+    execute_to_finished(&build, &mut lease, &out_tx, None);
     let first = out_rx.try_recv().ok();
     assert!(is_started(first.as_ref()), "{first:?}");
 }

@@ -26,6 +26,7 @@ use crate::tmpdir::pack_zstd_dir;
 use crate::worker::caps::requires_uid_range;
 #[cfg(target_os = "macos")]
 use crate::worker::caps::requires_uid_range;
+use crate::worker::lease::Lease;
 use crate::worker::logtail::tail_log;
 use crate::worker::resume::{FinishedBuild, ResumeState, Usage, persist_finished};
 use crate::worker::{WorkerCtx, agents, frozen, sandbox};
@@ -41,6 +42,7 @@ impl ActiveBuild {
     /// them readable.
     pub(in crate::worker) fn execute(
         &self,
+        lease: &mut Lease,
         out_tx: &mpsc::Sender<WorkerMessage>,
         timeout: Option<Duration>,
     ) -> Result<FinishedBuild> {
@@ -53,7 +55,7 @@ impl ActiveBuild {
         if self.reuse_outputs {
             return Ok(self.finish_reused());
         }
-        self.execute_on_agent(out_tx, timeout)
+        self.execute_on_agent(lease, out_tx, timeout)
     }
 
     /// Pack existing outputs without running a builder. Agent cleanup
@@ -85,6 +87,7 @@ impl ActiveBuild {
 
     fn execute_on_agent(
         &self,
+        lease: &mut Lease,
         out_tx: &mpsc::Sender<WorkerMessage>,
         timeout: Option<Duration>,
     ) -> Result<FinishedBuild> {
@@ -141,14 +144,16 @@ impl ActiveBuild {
             .create(true)
             .append(true)
             .open(self.dir.join("build.log"))?;
-        let (socket, build) = self.ctx.agents.start(
+        let started = lease.start(
             &req,
             &fs::File::open(self.dir.join("top.tmpdir.zst"))
                 .map_err(io_ctx("opening", &self.dir.join("top.tmpdir.zst")))?,
             &log_w,
             || self.ctx.cancelled.lock().unwrap().remove(&a.dedupe_key),
             || self.tell_waiting(),
-        )?;
+        );
+        self.ctx.wait_for_agent(&a.dedupe_key, false);
+        let (socket, build) = started?;
         drop(log_w);
         tracing::info!(
             id = a.build_id,
@@ -187,15 +192,7 @@ impl ActiveBuild {
             pid: build.pid,
             spec,
             started_unix,
-            // The lesser of the worker's limit and the client's; either
-            // unset (the client's as 0) sets none.
-            deadline_unix: deadline_at(
-                started_unix,
-                match timeout {
-                    Some(own) => Some(limit(own, a.timeout_secs)),
-                    None => (a.timeout_secs > 0).then(|| Duration::from_secs(a.timeout_secs)),
-                },
-            ),
+            deadline_unix: deadline_at(started_unix, timeout, a.timeout_secs),
             max_silent_secs: a.max_silent_secs,
             agent_socket: socket.clone(),
         };
@@ -208,11 +205,19 @@ impl ActiveBuild {
         Ok(fin)
     }
 
-    /// No agent is free or reachable: say so, here and to the client.
+    /// No agent is free or reachable: say so, here and to the client,
+    /// once to each session that holds the build while it waits; here,
+    /// which of the two (agent_wait, of `slots`).
     fn tell_waiting(&self) {
         let a = &self.assignment;
-        tracing::warn!(id = a.build_id, "no build agent free or reachable; waiting");
-        self.ctx.tell_agent_wait(&a.dedupe_key);
+        let room = self.ctx.agents.room();
+        tracing::warn!(
+            id = a.build_id,
+            slots = room.capacity,
+            agent_wait = room.wait(false),
+            "no build agent free or reachable; waiting"
+        );
+        self.ctx.wait_for_agent(&a.dedupe_key, true);
     }
 
     /// The Linux sandbox spec sent with the StartRequest. The agent
@@ -258,10 +263,16 @@ impl ActiveBuild {
     }
 }
 
-/// When a build started at `now_unix` has run out the worker's
-/// `timeout`; none where the worker sets no limit.
-fn deadline_at(now_unix: u64, timeout: Option<Duration>) -> Option<u64> {
-    timeout.map(|t| now_unix + t.as_secs())
+/// When a build started at `now_unix` has run out its time: the lesser
+/// of the worker's `timeout` and the one its client asked for (`asked`,
+/// 0 for none); none where neither sets one.
+fn deadline_at(now_unix: u64, timeout: Option<Duration>, asked: u64) -> Option<u64> {
+    let asked = Some(Duration::from_secs(asked)).filter(|a| !a.is_zero());
+    let lesser = match (timeout, asked) {
+        (Some(own), Some(asked)) => Some(own.min(asked)),
+        (own, asked) => own.or(asked),
+    };
+    lesser.map(|t| now_unix + t.as_secs())
 }
 
 /// Whether a build has run out its time; never without a deadline.
@@ -287,7 +298,7 @@ fn packing_time(deadline_unix: Option<u64>, now_unix: u64, frozen: Duration) -> 
 /// never less than a recorded build would. None without a limit.
 pub(in crate::worker) fn orphan_cleanup_time(limit: Option<Duration>) -> Option<Duration> {
     let now = unix_now();
-    packing_time(deadline_at(now, limit), now, Duration::ZERO)
+    packing_time(deadline_at(now, limit, 0), now, Duration::ZERO)
 }
 
 #[cfg(test)]
@@ -419,12 +430,10 @@ pub(in crate::worker) fn supervise_agent(
     } else if let Err(e) = agents::shutdown(socket) {
         tracing::warn!(id = st.build_id, "agent shutdown failed: {}", chain(&e));
     }
-    // A hung agent goes to the rescan, which returns it once it
-    // answers; any other is free for the next build.
+    // A hung agent goes to the rescan once its lease ends, which
+    // returns it once it answers; any other is free for the next build.
     if hung {
-        ctx.agents.mark_down(socket);
-    } else {
-        ctx.agents.release(socket.to_path_buf());
+        ctx.agents.down_at_end(socket);
     }
     // An undelivered result is kept for a fixed time from here.
     fin.finished_at = Instant::now();

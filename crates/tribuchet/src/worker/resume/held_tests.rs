@@ -60,7 +60,9 @@ fn worker(tmp: &Path, deadline_unix: u64) -> (Arc<WorkerCtx>, PathBuf, Calls) {
             root: tmp.join("root"),
             ..sandbox::SandboxSpec::default()
         },
+        started_unix: 0,
         deadline_unix: Some(deadline_unix),
+        max_silent_secs: 0,
         agent_socket: socket.clone(),
     };
     st.persist(&dir).unwrap();
@@ -147,7 +149,7 @@ fn a_build_is_held_until_its_agent_answers() {
     assert!(tmp.path().join("builds/b/state.json").exists());
     assert!(ctx.agents.idle_sockets().is_empty(), "the agent is free");
     assert!(ctx.agents.down_sockets().is_empty(), "the agent is down");
-    assert_eq!(ctx.free_slots(), 0);
+    assert_eq!(ctx.agents.room().free, 0);
 
     let _given_up = asked(&calls);
     let lease = asked(&calls);
@@ -167,7 +169,7 @@ fn a_build_is_held_until_its_agent_answers() {
     let fin = result(&ctx);
     assert_eq!((fin.exit_code, fin.error.as_str()), (7, ""));
     assert_eq!(ctx.agents.idle_sockets(), [socket]);
-    assert_eq!(ctx.free_slots(), 1);
+    assert_eq!(ctx.agents.room().free, 1);
 }
 
 /// A build whose agent answers Adopt that it has no such build is
@@ -207,7 +209,7 @@ fn an_unassigned_held_build_is_dropped_at_its_deadline() {
     dropped(&ctx, tmp.path());
     assert!(ctx.agents.idle_sockets().is_empty(), "the agent is free");
     assert_eq!(ctx.agents.down_sockets(), [socket]);
-    assert_eq!(ctx.free_slots(), 0);
+    assert_eq!(ctx.agents.room().free, 0);
 }
 
 /// A held build no session has assigned whose agent answers at last
@@ -226,7 +228,7 @@ fn an_unassigned_held_build_is_dropped_once_its_agent_answers_without_it() {
     dropped(&ctx, tmp.path());
     assert!(ctx.cancelled.lock().unwrap().is_empty(), "the cancel stays");
     assert_eq!(ctx.agents.idle_sockets(), [socket]);
-    assert_eq!(ctx.free_slots(), 1);
+    assert_eq!(ctx.agents.room().free, 1);
 }
 
 /// A held build a session has assigned meanwhile fails once its agent
@@ -247,7 +249,7 @@ fn an_assigned_held_build_fails_once_its_agent_answers_without_it() {
     assert!(fin.error.starts_with(gone), "failed with {}", fin.error);
     assert_eq!(fin.exit_code, 1);
     assert_eq!(ctx.agents.idle_sockets(), [socket]);
-    assert_eq!(ctx.free_slots(), 1);
+    assert_eq!(ctx.agents.room().free, 1);
 }
 
 /// A worker restarted with two running builds asks both agents at once:
@@ -271,6 +273,7 @@ fn every_agent_is_asked_at_once() {
                 root: tmp.path().join("root"),
                 ..sandbox::SandboxSpec::default()
             },
+            started_unix: 0,
             deadline_unix: Some(unix_now() + 3600),
             agent_socket: socket.clone(),
         };

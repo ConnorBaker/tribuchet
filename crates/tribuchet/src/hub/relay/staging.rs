@@ -665,4 +665,6 @@ pub(super) mod tests {
 }
 
 #[cfg(test)]
+mod name_tests;
+#[cfg(test)]
 mod serving_tests;

@@ -19,6 +19,7 @@ pub mod binfmt;
 mod build;
 mod caps;
 mod frozen;
+mod lease;
 #[cfg(target_os = "linux")]
 mod listening;
 mod logtail;
@@ -42,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harmonia_store_remote::DaemonClient;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 
 use caps::host_system;
 use logtail::spawn_log_tail;
@@ -72,6 +73,9 @@ type DaemonConn = DaemonClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix
 /// Numbers adoptions: none twice in the worker.
 static ADOPTIONS: AtomicU64 = AtomicU64::new(1);
 
+/// The numbers of waits for an agent and their takeovers, none given twice.
+static WAITS: AtomicU64 = AtomicU64::new(1);
+
 /// Per-process context threaded through builds.
 struct WorkerCtx {
     state_dir: PathBuf,
@@ -82,15 +86,6 @@ struct WorkerCtx {
     secret_paths: Vec<PathBuf>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     sandbox: bool,
-    /// Slots taken (Slot): at most `jobs()` as read when each was, and
-    /// one for each build adopted past that (`adopted_slot`) or orphan
-    /// cleanup started past it (`reserve`).
-    held: Mutex<usize>,
-    /// The max-jobs setting.
-    max_jobs: usize,
-    /// A `Slot` dropped or an agent joined. The session loop
-    /// re-declares capacity.
-    slot_freed: Notify,
     /// dedupe_key -> build past staging; survives session loss so a
     /// replacement hub can resume instead of rebuilding.
     resumable: Mutex<HashMap<String, ResumableBuild>>,
@@ -112,8 +107,8 @@ struct WorkerCtx {
     /// Builder gets the host nix-daemon socket bind-mounted in; the
     /// worker advertises the `recursive-nix` feature.
     pub(super) recursive_nix: bool,
-    /// The per-uid build agents, one leased per build.
-    agents: agents::AgentPool,
+    /// The per-uid build agents, one leased per build with its slot.
+    agents: Arc<lease::Pool>,
     /// Freezes parallel builds behind the oldest one while that one
     /// keeps every CPU busy.
     arbiter: Arc<arbiter::Arbiter>,
@@ -215,6 +210,15 @@ impl WorkerCtx {
                     // registry lock held right here.
                     t.done.store(true, Ordering::Relaxed);
                 }
+                // A session taking over a waiting build is told of the
+                // wait, under a new number: a note still pending for the
+                // session before is not. Telling spawns a task: this runs
+                // in a tokio runtime.
+                e.worker_name.clone_from(&a.worker_name);
+                if e.waiting_for_agent {
+                    e.wait = WAITS.fetch_add(1, Ordering::Relaxed);
+                    self.tell_wait(&a.dedupe_key, e.wait, out_tx);
+                }
                 e.log_tail = Some(spawn_log_tail(
                     self.clone(),
                     a.dedupe_key.clone(),
@@ -228,23 +232,58 @@ impl WorkerCtx {
         }
     }
 
-    /// Put the note that the build keyed `key` waits for a build agent
-    /// into the log of the session holding it, under its build id. A
-    /// full session is not waited for: the build's start and its cancel
-    /// never wait on the note.
-    fn tell_agent_wait(&self, key: &str) {
-        const NOTE: &str =
-            "tribuchet: no build agent on the worker is free or reachable; waiting for one\n";
-        let map = self.resumable.lock().unwrap();
-        if let Some(e) = map.get(key)
-            && let Some(tx) = &e.out_tx
-        {
-            let _ = tx.try_send(msg(worker_message::Msg::Log(LogChunk {
-                build_id: e.build_id.clone(),
-                data: NOTE.as_bytes().to_vec(),
-            })));
+    /// Mark the build keyed `key` as waiting for a build agent, or not,
+    /// numbering the entry anew. A wait that starts is told to the
+    /// session the registry holds the build for, under its build id: not
+    /// the launching session, which a takeover may have replaced before
+    /// the wait; adopt_assignment tells each later one. Both decide under
+    /// the registry lock. A start runs in a tokio runtime (tell_wait).
+    fn wait_for_agent(self: &Arc<Self>, key: &str, waiting: bool) {
+        if let Some(e) = self.resumable.lock().unwrap().get_mut(key) {
+            e.waiting_for_agent = waiting;
+            e.wait = WAITS.fetch_add(1, Ordering::Relaxed);
+            if let Some(tx) = e.out_tx.as_ref().filter(|_| waiting) {
+                self.tell_wait(key, e.wait, tx);
+            }
         }
     }
+
+    /// Tell session `tx` once, off the registry lock, that the build keyed
+    /// `key` waits for an agent: a full session holds up neither the build
+    /// nor its cancel and is told once it has room, unless the entry's
+    /// number moved on from `wait` or another session holds the build. A
+    /// closed session never: its end drops the receiver and ends the task.
+    fn tell_wait(self: &Arc<Self>, key: &str, wait: u64, tx: &mpsc::Sender<WorkerMessage>) {
+        let (ctx, key, tx) = (self.clone(), key.to_owned(), tx.clone());
+        tokio::spawn(async move {
+            let Ok(room) = tx.reserve().await else {
+                return;
+            };
+            let map = ctx.resumable.lock().unwrap();
+            let held =
+                |e: &&ResumableBuild| (e.out_tx.as_ref()).is_some_and(|t| t.same_channel(&tx));
+            if let Some(e) = map.get(&key).filter(|e| e.wait == wait).filter(held) {
+                room.send(waiting_note(e));
+            }
+        });
+    }
+}
+
+/// The note on a build's wait for a build agent, for the session in the
+/// registry entry `e`, naming the worker as the hub knows it.
+fn waiting_note(e: &ResumableBuild) -> WorkerMessage {
+    let name = if e.worker_name.is_empty() {
+        hostname()
+    } else {
+        e.worker_name.clone()
+    };
+    let data = format!(
+        "tribuchet: no build agent on worker {name} is free or reachable; waiting for one\n"
+    );
+    msg(worker_message::Msg::Log(LogChunk {
+        build_id: e.build_id.clone(),
+        data: data.into_bytes(),
+    }))
 }
 
 /// 1-minute load average for the heartbeat; informational only, the
@@ -305,64 +344,6 @@ pub(crate) fn unix_now() -> u64 {
 
 fn msg(m: worker_message::Msg) -> WorkerMessage {
     WorkerMessage { msg: Some(m) }
-}
-
-/// A build slot. Dropping it frees the slot, then wakes the session
-/// loop to hand it to a staged build.
-pub(crate) struct Slot {
-    ctx: Arc<WorkerCtx>,
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        // Free first: a loop woken before would find no free slot and
-        // wait for a wake that does not come.
-        *self.ctx.held.lock().unwrap() -= 1;
-        self.ctx.slot_freed.notify_one();
-    }
-}
-
-impl WorkerCtx {
-    /// Builds that can run at once: one per reachable agent, at most
-    /// max-jobs.
-    fn jobs(&self) -> usize {
-        self.max_jobs.min(self.agents.usable())
-    }
-
-    /// Slots a build can take now.
-    fn free_slots(&self) -> usize {
-        let held = *self.held.lock().unwrap();
-        self.jobs().saturating_sub(held)
-    }
-
-    /// A free slot, checked and taken under `held`'s lock: two callers
-    /// never take the same one.
-    fn try_slot(self: &Arc<Self>) -> Option<Slot> {
-        let mut held = self.held.lock().unwrap();
-        if *held >= self.jobs() {
-            return None;
-        }
-        *held += 1;
-        Some(Slot { ctx: self.clone() })
-    }
-
-    /// Take agent `socket`, which runs a build already, out of the pool
-    /// with a slot, free or not, in one step: no caller takes the slot
-    /// an agent back from down frees before this one does.
-    fn reserve(self: &Arc<Self>, socket: &Path) -> Slot {
-        let mut held = self.held.lock().unwrap();
-        self.agents.reserve(socket);
-        *held += 1;
-        Slot { ctx: self.clone() }
-    }
-
-    /// A slot for a build found running at startup, free or not: the
-    /// build runs either way, and uncounted it would leave a slot free
-    /// while the worker runs as many builds as it may.
-    fn adopted_slot(self: &Arc<Self>) -> Slot {
-        *self.held.lock().unwrap() += 1;
-        Slot { ctx: self.clone() }
-    }
 }
 
 pub fn run(opts: WorkerConfig) -> Result<()> {
@@ -443,7 +424,7 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         opts.agent_sockets.extend(found);
     }
     // Every build runs on one agent, so the reachable agents bound
-    // concurrency (WorkerCtx::jobs).
+    // concurrency (lease::Room::capacity).
     if opts.agent_sockets.is_empty() {
         return Err(err_msg("agent-sockets must list at least one build agent"));
     }
@@ -461,9 +442,6 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         sandbox_bin_sh: opts.sandbox_bin_sh.clone(),
         secret_paths: vec![opts.key.clone()],
         sandbox: opts.sandbox,
-        held: Mutex::new(0),
-        max_jobs: opts.max_jobs.max(1) as usize,
-        slot_freed: Notify::new(),
         import_jobs: opts.import_jobs.max(1) as usize,
         chunks: open_chunk_store(&opts)?,
         cancelled: Mutex::new(HashSet::new()),
@@ -477,7 +455,7 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         build_timeout: opts.build_timeout_secs.map(Duration::from_secs),
         build_memory_max_bytes: opts.build_memory_max_bytes,
         recursive_nix: opts.recursive_nix,
-        agents: agents::AgentPool::new(opts.agent_sockets.clone()),
+        agents: lease::Pool::new(opts.agent_sockets.clone(), opts.max_jobs.max(1) as usize),
         arbiter: arbiter::Arbiter::new(),
     });
 
@@ -555,9 +533,6 @@ mod tests {
                 sandbox_bin_sh: None,
                 secret_paths: vec![],
                 sandbox: false,
-                held: Mutex::new(0),
-                max_jobs,
-                slot_freed: Notify::new(),
                 resumable: Mutex::new(HashMap::new()),
                 emulators: HashMap::new(),
                 fod_isolation: false,
@@ -567,13 +542,12 @@ mod tests {
                 build_timeout: None,
                 build_memory_max_bytes: None,
                 recursive_nix: false,
-                agents: agents::AgentPool::new(agents),
+                agents: lease::Pool::new(agents, max_jobs),
                 arbiter: arbiter::Arbiter::off(),
                 cancelled: Mutex::new(HashSet::new()),
                 claims: build::Claims::default(),
                 import_jobs: 1,
                 chunks: Arc::new(Mutex::new(chunks)),
-                arbiter: arbiter::Arbiter::off(),
             }))
         }
     }

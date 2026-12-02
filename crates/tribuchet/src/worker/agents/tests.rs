@@ -1,17 +1,18 @@
 use super::*;
 use std::collections::HashMap;
 use std::os::{fd::IntoRawFd, unix::net::UnixListener};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-#[cfg(target_os = "linux")]
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, Ordering::SeqCst};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use sandbox_proto::agent::{Empty, StartReply};
 
+use crate::errors::chain;
 use crate::proto::BuildProfile;
 use crate::tmpdir::pack_zstd_dir;
 use crate::worker::build::supervise_agent;
+use crate::worker::lease::{Lease, Pool};
 use crate::worker::resume::ResumeState;
 use crate::worker::{WorkerCtx, agent, build, sandbox, unix_now};
 #[cfg(target_os = "linux")]
@@ -140,69 +141,144 @@ fn an_adopted_lease_has_no_bound() {
     let (adopted, _) = AgentBuild::adopt(&socket, build_id).unwrap();
     assert_eq!(adopted.conn.read_timeout().unwrap(), None);
     assert_eq!(adopted.conn.write_timeout().unwrap(), None);
-    cleanup(&socket, build_id).unwrap();
+    cleanup(&socket, build_id, None).unwrap();
 }
 
-/// A stopped socket unit's file, a missing socket and one that
-/// drops the call unanswered (a failing agent service) sit on top
-/// of the free list. The build skips them and lands on the live
-/// agent. An error the agent replies with leaves it in the pool.
+/// A start's lease and its outcome, from the thread it runs on.
+pub(in crate::worker) type Started = mpsc::Receiver<(Lease, Result<(PathBuf, AgentBuild)>)>;
+
+/// `lease` started on a thread of its own with the pack and log in `dir`.
+/// `cancelled` is looked at under the pool's lock; the counter returned
+/// counts the looks.
+pub(in crate::worker) fn start_on_thread(
+    mut lease: Lease,
+    dir: &Path,
+    build_id: &str,
+    cancelled: impl Fn() -> bool + Send + 'static,
+) -> (Started, Arc<AtomicUsize>) {
+    let looks = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = mpsc::channel();
+    let req = start_request(build_id, "true".into(), vec![]);
+    let (dir, counter) = (dir.to_path_buf(), looks.clone());
+    thread::spawn(move || {
+        let pack = fs::File::open(dir.join("top.tmpdir.zst")).unwrap();
+        let log = fs::File::create(dir.join("build.log")).unwrap();
+        let look = || {
+            counter.fetch_add(1, SeqCst);
+            cancelled()
+        };
+        let started = lease.start(&req, &pack, &log, look, || {});
+        let _ = tx.send((lease, started));
+    });
+    (rx, looks)
+}
+
+/// Until the start waits for an agent: its second look at its cancel is
+/// the last step before the wait, under the pool's lock, which a wake
+/// takes first; so a wake from now on reaches the wait. 30 s at most.
+pub(in crate::worker) fn until_waiting(looks: &AtomicUsize) {
+    let since = Instant::now();
+    while looks.load(SeqCst) < 2 {
+        assert!(
+            since.elapsed() < Duration::from_secs(30),
+            "no wait after 30 s"
+        );
+        thread::yield_now();
+    }
+}
+
+/// What a start gives within 30 s: one no wake reaches fails the test
+/// instead of hanging it.
+pub(in crate::worker) fn within(started: &Started) -> (Lease, Result<(PathBuf, AgentBuild)>) {
+    let started = started.recv_timeout(Duration::from_secs(30));
+    started.expect("a start still waits after 30 s: no wake reached it")
+}
+
+/// A stopped socket unit's file, a missing socket and one that drops the
+/// call unanswered (a failing agent service) are leased first. The build
+/// skips them, setting each down, and starts on the live agent. A lease
+/// whose start the agent refuses (Busy) keeps its agent.
 #[test]
-fn start_skips_unreachable_agents() -> Result<()> {
+fn a_lease_skips_unreachable_agents() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (live, pack_path) = spawn_test_agent(dir.path())?;
+    let (live, _) = spawn_test_agent(dir.path())?;
     let stale = dir.path().join("stale.sock");
     drop(sockpath::bind(&stale)?);
     let missing = dir.path().join("missing.sock");
     let dead = dir.path().join("dead.sock");
     let listener = sockpath::bind(&dead)?;
     thread::spawn(move || drop(listener.accept()));
-    let mut sockets = vec![live.clone(), missing.clone(), stale.clone()];
-    sockets.push(dead.clone());
-    let pool = AgentPool::new(sockets);
+    let sockets = vec![live.clone(), missing.clone(), stale.clone(), dead.clone()];
+    let pool = Pool::new(sockets, 4);
     let build_id = "00000000000000000000000000000002";
-    let req = start_request(build_id, "true".into(), vec![]);
-    let pack = fs::File::open(&pack_path)?;
-    let log = fs::File::create(dir.path().join("build.log"))?;
-    let (socket, build) = pool.start(&req, &pack, &log, || false, || {})?;
-    assert_eq!(socket, live);
-    assert_eq!(build.wait_exit()?.exit_code, 0);
+    let first = start_on_thread(pool.lease().unwrap(), dir.path(), build_id, || false);
+    let (first, started) = within(&first.0);
+    let (socket, build) = started?;
+    assert_eq!((socket, build.wait_exit()?.exit_code), (live.clone(), 0));
     assert_eq!(pool.down_sockets(), vec![dead, stale, missing]);
-    assert_eq!(pool.usable(), 1);
-    pool.release(live.clone());
-    let busy = pool.start(&req, &pack, &log, || false, || {});
-    assert!(busy.is_err());
-    assert_eq!(pool.usable(), 1);
+    drop(first);
+    let busy = start_on_thread(pool.lease().unwrap(), dir.path(), build_id, || false);
+    let (_busy, refused) = within(&busy.0);
+    assert!(refused.is_err());
+    let room = pool.room();
+    assert_eq!((pool.idle_sockets().len(), room.capacity), (0, 1));
     cleanup(&live, build_id, None)
 }
 
-/// With no agent reachable a build waits instead of failing, until
-/// it is cancelled or an agent is back.
+/// With no agent free a start looks at its cancel first: cancelled, it
+/// fails, still counted.
 #[test]
-fn start_waits_for_an_agent() -> Result<()> {
+fn a_cancelled_start_with_no_agent_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    spawn_test_agent(dir.path()).unwrap();
+    let pool = Pool::new(vec![dir.path().join("down.sock")], 1);
+    let id = "00000000000000000000000000000003";
+    let (lease, started) =
+        within(&start_on_thread(pool.lease().unwrap(), dir.path(), id, || true).0);
+    assert_eq!(
+        started.err().map(|e| chain(&e)).as_deref(),
+        Some("build cancelled")
+    );
+    assert_eq!((pool.room().capacity, pool.room().leases), (0, 1));
+    drop(lease);
+}
+
+/// A start waiting for an agent is woken by a probe that reaches its own
+/// agent again (the rescan's), and starts there.
+#[test]
+fn a_waiting_start_wakes_for_an_agent_back() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (_, pack_path) = spawn_test_agent(dir.path())?;
+    spawn_test_agent(dir.path())?;
     let socket = dir.path().join("down.sock");
-    let pool = AgentPool::new(vec![socket.clone()]);
-    let build_id = "00000000000000000000000000000003";
-    let req = start_request(build_id, "true".into(), vec![]);
-    let pack = fs::File::open(&pack_path)?;
-    let log = fs::File::create(dir.path().join("build.log"))?;
-    let Err(e) = pool.start(&req, &pack, &log, || true, || {}) else {
-        panic!("started on an unreachable agent");
-    };
-    assert_eq!(chain(&e), "build cancelled");
-    thread::scope(|s| {
-        let started = s.spawn(|| pool.start(&req, &pack, &log, || false, || {}));
-        thread::sleep(Duration::from_millis(1500));
-        assert!(!started.is_finished(), "the build did not wait");
-        spawn_agent(&socket, dir.path().join("down"))?;
-        pool.release(socket.clone());
-        let (leased, build) = started.join().unwrap()?;
-        assert_eq!(leased, socket);
-        assert_eq!(build.wait_exit()?.exit_code, 0);
-        cleanup(&socket, build_id, None)
-    })
+    let pool = Pool::new(vec![socket.clone()], 1);
+    let id = "00000000000000000000000000000005";
+    let (started, looks) = start_on_thread(pool.lease().unwrap(), dir.path(), id, || false);
+    until_waiting(&looks);
+    spawn_agent(&socket, dir.path().join("back"))?;
+    pool.probe_up(&socket);
+    let (_lease, started) = within(&started);
+    let (leased, build) = started?;
+    assert_eq!((leased, build.wait_exit()?.exit_code), (socket.clone(), 0));
+    cleanup(&socket, id, None)
+}
+
+/// A start waiting for an agent is woken by another build's lease given
+/// back, and starts on its agent.
+#[test]
+fn a_waiting_start_wakes_for_a_lease_given_back() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (live, _) = spawn_test_agent(dir.path())?;
+    let missing = dir.path().join("missing.sock");
+    let pool = Pool::new(vec![missing, live.clone()], 2);
+    let other = pool.lease().unwrap();
+    let id = "00000000000000000000000000000006";
+    let (started, looks) = start_on_thread(pool.lease().unwrap(), dir.path(), id, || false);
+    until_waiting(&looks);
+    drop(other);
+    let (_lease, started) = within(&started);
+    let (leased, build) = started?;
+    assert_eq!((leased, build.wait_exit()?.exit_code), (live.clone(), 0));
+    cleanup(&live, id, None)
 }
 
 /// A build under supervision is ended for its timeout only once the
@@ -602,10 +678,8 @@ fn next_build_gets_a_lost_agent(exit_code: i32, deadline: Option<u64>) -> bool {
     let log = fs::File::create(dir.path().join("build.log")).unwrap();
     let req = start_request("b1", "true".into(), vec![]);
     let ctx = WorkerCtx::for_test(dir.path(), 1, vec![socket]).unwrap();
-    let (leased, build) = ctx
-        .agents
-        .start(&req, &pack, &log, || false, || {})
-        .unwrap();
+    let mut lease = ctx.agents.lease().unwrap();
+    let (leased, build) = lease.start(&req, &pack, &log, || false, || {}).unwrap();
     let st: ResumeState = serde_json::from_value(serde_json::json!({
         "dedupe_key": "key-b1",
         "build_id": "b1",
@@ -624,8 +698,8 @@ fn next_build_gets_a_lost_agent(exit_code: i32, deadline: Option<u64>) -> bool {
         .recv_timeout(Duration::from_secs(30))
         .expect("the build is still supervised after 30 s");
     assert_eq!(fin.exit_code, 1, "{}", fin.error);
-    let next = ctx.agents.start(&req, &pack, &log, || true, || {});
-    next.is_ok()
+    drop(lease);
+    ctx.agents.lease().is_some()
 }
 
 /// Where the build has a time limit, an agent that Finish found
@@ -649,14 +723,14 @@ fn an_agent_lost_in_cleanup_does_not_take_the_next_build() {
 }
 
 /// Marking down a socket the pool does not hold changes nothing: it is
-/// not counted down, so the usable count cannot underflow.
+/// not counted down, so the slot count cannot underflow.
 #[test]
 fn marking_down_a_socket_not_in_the_pool_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = AgentPool::new(vec![dir.path().join("1.sock")]);
+    let pool = Pool::new(vec![dir.path().join("1.sock")], 1);
     let marked = pool.mark_down(&dir.path().join("other.sock"));
     assert!(!marked, "a socket not in the pool was marked down");
-    assert_eq!((pool.usable(), pool.down_sockets().len()), (1, 0));
+    assert_eq!((pool.room().capacity, pool.down_sockets().len()), (1, 0));
 }
 
 /// The generated seatbelt profile, applied by a real agent: the

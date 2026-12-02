@@ -9,12 +9,14 @@ mod delivery;
 mod held;
 #[cfg(test)]
 mod reaper_tests;
+#[cfg(test)]
+mod held_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod idle_agent_tests;
 #[cfg(test)]
 mod orphan_slot_tests;
 #[cfg(test)]
-mod held_tests;
+mod outside_agent_tests;
 #[cfg(test)]
 mod silent_adopt_tests;
 
@@ -32,6 +34,7 @@ use super::build::orphan_cleanup_time;
 use super::build::supervise_agent;
 #[cfg(target_os = "linux")]
 use super::listening;
+use super::lease::Lease;
 use super::{DaemonConn, WorkerCtx, agent_sockets_in, agents, remove_build_dir, sandbox};
 use crate::errors::{Error, chain};
 use crate::fsutil::io_ctx;
@@ -89,7 +92,7 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
     // otherwise a recycled pid could be supervised as a build.
     // That tie is the agent that still knows the build.
     let asked = ask_all(ctx, &running);
-    for ((dir, st), answer) in running.into_iter().zip(asked) {
+    for ((dir, st), (lease, answer)) in running.into_iter().zip(asked) {
         let agent = {
             let socket = st.agent_socket.clone();
             match answer.map_err(|e| *e) {
@@ -101,7 +104,7 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
                         chain(&e)
                     );
                     let Some(deadline) = st.deadline_unix.filter(|_| agents::silent(&e)) else {
-                        ctx.agents.release(socket);
+                        drop(lease);
                         remove_build_dir(&dir);
                         continue;
                     };
@@ -123,24 +126,29 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
         if let Some(e) = ctx.resumable.lock().unwrap().get_mut(&st.dedupe_key) {
             e.adopting = agent.1.is_err();
         }
-        let slot = ctx.adopted_slot();
         let task_ctx = ctx.clone();
         tokio::task::spawn_blocking(move || {
             let ctx = task_ctx;
             let key = st.dedupe_key.clone();
-            let fin = {
-                let (socket, build) = agent;
-                let build = build.or_else(|deadline| wait_for_agent(&ctx, &st, deadline));
-                // supervise_agent releases the agent, or marks a hung one
-                // down for the rescan.
-                build.map(|build| {
+            let (socket, build) = agent;
+            let build = build.or_else(|deadline| wait_for_agent(&ctx, &st, deadline));
+            let (fin, lease) = match build {
+                Ok(build) => {
                     tracing::info!(id = st.build_id, pid = st.pid, "adopted running build");
-                    supervise_agent(&ctx, &st, dir.clone(), &socket, build)
-                })
+                    // supervise_agent sets a hung agent down for the rescan
+                    // once the lease ends.
+                    let fin = supervise_agent(&ctx, &st, dir.clone(), &socket, build);
+                    (Ok(fin), Some(lease))
+                }
+                // The rescan that reaches its agent again cleans it up.
+                Err((true, why)) => {
+                    lease.end_down();
+                    (Err(why), None)
+                }
+                Err((false, why)) => (Err(why), Some(lease)),
             };
             // Roots live until the outputs are packed.
-            drop(gc_roots);
-            drop(slot);
+            drop((gc_roots, lease));
             match fin {
                 Ok(fin) => record_finished(&ctx, &key, fin),
                 Err(why) if drop_unassigned(&ctx, &key, &dir, why.is_none()) => {}
@@ -154,8 +162,10 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
 type Answer = Result<(agents::AgentBuild, Option<i32>), Box<Error>>;
 
 /// Ask the agent of each running build at once, each for AGENT_ANSWER
-/// at most; the answers in the order of `running`.
-fn ask_all(ctx: &WorkerCtx, running: &[(PathBuf, Box<ResumeState>)]) -> Vec<Answer> {
+/// at most; the answers in the order of `running`, each with its
+/// build's lease, counted with its slot, free or not: the build runs
+/// either way.
+fn ask_all(ctx: &WorkerCtx, running: &[(PathBuf, Box<ResumeState>)]) -> Vec<(Lease, Answer)> {
     let ask = |st: &ResumeState| -> Answer {
         Ok(agents::AgentBuild::adopt(&st.agent_socket, &st.build_id)?)
     };
@@ -163,13 +173,13 @@ fn ask_all(ctx: &WorkerCtx, running: &[(PathBuf, Box<ResumeState>)]) -> Vec<Answ
         let calls: Vec<_> = running
             .iter()
             .map(|(_, st)| {
-                ctx.agents.reserve(&st.agent_socket);
-                s.spawn(move || ask(st))
+                let lease = ctx.agents.lease_this(&st.agent_socket);
+                (lease, s.spawn(move || ask(st)))
             })
             .collect();
         calls
             .into_iter()
-            .map(|c| c.join().expect("an adoption call panicked"))
+            .map(|(lease, c)| (lease, c.join().expect("an adoption call panicked")))
             .collect()
     })
 }
@@ -222,7 +232,7 @@ pub(super) fn sweep_orphaned_agent_builds(ctx: &Arc<WorkerCtx>, sockets: Vec<Pat
                 if let Err(e) = agents::shutdown(&socket) {
                     tracing::warn!("agent shutdown {}: {}", socket.display(), chain(&e));
                 }
-                ctx.agents.release(socket);
+                ctx.agents.probe_up(&socket);
                 continue;
             }
             Err(e) if agents::unreachable(&e) => {
@@ -239,10 +249,8 @@ pub(super) fn sweep_orphaned_agent_builds(ctx: &Arc<WorkerCtx>, sockets: Vec<Pat
         tracing::warn!(id, "cleaning up an orphaned agent build");
         // Cleanup is slow. Run it in the background, with the agent
         // reserved, so the hub connection is not delayed.
-        let slot = ctx.reserve(&socket);
-        let ctx = ctx.clone();
+        let lease = ctx.agents.lease_this(&socket);
         tokio::task::spawn_blocking(move || {
-            let _slot = slot;
             let _ = agents::kill(&socket, &id);
             let within = orphan_cleanup_time(ctx.build_timeout);
             let cleaned = agents::cleanup(&socket, &id, within);
@@ -255,9 +263,9 @@ pub(super) fn sweep_orphaned_agent_builds(ctx: &Arc<WorkerCtx>, sockets: Vec<Pat
                 tracing::warn!(id, "agent shutdown failed: {}", chain(&e));
             }
             if hung {
-                ctx.agents.mark_down(&socket);
+                lease.end_down();
             } else {
-                ctx.agents.release(socket);
+                drop(lease);
             }
         });
     }
@@ -291,14 +299,7 @@ fn rescan_agents(ctx: &Arc<WorkerCtx>, dir: Option<&Path>) {
     if let Ok(table) = fs::read_to_string("/proc/net/unix") {
         listening::set_aside(ctx, &table);
     }
-    let before = ctx.agents.usable();
     sweep_orphaned_agent_builds(ctx, ctx.agents.down_sockets());
-    let usable = ctx.agents.usable();
-    if usable > before {
-        tracing::info!(usable, "build agents joined");
-        // The session hands out the new slots and re-declares capacity.
-        ctx.slot_freed.notify_one();
-    }
 }
 
 /// Take fresh temp roots for an adopted build's inputs on a new daemon
@@ -421,14 +422,15 @@ mod tests {
         drop(sockpath::bind(&stale)?);
         let ctx = WorkerCtx::for_test(dir.path(), 4, vec![live, stale.clone()])?;
         sweep_orphaned_agent_builds(&ctx, ctx.agents.idle_sockets());
-        assert_eq!(ctx.jobs(), 1);
-        let _slot = ctx.try_slot().unwrap();
-        assert!(ctx.try_slot().is_none());
+        assert_eq!(ctx.agents.room().capacity, 1);
+        let _lease = ctx.agents.lease().unwrap();
+        assert!(ctx.agents.lease().is_none());
 
         fs::remove_file(&stale)?;
         spawn_agent(&stale, dir.path().join("a2"))?;
         rescan_agents(&ctx, None);
-        assert_eq!((ctx.jobs(), ctx.free_slots()), (2, 1));
+        let room = ctx.agents.room();
+        assert_eq!((room.capacity, room.free), (2, 1));
         Ok(())
     }
 
@@ -456,7 +458,7 @@ mod tests {
             "the rescan still waits on the silent agent after 30 s"
         );
         assert_eq!(ctx.agents.down_sockets(), vec![silent]);
-        assert_eq!(ctx.jobs(), 1);
+        assert_eq!(ctx.agents.room().capacity, 1);
         Ok(())
     }
 
@@ -490,7 +492,7 @@ mod tests {
             finished.recv_timeout(Duration::from_secs(30)).is_ok(),
             "the rescan still waits on Shutdown after 30 s"
         );
-        assert_eq!(ctx.jobs(), 1);
+        assert_eq!(ctx.agents.room().capacity, 1);
         Ok(())
     }
 
@@ -557,7 +559,7 @@ mod tests {
         fs::create_dir(&agents)?;
         spawn_agent(&agents.join("1.sock"), dir.path().join("a1"))?;
         let ctx = WorkerCtx::for_test(dir.path(), 2, agent_sockets_in(&agents)?)?;
-        assert_eq!(ctx.jobs(), 1);
+        assert_eq!(ctx.agents.room().capacity, 1);
         for i in 2..=3 {
             spawn_agent(
                 &agents.join(format!("{i}.sock")),
@@ -565,8 +567,8 @@ mod tests {
             )?;
         }
         rescan_agents(&ctx, Some(&agents));
-        assert_eq!(ctx.agents.usable(), 3);
-        assert_eq!(ctx.jobs(), 2);
+        let up = ctx.agents.idle_sockets().len();
+        assert_eq!((up, ctx.agents.room().capacity), (3, 2));
         Ok(())
     }
 

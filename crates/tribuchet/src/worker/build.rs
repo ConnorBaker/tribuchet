@@ -23,9 +23,10 @@ use claims::{ClaimState, Claimed, Wait};
 pub(super) use claims::{Claims, Wake};
 use import_pool::{ImportHandle, ImportPool};
 
+use super::lease::Lease;
 use super::pins;
 use super::remove_build_dir;
-use super::{DaemonConn, Slot, WorkerCtx, unix_now};
+use super::{DaemonConn, WorkerCtx, unix_now};
 use crate::chunkio::ChannelReader;
 use crate::errors::chain;
 use crate::errors::{Result, err_ctx, err_msg};
@@ -57,7 +58,7 @@ pub(super) struct ActiveBuild {
     pub(super) dir: PathBuf, // state_dir/builds/<id>.<n>, one per run
     pub(super) ctx: Arc<WorkerCtx>,
     /// None while staged as lookahead beyond the free slots.
-    pub(super) slot: Option<Slot>,
+    pub(super) lease: Option<Lease>,
     /// Tells this build from another of the same id: a negotiation
     /// answers the build it was started for.
     pub(super) run: Arc<()>,
@@ -128,7 +129,7 @@ impl ActiveBuild {
             assignment,
             dir,
             ctx,
-            slot: None,
+            lease: None,
             run: Arc::new(()),
             inputs: HashSet::new(),
             pending: HashSet::new(),

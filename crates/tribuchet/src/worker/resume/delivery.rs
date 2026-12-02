@@ -28,6 +28,7 @@ use crate::proto::{
     Started, WorkerMessage, worker_message,
 };
 use crate::worker::build::ActiveBuild;
+use crate::worker::lease::Lease;
 use crate::worker::logtail::LogTail;
 use crate::worker::{CANCELLED, WorkerCtx, msg, remove_build_dir};
 
@@ -124,6 +125,13 @@ pub(in crate::worker) struct ResumableBuild {
     /// (session::handle_cancel); an assignment voids that while the
     /// run's loop has not taken the flag (adopt_assignment).
     pub(in crate::worker) cancelled: bool,
+    /// It waits for a build agent (WorkerCtx::wait_for_agent).
+    pub(in crate::worker) waiting_for_agent: bool,
+    /// The number of its latest wait's start or end or takeover during a
+    /// wait, unique in the worker: a note is told for it only (tell_wait).
+    pub(in crate::worker) wait: u64,
+    /// The hub's name for this worker, from the latest assignment.
+    pub(in crate::worker) worker_name: String,
 }
 
 impl ResumableBuild {
@@ -153,6 +161,9 @@ impl ResumableBuild {
                 dir,
                 log_tail: None,
                 cancelled: false,
+                waiting_for_agent: false,
+                wait: 0,
+                worker_name: String::new(),
             },
         );
     }
@@ -382,10 +393,12 @@ fn start_run<T>(
 /// entry unfinished and the client waiting forever.
 pub(in crate::worker) fn execute_to_finished(
     build: &ActiveBuild,
+    lease: &mut Lease,
     out_tx: &mpsc::Sender<WorkerMessage>,
     timeout: Option<Duration>,
 ) -> FinishedBuild {
-    let run = || panic::catch_unwind(panic::AssertUnwindSafe(|| build.execute(out_tx, timeout)));
+    let execute = || build.execute(lease, out_tx, timeout);
+    let run = || panic::catch_unwind(panic::AssertUnwindSafe(execute));
     start_run(&build.assignment.build_id, out_tx, run)
         .unwrap_or_else(|_| Err(err_msg("build execution panicked")))
         .unwrap_or_else(|e| {

@@ -64,7 +64,7 @@ mod stray_tests;
 mod strays;
 mod submit;
 #[cfg(test)]
-mod testlog;
+pub(crate) mod testlog;
 pub use serve::run;
 mod admin;
 pub use admin::decommission;
