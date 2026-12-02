@@ -191,8 +191,9 @@ fn render_nix_config(
     out
 }
 
-/// Replace `path` with `content`, written beside it first as its name and
-/// .tmp, which no other file's write shares.
+/// Replace `path` with `content` at once: written beside it (its name
+/// and .tmp, which no other file's write shares), synced, renamed, and the
+/// rename synced with its directory.
 pub(super) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -202,7 +203,10 @@ pub(super) fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path).map_err(io_ctx("renaming into", path))
+    fs::rename(&tmp, path).map_err(io_ctx("renaming into", path))?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let dir = dir.unwrap_or(Path::new("."));
+    (fs::File::open(dir).and_then(|d| d.sync_all())).map_err(io_ctx("syncing", dir))
 }
 
 impl WorkerCaps {
