@@ -104,7 +104,9 @@ async fn a_decommissioned_worker_is_unlisted_forgotten_and_not_awaited() {
         replay: replay.clone(),
         listing: Mutex::default(),
         attempts: 0,
+        transport_losses: 0,
         queued_at: Instant::now(),
+        loss: None,
     };
     state.queue.lock().await.push_back(job);
     state.fail_unservable().await;

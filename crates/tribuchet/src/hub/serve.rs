@@ -20,6 +20,7 @@ use tonic::transport::{Certificate, Identity, Server, ServerTlsConfig};
 use super::admin::AdminSvc;
 use super::chunkcache::ChunkCache;
 use super::known::Known;
+use super::lost::Lost;
 use super::metrics;
 use super::state::HubState;
 use super::submit::AttachSvc;
@@ -147,6 +148,7 @@ fn open_state(cfg: &HubConfig, chunks: Arc<ChunkCache>, record: &Path) -> Arc<Hu
     let grace = Duration::from_secs(cfg.worker_grace_secs);
     let mut state = HubState::new(grace, cfg.nix_config.clone(), chunks);
     state.known = Known::open(&record.with_file_name("known-workers"));
+    state.lost = Lost::open(&record.with_file_name("lost-keys"));
     let state = Arc::new(state);
     state.regen_nix_config();
     state
@@ -325,5 +327,17 @@ mod tests {
         );
         let listed = fs::read_to_string(&path).unwrap_or_default();
         assert!(listed.contains(r#""systems":["x86_64-linux"]"#), "{listed}");
+    }
+
+    /// The hub opens the lost keys beside the known workers as it starts.
+    #[test]
+    fn a_starting_hub_keeps_its_lost_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let known = dir.path().join("known-workers");
+        Lost::open(&dir.path().join("lost-keys")).mark("k");
+        let cfg: HubConfig = toml::from_str("").unwrap();
+        let chunks = Arc::new(ChunkCache::open(dir.path().join("chunks"), 1 << 20).unwrap());
+        let state = open_state(&cfg, chunks, &known);
+        assert!(state.lost.has("k"), "a lost key forgotten by a restart");
     }
 }

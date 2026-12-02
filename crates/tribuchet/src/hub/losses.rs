@@ -116,6 +116,7 @@ pub(super) async fn lost(
     let before = job.loss.as_ref().map_or(Run::Unstarted, |l| l.run);
     if dispatch.staged && before == Run::Started {
         // Taken back by key and staged afresh: the run before is gone.
+        state.lost.mark(&job.key);
         job = charge(state, job, false).await?;
     }
     let run = dispatch.run(before);
@@ -178,6 +179,7 @@ pub(super) async fn settle(
         loss.back(&workers, &held)
     };
     if !by_key && back {
+        state.lost.mark(&job.key);
         charge(state, job, false).await
     } else if loss.charged {
         Some(job)

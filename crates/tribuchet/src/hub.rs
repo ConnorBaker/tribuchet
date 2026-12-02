@@ -43,6 +43,9 @@ mod link;
 #[cfg(test)]
 mod loss_tests;
 mod losses;
+mod lost;
+#[cfg(test)]
+mod lost_tests;
 mod metrics;
 mod naming;
 mod placement;
@@ -174,6 +177,7 @@ impl Drop for CapsGuard {
         self.state.frozen_by.lock().unwrap().remove(&self.id);
         self.state.listed.lock().unwrap().remove(&self.id);
         self.state.build_timeouts.lock().unwrap().remove(&self.id);
+        self.state.residence.lock().unwrap().close(self.id);
         self.state.regen_nix_config();
     }
 }
@@ -626,7 +630,8 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
         let taken = (expected.milli, expected.bytes);
         let in_rx = router.register(&job.id, taken, cores, expected.secs);
         wake_all(&state.rooms);
-        tokio::spawn(supervise_job(
+        let resident = state.dispatched(worker_id, &job);
+        let supervise = supervise_job(
             state.clone(),
             job,
             router.clone(),
@@ -635,7 +640,11 @@ async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: 
             sess.clone(),
             (worker_id, register.worker_name.clone(), resumed),
             admission.clone(),
-        ));
+        );
+        tokio::spawn(async move {
+            supervise.await;
+            drop(resident);
+        });
     }
     // Builds in flight fail through their closed router channels when
     // they read them, or while their assignment waits to be sent.

@@ -5,12 +5,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use sandbox_proto::agent::StartRequest;
 use tokio::sync::Notify;
 
-use super::agents::{AgentBuild, unreachable};
-use crate::errors::{Result, chain, err_msg};
+use super::agents::{AgentBuild, silent, unreachable};
+use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::proto::RequestJob;
 
 /// The agent sockets and the leases on them.
@@ -211,19 +212,27 @@ pub(super) struct Lease {
 
 impl Lease {
     /// Start the build on the lease's agent, or on the next one free if
-    /// nothing answers there (`next_agent`).
+    /// nothing answers there (`next_agent`). The agent's answer is waited
+    /// for the build's limit `within`: one silent that long may still
+    /// start the build, so it is set down at the lease's end (the rescan
+    /// that reaches it cleans up) and the build fails.
     pub(super) fn start(
         &mut self,
         req: &StartRequest,
         tmp_pack: &fs::File,
         log: &fs::File,
+        within: Option<Duration>,
         cancelled: impl Fn() -> bool,
         waiting: impl FnOnce(),
     ) -> Result<(PathBuf, AgentBuild)> {
         let mut waiting = Some(waiting);
         loop {
             if let Some(socket) = self.socket.clone() {
-                match AgentBuild::start(&socket, req, tmp_pack, log) {
+                match AgentBuild::start(&socket, req, tmp_pack, log, within) {
+                    Err(e @ Error::Framing(_)) if silent(&e) => {
+                        self.pool.down_at_end(&socket);
+                        return Err(err_ctx("build timed out while its agent started it")(e));
+                    }
                     Err(e) if unreachable(&e) => {
                         tracing::warn!(id = req.build_id, "{}; trying another agent", chain(&e));
                     }

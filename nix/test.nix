@@ -12,6 +12,7 @@
   phase,
 }:
 {
+  config,
   pkgs,
   lib,
   nodes,
@@ -339,6 +340,9 @@ in
             cert = "/etc/tribuchet/tls/worker.crt";
             ca-cert = "/etc/tribuchet/tls/ca.crt";
             max-jobs = 2;
+            # a declared limit (a lost key runs alone here): the driver's
+            # bound on the whole test, which no build outlives
+            build-timeout-secs = config.globalTimeout;
             max-log-size = 1048576;
             # 2 GiB, exceeded only by the memhog subtest
             build-memory-max-bytes = 2147483648;

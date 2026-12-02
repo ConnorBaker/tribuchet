@@ -170,21 +170,29 @@ pub(super) struct AgentBuild {
 }
 
 impl AgentBuild {
-    /// Start a build on the agent behind `socket`. The fds carry the
-    /// packed tmp dir and the builder's stdout/stderr.
+    /// Start a build on the agent behind `socket`, waiting `within` for
+    /// its answer: a limit of zero has run out before the call. The fds
+    /// carry the packed tmp dir and the builder's stdout/stderr.
     pub(super) fn start(
         socket: &Path,
         req: &StartRequest,
         tmp_pack: &fs::File,
         log: &fs::File,
+        within: Option<Duration>,
     ) -> Result<Self> {
+        if within == Some(Duration::ZERO) {
+            return Err(err_msg("build timed out before its agent started it"));
+        }
         let conn = connect(socket, AGENT_ANSWER)?;
+        bound(&conn, within)?;
         framing::send_call(
             &conn,
             call::Call::Start(Box::new(req.clone())),
             &[tmp_pack.as_raw_fd(), log.as_raw_fd()],
         )?;
         let (reply, fds) = framing::recv_reply(&conn)?;
+        // The lease waits for the exit notice, however late.
+        bound(&conn, None)?;
         let reply::Reply::Start(reply) = reply else {
             return Err(err_msg(format!("unexpected agent reply {reply:?}")));
         };

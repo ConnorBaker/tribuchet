@@ -78,7 +78,7 @@ fn status_and_adopt_are_answered_while_a_kill_or_finish_works() -> Result<()> {
     fs::write(&pack, pack_zstd_dir(&top)?)?;
     let log = fs::File::create(dir.path().join("build.log"))?;
     let req = start_request(ID, "true".into(), vec![]);
-    let build = AgentBuild::start(&socket, &req, &fs::File::open(&pack)?, &log)?;
+    let build = AgentBuild::start(&socket, &req, &fs::File::open(&pack)?, &log, None)?;
     assert_eq!(build.wait_exit()?.exit_code, 0);
 
     let answers = |c: call::Call| -> Result<Answers> {

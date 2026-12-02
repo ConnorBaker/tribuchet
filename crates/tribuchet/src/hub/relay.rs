@@ -180,6 +180,7 @@ pub(super) async fn run_job(
                         .result(&state.used, req, res.exit_code, u, of, on);
                 }
                 if res.exit_code != 0 {
+                    state.lost.clear(&job.key); // An outcome lifts the mark.
                     publish_worker_failure(state, out_tx, job, &res).await?;
                     return Ok(None);
                 }
@@ -187,6 +188,7 @@ pub(super) async fn run_job(
                 dispatch.reached = Run::Finished;
                 let outputs = verify_set(res.outputs, &job.req.outputs)?;
                 deliver_outputs(state, job, out_tx, &mut in_rx, outputs).await?;
+                state.lost.clear(&job.key);
                 finish_relay(state, out_tx, &job.replay, job).await;
                 return Ok(res.usage);
             }

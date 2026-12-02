@@ -21,6 +21,8 @@ use crate::worker::sandbox::at_oom_score_1000;
 #[cfg(target_os = "linux")]
 use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType, bind, listen};
 
+mod start;
+
 /// A dev-mode agent: self-bound socket, same uid.
 pub(in crate::worker) fn spawn_agent(socket: &Path, state_dir: PathBuf) -> Result<()> {
     let listener = sockpath::bind(socket)?;
@@ -99,7 +101,7 @@ fn agent_runs_a_build_end_to_end() -> Result<()> {
         .create(true)
         .append(true)
         .open(&log_path)?;
-    let build = AgentBuild::start(&socket, &req, &fs::File::open(&pack_path)?, &log_w)?;
+    let build = AgentBuild::start(&socket, &req, &fs::File::open(&pack_path)?, &log_w, None)?;
     assert!(build.pid > 0);
     let exit = build.wait_exit()?;
     assert_eq!(exit.exit_code, 0);
@@ -131,7 +133,7 @@ fn an_adopted_lease_has_no_bound() {
     let req = start_request(build_id, "true".into(), vec![]);
     let pack = fs::File::open(&pack_path).unwrap();
     let log = fs::File::create(dir.path().join("build.log")).unwrap();
-    let started = AgentBuild::start(&socket, &req, &pack, &log).unwrap();
+    let started = AgentBuild::start(&socket, &req, &pack, &log, None).unwrap();
     let sends = started.conn.write_timeout().unwrap();
     assert_eq!(
         sends, None,
@@ -167,7 +169,7 @@ pub(in crate::worker) fn start_on_thread(
             counter.fetch_add(1, SeqCst);
             cancelled()
         };
-        let started = lease.start(&req, &pack, &log, look, || {});
+        let started = lease.start(&req, &pack, &log, None, look, || {});
         let _ = tx.send((lease, started));
     });
     (rx, looks)
@@ -293,7 +295,7 @@ fn a_supervised_build_outlasts_its_deadlines_second() {
     let req = start_request(build_id, "sleep 600; exit 3".into(), vec![]);
     let log_w = fs::File::create(dir.path().join("build.log")).unwrap();
     let pack = fs::File::open(&pack_path).unwrap();
-    let mut build = AgentBuild::start(&socket, &req, &pack, &log_w).unwrap();
+    let mut build = AgentBuild::start(&socket, &req, &pack, &log_w, None).unwrap();
     // This agent's builds have no cgroup, so it sent no handle.
     build.freeze = Some(log_w.try_clone().unwrap());
     let st = ResumeState {
@@ -368,7 +370,7 @@ fn a_build_does_not_keep_its_agents_oom_score() {
     thread::spawn(move || {
         // unwrapped only once the earlier score is written back
         let (own, build) = at_oom_score_1000(|| {
-            AgentBuild::start(&socket, &req, &pack, &log_w).map_err(|e| e.to_string())
+            AgentBuild::start(&socket, &req, &pack, &log_w, None).map_err(|e| e.to_string())
         });
         let _ = tx.send((own, build.unwrap().wait_exit().unwrap().exit_code));
     });
@@ -611,7 +613,7 @@ fn a_killed_build_that_never_exits_fails() {
         let pack = fs::File::create(dir.path().join("pack")).unwrap();
         let log = fs::File::create(dir.path().join("build.log")).unwrap();
         let req = start_request("b1", "true".into(), vec![]);
-        let build = AgentBuild::start(&socket, &req, &pack, &log).unwrap();
+        let build = AgentBuild::start(&socket, &req, &pack, &log, None).unwrap();
         // Read as an adopted build's state is; its deadline has passed.
         let st: ResumeState = serde_json::from_value(serde_json::json!({
             "dedupe_key": "key-b1",
@@ -679,7 +681,7 @@ fn next_build_gets_a_lost_agent(exit_code: i32, deadline: Option<u64>) -> bool {
     let req = start_request("b1", "true".into(), vec![]);
     let ctx = WorkerCtx::for_test(dir.path(), 1, vec![socket]).unwrap();
     let mut lease = ctx.agents.lease().unwrap();
-    let (leased, build) = lease.start(&req, &pack, &log, || false, || {}).unwrap();
+    let (leased, build) = lease.start(&req, &pack, &log, None, || false, || {}).unwrap();
     let st: ResumeState = serde_json::from_value(serde_json::json!({
         "dedupe_key": "key-b1",
         "build_id": "b1",
@@ -774,7 +776,7 @@ fn seatbelt_profile_confines_the_builder() -> Result<()> {
         .create(true)
         .append(true)
         .open(dir_path.join("build.log"))?;
-    let build = AgentBuild::start(&socket, &req, &fs::File::open(&pack_path)?, &log_w)?;
+    let build = AgentBuild::start(&socket, &req, &fs::File::open(&pack_path)?, &log_w, None)?;
     assert_eq!(build.wait_exit()?.exit_code, 0);
     assert!(!outside.exists());
     finish(&socket, build_id, None)?;
@@ -833,7 +835,7 @@ fn a_killed_build_that_exits_keeps_its_usage() {
     let pack = fs::File::create(dir.path().join("pack")).unwrap();
     let log = fs::File::create(dir.path().join("build.log")).unwrap();
     let req = start_request("b1", "true".into(), vec![]);
-    let build = AgentBuild::start(&socket, &req, &pack, &log).unwrap();
+    let build = AgentBuild::start(&socket, &req, &pack, &log, None).unwrap();
     // Its deadline has passed: it is killed at once.
     let st: ResumeState = serde_json::from_value(serde_json::json!({
         "dedupe_key": "key-b1",

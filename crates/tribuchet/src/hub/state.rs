@@ -16,6 +16,7 @@ use tonic::Status;
 use super::chunkcache::ChunkCache;
 use super::known::Known;
 use super::losses::Loss;
+use super::lost::{Lost, Residence};
 use super::metrics::Metrics;
 use super::placement::{Rooms, Scan, Used, enqueue};
 use super::record::Record;
@@ -163,6 +164,10 @@ pub(super) struct HubState {
     /// `for_test`'s directory, removed with the state.
     #[cfg(test)]
     scratch: Option<tempfile::TempDir>,
+    /// Keys whose run ended with no known cause, until an outcome.
+    pub(super) lost: Lost,
+    /// What each session holds, for a lost key's run alone.
+    pub(super) residence: StdMutex<Residence>,
 }
 
 #[derive(Clone)]
@@ -275,6 +280,8 @@ impl HubState {
             clientless: clientless::Clientless::default(),
             #[cfg(test)]
             scratch: None,
+            lost: Lost::default(),
+            residence: StdMutex::default(),
         }
     }
 
@@ -342,7 +349,17 @@ impl HubState {
     }
 
     pub(super) async fn take_job(&self, caps: &WorkerCaps, worker: u64) -> Option<Job> {
+        // On a worker that declared a build timeout a lost key's run never
+        // shares it: it goes only to one holding nothing, one holding it
+        // takes nothing else, and while it waits the first busy one that
+        // asks takes nothing new until it is empty.
+        let limited = self.limited(worker);
         loop {
+            let (busy, alone, draining) = self.residence.lock().unwrap().of(worker);
+            if limited && alone {
+                return None;
+            }
+            let mut wants_room = false;
             // Read before the queue lock, afresh on each pass.
             let open = self.open_clientless();
             let job = {
@@ -351,15 +368,30 @@ impl HubState {
                 let all = self.worker_caps.lock().unwrap();
                 let (own, now) = (held.get(&worker), Instant::now());
                 let mut scan = Scan::new(&self.rooms, &self.used, worker, own, &open, now);
-                let pos = queue
-                    .iter_mut()
-                    .position(|j| may_take(caps, &held, &all, worker, j) && scan.takes(j));
+                let pos = queue.iter_mut().position(|j| {
+                    if !may_take(caps, &held, &all, worker, j) {
+                        return false;
+                    }
+                    if limited && self.lost.has(&j.key) {
+                        wants_room |= busy;
+                        return !busy;
+                    }
+                    !(limited && draining) && scan.takes(j)
+                });
                 // Logged at a build's first pass only: one waiting for its
                 // room is passed over at every look at the queue.
                 for (id, to, why) in &scan.left {
                     tracing::info!(id, to, why, "leaving a build to a better room");
                 }
-                queue.remove(pos?)?
+                if limited {
+                    self.residence.lock().unwrap().drain_for(worker, wants_room);
+                }
+                match pos {
+                    Some(pos) => queue.remove(pos)?,
+                    // Drained for a lost key no longer waiting.
+                    None if limited && draining && !wants_room => continue,
+                    None => return None,
+                }
             };
             // Abandoned while queued (every attach client gone): drop it
             // here, at the moment it would have occupied a build slot.
