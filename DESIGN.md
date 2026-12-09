@@ -449,6 +449,18 @@ run before it taught, and each wait ends with that run, by its limit.
 The hold begins at the take, under the queue's lock, not at the
 dispatch after it.
 
+The fold runs before the hub tells systemd it is ready. While it opens
+the record, the hub asks systemd, at once and then every 10 s, to
+extend its start timeout by 30 s (EXTEND_TIMEOUT_USEC), the later asks
+only if the fold has progressed since the last: a count its reading
+advances (SQLite's progress handler, every 1,000 VM steps). A long
+fold is not killed; one that hangs (a stuck filesystem, a syscall that
+never returns) stops being extended and is killed at the start
+timeout, or 30 to 40 s after its last progress if later. "build record
+folded" lists every worker's speed factor and the weight of its
+comparisons, and the dispatch line adds the worker's `speed` and
+`expect_secs_on`, the build's expected seconds there.
+
 The hub's replay buffer is capped at 256 MiB per
 build; slow dedupe subscribers are left behind rather than buffered. A
 client that joins a build past that cap, or that the cap overtakes,
