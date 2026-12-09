@@ -651,6 +651,13 @@ it runs on a worker.
 * A client joining a producer in flight (its attach reconnecting) is
   replayed the latest fresh RelayReady and each resume's after it, as
   published, none of a run a fresh start replaced.
+* A loss of a fixed-output producer's run once the run reached the
+  client fails the build, told why: the hub declines no client of a
+  fixed-output build at a loss, since its Nix would build it in its
+  host's network, and attach tells the hub that its client's Nix cannot
+  build any build declaring a content hash. At such a loss another
+  producer's client whose Nix said it can build it is declined, and
+  that Nix rebuilds it.
 
 ## Known limitations (MVP)
 
