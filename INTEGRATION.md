@@ -53,7 +53,7 @@ Per-file reading: `git diff cef31c92` over every file but the docs, read hunk by
 
 Carried, integration-only (no released Nix writes what they read, so no draft can offer them yet):
 
-- The dynamic-derivation VM phase on the farm's Nix (`d26134e9`, `20f97099`).
+- The dynamic-derivation VM phase on the farm's Nix (`d26134e9`, `20f97099`). Its `tt-attach` wrapper names `mktemp` and `cp` by store path, so a build started without a login shell's `PATH` still reaches the hub. #333's wrapper in `nix/test.nix` had the same dependence on `PATH`, fixed in #333.
 - A build.json's `drvPath`, logged and recorded, deciding nothing (`9a030634`; test `c6797ff9`; text `25c21d57`).
 - Outputs left where build.json version 2 says (`e62abaa9`; test `56371d3c`; text `5b68650c`, `27f3aab9`), and the `tribuchet-root` feature that routes them (`d621084c`).
 
