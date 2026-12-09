@@ -288,13 +288,7 @@ impl AttachSvc {
     pub(super) async fn queued(&self, req: BuildRequest) -> Response<BuildStream> {
         let before = self.state.queue.lock().await.len();
         let admitted = self.admit(req, Vec::new()).await.unwrap();
-        let pushed = async {
-            while self.state.queue.lock().await.len() == before {
-                tokio::task::yield_now().await;
-            }
-        };
-        let bound = tokio::time::timeout(super::relay::DAEMON_ANSWER, pushed);
-        assert!(bound.await.is_ok(), "not queued");
+        pushed_past(&self.state, before).await;
         admitted
     }
 
@@ -433,6 +427,21 @@ impl AttachSvc {
         }
         Ok(marked(Attached::new(rx, client)))
     }
+}
+
+/// Once `state`'s queue holds more than `before` builds: an answered
+/// submission's push is a task of its own (`admit_from`) that may not
+/// have run yet. Polled by the clock, so that a paused one advances,
+/// and bounded by DAEMON_ANSWER, the latest its lookup ends.
+#[cfg(test)]
+pub(super) async fn pushed_past(state: &HubState, before: usize) {
+    let pushed = async {
+        while state.queue.lock().await.len() <= before {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    };
+    let bound = tokio::time::timeout(super::relay::DAEMON_ANSWER, pushed);
+    assert!(bound.await.is_ok(), "not queued");
 }
 
 /// A listed build's replay, until its build is queued: should the task

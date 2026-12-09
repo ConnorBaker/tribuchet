@@ -16,7 +16,7 @@ use tower::service_fn;
 use super::super::relay::WorkerSession;
 use super::super::relay::verify_set_for_test as verify;
 use super::super::state::{HubState, WorkerCaps};
-use super::super::submit::AttachSvc;
+use super::super::submit::{AttachSvc, pushed_past};
 use super::super::{CapsGuard, Room, Router, route_loop, supervise_job};
 use super::*;
 use crate::chunkio;
@@ -87,13 +87,17 @@ async fn connect_attach(state: &Arc<HubState>) -> AttachHubClient<Channel> {
     AttachHubClient::new(channel)
 }
 
-/// Submit `req` on a stream kept open, as an attach does: the sender
-/// for what it sends later, and the events it reads.
+/// Submit `req` on a stream kept open, as an attach does, once its
+/// build is queued: the sender for what it sends later, and the events
+/// it reads.
 async fn submit_open(
     state: &Arc<HubState>,
     req: BuildRequest,
 ) -> (mpsc::Sender<BuildMessage>, Streaming<AttachEvent>) {
-    try_submit_open(state, req).await.unwrap()
+    let before = state.queue.lock().await.len();
+    let submitted = try_submit_open(state, req).await.unwrap();
+    pushed_past(state, before).await;
+    submitted
 }
 
 /// `submit_open`, or the hub's refusal.
@@ -137,7 +141,8 @@ async fn another_goal_never_joins_and_never_waits() {
     let _a = submitted(first.clone()).await.expect("the first waits");
     let _b = submitted(other).await.expect("another goal's waits");
     assert_eq!(state.queue.lock().await.len(), 2, "another goal joined");
-    let _again = submitted(first).await.expect("the same attach waits");
+    let again = tokio::time::timeout(Duration::from_secs(5), try_submit_open(&state, first));
+    let _again = again.await.expect("the same attach waits").unwrap();
     assert_eq!(
         state.queue.lock().await.len(),
         2,
