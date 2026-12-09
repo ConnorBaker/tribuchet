@@ -428,8 +428,10 @@ SQLite file (`[placement] record`, by default
 result that carries usage: the time, the system, the derivation's
 name ('' where none could be read), the exit code and the usage, the
 build's id, dedupe key and output, the worker that ran it and whether its dispatch was quiet; a
-`source` row beside a result whose build's sources the hub's daemon gave; and
-a `dispatch` row for every dispatch, with the worker, the session's
+`source` row beside a result whose build's sources the hub's daemon gave
+(a record from before that table gains it as a hub takes it, and the
+fold reads it, so a restarted hub expects builds by their sources
+again); and a `dispatch` row for every dispatch, with the worker, the session's
 admission, what the build is taken to use and from which runs (its
 sources', its name's, a prefix's, its class's or a prior) and the worker's cores.
 It is appended to and never changed, and what the hub learned of
