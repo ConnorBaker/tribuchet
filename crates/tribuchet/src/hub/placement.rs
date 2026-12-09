@@ -313,7 +313,7 @@ impl Kept {
 /// to one where it would finish sooner or whose builds weigh less per
 /// core, or less on its memory if that is the more (`keeps`), memory
 /// where all with an idle slot registered theirs. One whose worker does
-/// not tell its idle slots keeps what it finds.
+/// not tell its idle slots is full.
 pub(super) struct Scan<'a> {
     /// Keys the asking session holds: those builds are its own.
     own: Option<&'a HashSet<String>>,
@@ -417,8 +417,8 @@ impl<'a> Scan<'a> {
     }
 
     /// Whether the asking session takes `job` if it comes to it; if not,
-    /// the session it is left to is woken with a slot less and a build
-    /// more, and the leave told in `left` if `first`. A session with an
+    /// the session it is left to has a slot less and a build more, and is
+    /// woken and the leave told in `left` if `first`. A session with an
     /// idle slot that would take it bar its clientless builds wants it.
     /// With no idle seat admitting it (Seat::admits) nor the asker, it
     /// waits; past AGE the limited seat with room soonest keeps it, one
@@ -528,7 +528,9 @@ impl<'a> Scan<'a> {
         seat.builds += more;
         seat.bytes = seat.bytes.saturating_add(bytes);
         seat.holds = true;
-        seat.room.wake.notify_one();
+        if first {
+            seat.room.wake.notify_one();
+        }
         false
     }
 
@@ -584,14 +586,25 @@ impl<'a> Scan<'a> {
     }
 }
 
+/// How long after it was first passed over a build may be passed over
+/// again: the woken session's time to take it, not a wait for room.
+pub(super) const GRACE: Duration = Duration::from_secs(2);
+
 impl Scan<'_> {
-    /// Whether the asking session takes `job`, as `keeps` says. A build
-    /// passed over keeps when it first was since it queued, and only
-    /// that first pass is told in `left`.
+    /// Whether the asking session takes `job`: as `keeps` says until
+    /// GRACE after the build was first passed over since it queued, and
+    /// from then on always. A build passed over keeps when that first
+    /// was; only that first pass is told in `left` and wakes the session
+    /// it is left to.
     pub(super) fn takes(&mut self, job: &mut Job) -> bool {
+        let now = tokio::time::Instant::now().into_std();
+        let over = |at| now.duration_since(at) >= GRACE;
+        if job.deferred.is_some_and(over) {
+            return true;
+        }
         let keeps = self.keeps(job, job.deferred.is_none());
         if !keeps {
-            job.deferred.get_or_insert_with(Instant::now);
+            job.deferred.get_or_insert(now);
         }
         keeps
     }

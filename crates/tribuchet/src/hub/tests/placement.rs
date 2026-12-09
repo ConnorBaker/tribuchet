@@ -10,7 +10,7 @@ use futures_util::FutureExt;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-use super::super::placement::{Scan, fuller};
+use super::super::placement::{GRACE, Scan, fuller};
 use crate::hub::link::one_stream;
 
 fn hub() -> Arc<HubState> {
@@ -127,9 +127,9 @@ fn idle_slots_are_what_is_free_less_the_lookahead() {
     // The lookahead build is sent as well: still none, and not below.
     taken.free = 0;
     assert_eq!(taken.idle(), Some(0));
-    // More free slots than capacity leave no lookahead. Untold is no number.
+    // More free slots than capacity leave no lookahead. Untold, all is.
     assert_eq!(declared(0, 1, Some(5)).idle(), Some(1));
-    assert_eq!(declared(0, 3, None).idle(), None);
+    assert_eq!(declared(0, 3, None).idle(), Some(0), "untold idle");
 }
 
 /// A worker stages no build ahead while one already waits for a slot:
@@ -159,11 +159,11 @@ async fn a_build_is_left_to_a_session_with_a_free_slot() {
     assert!(take(&state, &a).await.is_none(), "staged ahead");
 }
 
-/// A worker that predates `free_slots` takes what it asks for, as
-/// before, and nothing is left to it: the hub cannot tell its
-/// lookahead from a free slot.
+/// A worker that predates `free_slots` has no free slot the hub can
+/// tell from its lookahead: nothing is left to it, and it leaves a
+/// build to a session with a free slot as a full one does.
 #[tokio::test]
-async fn a_session_that_tells_nothing_takes_as_before_and_is_left_nothing() {
+async fn a_session_that_tells_nothing_is_full_and_is_left_nothing() {
     let state = hub();
     let a = full(&state);
     let untold = seat(&state, "x86_64-linux", 2, None);
@@ -171,7 +171,7 @@ async fn a_session_that_tells_nothing_takes_as_before_and_is_left_nothing() {
     let j = take(&state, &a).await.expect("left to an untold session");
     state.queue.lock().await.push_back(j);
     let _m = idle(&state, 1);
-    assert!(take(&state, &untold).await.is_some(), "it left a build");
+    assert!(take(&state, &untold).await.is_none(), "it kept a build");
 }
 
 #[tokio::test]
@@ -529,8 +529,9 @@ async fn a_session_whose_hand_over_waits_is_left_nothing() {
     tokio::join!(waits, meanwhile);
 }
 
-/// The choice reads no clock: a build is left however long it has been
-/// queued, the sessions connected and the hub up.
+/// The choice reads no clock but its first pass over the build: one
+/// never passed over is left however long it has been queued, the
+/// sessions connected and the hub up.
 #[tokio::test]
 async fn a_left_build_is_still_left_however_old_it_the_session_and_the_hub_are() {
     let long_ago = Instant::now().checked_sub(Duration::from_mins(1)).unwrap();
@@ -543,6 +544,26 @@ async fn a_left_build_is_still_left_however_old_it_the_session_and_the_hub_are()
     let _client = old.replay.subscribe().await;
     state.queue.lock().await.push_back(old);
     assert!(take(&state, &a).await.is_none(), "not left when old");
+}
+
+/// A build is passed over again only within GRACE of its first pass,
+/// the woken session's time to take it, which is woken at the first
+/// pass alone; back in the queue, the build is passed over afresh.
+#[tokio::test(start_paused = true)]
+async fn a_build_is_left_again_only_within_grace_of_its_first_pass() {
+    let (state, short) = (hub(), GRACE.saturating_sub(Duration::from_millis(1)));
+    let (a, m) = (full(&state), idle(&state, 1));
+    let _client = queue(&state, 0).await;
+    assert!(take(&state, &a).await.is_none(), "not left at first");
+    assert!(woken(&m), "not woken at the first pass");
+    tokio::time::advance(short).await;
+    assert!(take(&state, &a).await.is_none(), "not left again in grace");
+    assert!(!woken(&m), "woken again at a later pass");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let j = take(&state, &a).await.expect("left again after grace");
+    state.requeue(j).await;
+    assert!(take(&state, &a).await.is_none(), "not left afresh");
+    assert!(woken(&m), "not woken at the first pass afresh");
 }
 
 /// How many builds one scan by `asker` of the first queued build tells
