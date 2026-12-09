@@ -310,6 +310,14 @@ wall time, or one core where the key has none; its memory is the
 largest peak of the key's last 8 runs that succeeded with a peak, or
 1 GiB where the key has none.
 
+On a worker that declared a build timeout, a lost key's build
+(`HubState::take_job`, `hub/lost.rs`) is not tested for memory: it runs
+alone, on a worker holding nothing, which `Residence::drain_for` drains
+for it without weighing memory; made to wait there for memory, a build
+larger than that worker would keep it empty and never run. Alone, it
+goes over that worker's memory only if it needs more than the worker
+has.
+
 ### Worker speed
 
 Workers differ in how fast they run the same build, and a worker can
