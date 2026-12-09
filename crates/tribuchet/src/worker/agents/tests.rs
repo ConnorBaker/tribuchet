@@ -460,7 +460,7 @@ fn seatbelt_profile_confines_the_builder() -> Result<()> {
         ),
         outputs.clone(),
     );
-    req.profile = seatbelt_profile(&outputs, &[secret], false, false)?;
+    req.profile = seatbelt_profile(&outputs, &[secret], false)?;
     let log_w = fs::OpenOptions::new()
         .create(true)
         .append(true)
