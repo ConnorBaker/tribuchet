@@ -18,7 +18,7 @@ The second parent's first-parent line starts at upstream `main` `1a100209`, the 
 
 Pin: `65a98396` (`hub: carry a record of user_version 1 over to 4 (farm only)`), a cherry-pick of this branch's farm-only `72f2b861`, which is in no draft.
 
-Not merged: #356 and #403 move Nix to 2.36.0, and so does #415, cut on #403; #418 and #444 test the dynamic-derivation phase on #403's Nix 2.36. This branch stays on its Nix 2.35. The one line of #415 that holds on both versions (the e2e match for nix-daemon's fork failure) is carried on its own (`544da2cf`). Their heads when listed: #356 `30e5272f`, #403 `f8248599`, #415 `bc2c3233`, #418 `007cd38e`, #444 `d993c07d`.
+Not merged: #356 and #403 move Nix to 2.36.0, and so does #415, cut on #403; #418 and #444 test the dynamic-derivation phase on #403's Nix 2.36. This branch stays on its Nix 2.35. The one line of #415 that holds on both versions (the e2e match for nix-daemon's fork failure) is carried on its own (`544da2cf`). Their heads when listed: #356 `bbe0187b`, #403 `dc197cc3`, #415 `bc2c3233`, #418 `df9452df`, #444 `8cdf880b`.
 
 Behaviour that differs from `cef31c92` on purpose:
 
@@ -39,6 +39,11 @@ Behaviour that differs from `cef31c92` on purpose:
   - #396 (`9ff3d76e`): moved the Relayed and handoff-expired checks into `refuse_relayed_need` and `refuse_expired`, and dropped `dispatch.staged = true`.
   - #417 (`3a9fb0b0`): dropped the reached and resumed bookkeeping from the Resumed and Started arms, for #377's `Watch`.
   - #445 (`1b828377`): dropped the Relayed check and `dispatch.staged = true`, and added `observe_usage` and a second `msg_build_id`.
+  - The drafts' later `run_job` lint commits are not taken either:
+    - #385, #420, #437 and #442 move the abandonment check into a `Watch`;
+    - #404 and #417 move a result's usage out;
+    - #262 shortens `run_job`.
+    In #404 and #417 the clean part of the merge added that unused `observe_usage` again, and `relay.rs` was restored. #262's boxed `Outcome::Retry` and `Box<Usage>` were already in the union (`7329122b`, `9037f9be`).
 - The drafts' lint forms are taken on the union's lines: boxed errors, and tests that fail by `expect` (#222 through #445). Where the union moved a test to a file of its own, the draft's form is carried there. `supervise_job` takes #377's (session, admission) pair. `worker_loop` (in `hub/worker_loop.rs` here) takes #373's `caps_of`, and #382's `enrol` with the union's two registrations: #382 also notes the session in a clientless free-slot map, and the union has no such map.
 - `finish` in `hub/placement.rs` comes from #376 (`bc728abf`), with its `#[allow(clippy::cast_precision_loss)]` line unchanged. The union's merge of #295 (`1bc03c00`) renamed its `(used, size)` parameter to `(load, size)` and reworded its doc to "a load on a size, of cores or of memory", because the union passes it core loads as well as memory loads.
 - `ResumableBuild`'s `delivering`, `delivered` and `resuming` sit in a `DeliveryState` under `delivery`, with the same names and defaults. After the merges the struct held six bools: #367 brought its own `waiting_for_agent` down to `wait`, and the six came from five drafts and main.
@@ -157,7 +162,7 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #259 | `worker-hold-silent-agent-builds` | `44fd6f8b2b7fdd49e975e364af4e1816c52ba9ab` |
 | #260 | `hub-give-up-clientless-leader-of-frozen-build` | `126a811b04b0b8cb9a6df8689c0c66ebf1493b51` |
 | #261 | `hub-hand-back-build-lost-before-start` | `000998381501f2fc83d1051e21d0838c3f31dcd4` |
-| #262 | `hub-record-build-profile` | `e9caf82ea92ef1d1f1a8db26ed3f0a09893d55de` |
+| #262 | `hub-record-build-profile` | `9a58b0fe471408d0db1cdbe98d7c0fea52bce8d8` |
 | #263 | `hub-learn-running-time-by-content-inputs` | `caeca830274620ef281030249bcf5685eab8d172` |
 | #264 | `hub-record-fold-start-timeout` | `a717069c37b9d256f8282ba6aa9b89e1dc75f12b` |
 | #265 | `hub-known-workers-persisted` | `0b72376b09eec38c404beccbbf544e0fddebe886` |
@@ -278,7 +283,7 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #382 | `hub-give-up-a-clientless-build-only` | `dca7bb3c708342db09e6df183ba5b664c0cabeda` |
 | #383 | `hub-give-up-a-clientless-build-for` | `902f364741f3ace54ff1a61ac1dc8b70922905e0` |
 | #384 | `merge-366-into-377-so-later-work` | `b2053250d5fc9f9e488e4aa4950fef7c76d935a0` |
-| #385 | `hub-run-a-lost-key-alone-on` | `81acd7e1791aa463e3d5bc9f65ecef322b225619` |
+| #385 | `hub-run-a-lost-key-alone-on` | `56d81812723f9dcd372a0cee6f998109cbcffe2e` |
 | #386 | `hub-keep-the-lost-keys-across-restarts` | `91f37f6faeffc9756bf4ab5c49c56024833337b0` |
 | #387 | `hub-send-a-fixed-output-build-only` | `b285d7f59d2405d75e0899770b978633743b02fe` |
 | #388 | `worker-refuse-a-build-with-network-it` | `d94551ed21c03db1d9824fff56d32cce2d41c65b` |
@@ -296,7 +301,7 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #400 | `hub-leave-unserved-features-out-of-the` | `c2df3d46d1553403abc6e0bef105519e2e699536` |
 | #401 | `nix-refuse-a-handoff-socket-in-the` | `01805301b8e800b7b313627e95800662d39203f5` |
 | #402 | `hub-the-shadow-counts-no-worker-as` | `3cb29b0d2a75add6b5a31172c7d88e592b18114b` |
-| #404 | `hub-take-a-resultgone-before-the-result` | `7643b7a39eea878ab58ceca6638d1e5d5dbc8455` |
+| #404 | `hub-take-a-resultgone-before-the-result` | `87fd0eb0c598f234c0bfaaade682dc957259ba0b` |
 | #405 | `hub-capture-test-logs-only-in-a` | `6c9d86370b1718fdc6a0737bcc79b88f0d249121` |
 | #406 | `hub-log-each-counted-loss-of-a` | `41af2ae7800e83d5da949be6218ea0752225d2bc` |
 | #407 | `hub-pass-a-build-over-again-only` | `1c149ac57b9b2204e43fb51c8d67f4e926c078b0` |
@@ -304,9 +309,9 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #409 | `hub-name-a-build-not-started-and` | `82c69880ea96f28b0b6a8e73c53896c1fc7d4970` |
 | #414 | `nix-test-check-agent-1-s-state` | `119a8b67119645b0997bc0e063803680b3383699` |
 | #416 | `e2e-check-the-build-profile-in-the` | `830c9e466348bb951ce42b66620d39b454b9e38f` |
-| #417 | `hub-name-the-run-on-a-build` | `3a9fb0b037283fc06a6cb9dd57119aefa7bbe0c3` |
+| #417 | `hub-name-the-run-on-a-build` | `fc6a0b2bc1a0066bbc372ff8e5f93956e76d3850` |
 | #419 | `hub-test-that-a-closed-session-releases` | `e737cad3e511afd9dbc3ca938319600fede99197` |
-| #420 | `hub-look-a-build-s-sources-up` | `dc5893855cccc0f91fcb1b9c4f75b8632dfadf63` |
+| #420 | `hub-look-a-build-s-sources-up` | `1d0879eb8b175d6aee8503347a2c2472a00e18c3` |
 | #421 | `hub-expect-a-build-by-its-sources` | `10e348b376a0da9d2434688c94958122002e4fd4` |
 | #422 | `hub-keep-a-build-s-sources-in` | `ee86bf9efa5ab41ba789ff1faf4ac0502bbc0939` |
 | #423 | `hub-test-that-short-runs-and-noise` | `f794a05d71c7dc495c3408a4894ea764b58577f9` |
@@ -323,16 +328,16 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #434 | `worker-test-how-an-agent-reads-an` | `12dfeafcd1d32404dcbb3836188ae9fb36cd9ad0` |
 | #435 | `worker-test-that-an-adopted-build-ends` | `ca8e0b3f8be974d181889e2025001d6f1444f741` |
 | #436 | `worker-test-a-wait-told-once-across` | `c0d75557425a8a0b2e74baa69cb8448c478ae616` |
-| #437 | `e2e-a-build-of-known-sources-expects` | `27c31bcc9d7af917d06ad20aa07e7e2e26fed319` |
+| #437 | `e2e-a-build-of-known-sources-expects` | `44447726eaf09e85dd376631f41ff0f1159d1364` |
 | #438 | `worker-network-only-in-a-network-of` | `364510cd74ef7266ef4c39ddd842d07234350edc` |
 | #439 | `hub-test-held-kept-and-chained-builds` | `c909b433d5ce98f7eee0948f264b9a9cbec4779b` |
 | #440 | `hub-fail-every-build-a-dropped-unservable` | `7dd5aa28a9ca9aaff1931f1a4153db52f6ed1b2c` |
 | #441 | `e2e-teach-each-pair-build-s-memory` | `a1dd1aa32935cc8139fbdc86e438b9133318f587` |
-| #442 | `hub-mark-the-key-of-a-run` | `2e52f7839c948ea462f69766909482bcfacce70a` |
+| #442 | `hub-mark-the-key-of-a-run` | `d3a6c4d6a2df1280d38098d98c9ab8d76a001d9d` |
 | #443 | `hub-end-a-key-s-hold-when` | `f102c0e9e833b450032bda6adbab0d6f6be94997` |
 | #445 | `hub-switch-a-client-s-answer-when` | `1b828377b2bc92974d766f81797e8692ffb1eaf3` |
 
-The heads are those listed at 2026-12-09T17:24:12Z (269 open pull requests; the five under "Not merged" left out), with #443 at its head of 2026-12-09T17:41:02Z.
+The heads are those listed at 2026-12-09T20:49:36Z (269 open pull requests; the five under "Not merged" left out).
 
 ## Other heads
 
