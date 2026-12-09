@@ -236,9 +236,9 @@ impl WorkerCtx {
                 // session before is not. Telling spawns a task: this runs
                 // in a tokio runtime.
                 e.worker_name.clone_from(&a.worker_name);
-                if e.waiting_for_agent {
-                    e.wait = WAITS.fetch_add(1, Ordering::Relaxed);
-                    self.tell_wait(&a.dedupe_key, e.wait, out_tx);
+                if let Some(wait) = e.wait.as_mut() {
+                    *wait = WAITS.fetch_add(1, Ordering::Relaxed);
+                    self.tell_wait(&a.dedupe_key, *wait, out_tx);
                 }
                 e.log_tail = Some(spawn_log_tail(
                     self.clone(),
@@ -253,18 +253,17 @@ impl WorkerCtx {
         }
     }
 
-    /// Mark the build keyed `key` as waiting for a build agent, or not,
-    /// numbering the entry anew. A wait that starts is told to the
+    /// Mark the build keyed `key` as waiting for a build agent under a
+    /// new number, or not. A wait that starts is told to the
     /// session the registry holds the build for, under its build id: not
     /// the launching session, which a takeover may have replaced before
     /// the wait; adopt_assignment tells each later one. Both decide under
     /// the registry lock. A start runs in a tokio runtime (tell_wait).
     fn wait_for_agent(self: &Arc<Self>, key: &str, waiting: bool) {
         if let Some(e) = self.resumable.lock().unwrap().get_mut(key) {
-            e.waiting_for_agent = waiting;
-            e.wait = WAITS.fetch_add(1, Ordering::Relaxed);
-            if let Some(tx) = e.out_tx.as_ref().filter(|_| waiting) {
-                self.tell_wait(key, e.wait, tx);
+            e.wait = waiting.then(|| WAITS.fetch_add(1, Ordering::Relaxed));
+            if let (Some(wait), Some(tx)) = (e.wait, e.out_tx.as_ref()) {
+                self.tell_wait(key, wait, tx);
             }
         }
     }
@@ -283,7 +282,7 @@ impl WorkerCtx {
             let map = ctx.resumable.lock().unwrap();
             let held =
                 |e: &&ResumableBuild| (e.out_tx.as_ref()).is_some_and(|t| t.same_channel(&tx));
-            if let Some(e) = map.get(&key).filter(|e| e.wait == wait).filter(held) {
+            if let Some(e) = map.get(&key).filter(|e| e.wait == Some(wait)).filter(held) {
                 room.send(waiting_note(e));
             }
         });
