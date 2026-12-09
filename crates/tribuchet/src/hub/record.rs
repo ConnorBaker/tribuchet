@@ -6,6 +6,7 @@
 //! waits. A batch whose commit fails is kept and committed with the
 //! next; a crash loses the rows handed over and not yet committed.
 
+use std::error;
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::iter;
@@ -105,6 +106,9 @@ const QUIET_1: &str = "WITH m AS (SELECT rowid AS rrow, id, at_ms FROM result_v1
     q AS (SELECT h.rrow, coalesce(d.resumed = 0 AND \
     d.load_cores - d.expect_cores <= 0.25 * d.cores, 0) AS quiet \
     FROM h LEFT JOIN dispatch_v1 d ON d.rowid = h.drow WHERE h.rrow IS NOT NULL)";
+
+/// Why the record could not be read or taken.
+type Failed = Box<dyn error::Error + Send + Sync>;
 
 /// `conn`, counting SQLite's work on it in `progress`, every 1,000 steps.
 fn counted(conn: Connection, progress: &Arc<AtomicU64>) -> rusqlite::Result<Connection> {
@@ -332,7 +336,7 @@ fn release(conn: Connection, lock: File) {
 /// either earlier hub's 3 (WORKERS; WIDEN and `dispatch`), is read as
 /// it is and told what it lacks. Reads only. `progress` counts its
 /// reading, every 1,000 of SQLite's steps.
-fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>> {
+fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>, Failed> {
     let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY;
     let conn = counted(Connection::open_with_flags(path, read_only)?, progress)?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -360,9 +364,9 @@ fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>> {
         VERSION if dispatch && both => (String::new(), true, true),
         0 if entries == 0 => return Ok(None),
         _ => {
-            return Err(err_msg(format!(
+            return Err(Box::new(err_msg(format!(
                 "user_version {version} with {entries} schema entries is not a build record"
-            )));
+            ))));
         }
     };
     let ran = if workers {
@@ -480,7 +484,10 @@ struct Folded {
 /// gets the tables, and an older record what it lacks, its rows kept.
 /// Only once it folds is the file asked for WAL (a reader does not wait
 /// for the writer), with every commit synced.
-fn take(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<(Connection, File, Folded)>> {
+fn take(
+    path: &Path,
+    progress: &Arc<AtomicU64>,
+) -> Result<Option<(Connection, File, Folded)>, Failed> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
