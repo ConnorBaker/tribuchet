@@ -277,8 +277,9 @@ async fn a_loss_not_relayed_ends_the_run_at_once() {
 
 /// A producer's result saying its listener reached no attach
 /// (handoff_expired) is a loss, not the build's failure: acknowledged,
-/// counted once in transport, its run gone, and the build requeued. Its
-/// worker back takes it fresh with no further charge.
+/// counted once in transport, its run gone, its key not marked lost, and
+/// the build requeued. Its worker back takes it fresh with no further
+/// charge.
 #[tokio::test(start_paused = true)]
 async fn an_expired_handoff_is_a_transport_loss_and_requeued() {
     let state = Arc::new(HubState::for_test(Duration::ZERO));
@@ -293,11 +294,13 @@ async fn an_expired_handoff_is_a_transport_loss_and_requeued() {
         ..BuildResult::default()
     });
     let said = vec![started(&job), result];
+    let key = job.key.clone();
     let sent = dispatch(&state, job, w1, said).await;
     let acked = sent
         .iter()
         .any(|m| matches!(m, hub_message::Msg::ResultAck(_)));
     assert!(acked, "the result was not acknowledged");
+    assert!(!state.lost.has(&key), "its key marked lost: a known cause");
     let back = worker(&state);
     state.held.lock().unwrap().insert(back.id, HashSet::new());
     let job = state.take_job(&serving_caps(), back.id).await;

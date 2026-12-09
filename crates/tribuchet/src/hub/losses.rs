@@ -136,8 +136,11 @@ pub(super) async fn lost(
     if ended {
         // A relayed producer's run ended: settled here, no fresh run.
         job = producer::lost_relayed(state, job, "gone").await?;
-        // With no known cause: its key runs alone from now on.
-        state.lost.mark(&job.key);
+        // With no known cause: its key runs alone from now on. A
+        // producer's listener that reached no attach is a known one.
+        if !dispatch.expired {
+            state.lost.mark(&job.key);
+        }
     }
     // A run started here may go on, or ended without an outcome: the
     // next dispatch settles which. A finished run's dropped result is a
