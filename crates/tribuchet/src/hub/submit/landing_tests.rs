@@ -65,7 +65,9 @@ fn chunk(eof: bool) -> Msg {
 
 /// `msgs` as a submission.
 fn stream(msgs: impl IntoIterator<Item = Msg>) -> Vec<BuildMessage> {
-    msgs.into_iter().map(|m| BuildMessage { msg: Some(m) }).collect()
+    msgs.into_iter()
+        .map(|m| BuildMessage { msg: Some(m) })
+        .collect()
 }
 
 /// `state`'s answer to `req` with `landing`, if any, and an empty tmp dir.
@@ -219,8 +221,14 @@ async fn a_build_with_a_landing_goes_only_to_a_worker_with_a_root() {
         let queue = state.queue.lock().await;
         let job = queue.front().unwrap();
         let (sys, features) = (&job.req.system, &job.features);
-        assert!(!bare.serves(sys, features), "{system}: a worker with no root");
-        assert!(rooted.serves(sys, features), "{system}: not one with a root");
+        assert!(
+            !bare.serves(sys, features),
+            "{system}: a worker with no root"
+        );
+        assert!(
+            rooted.serves(sys, features),
+            "{system}: not one with a root"
+        );
     }
 }
 

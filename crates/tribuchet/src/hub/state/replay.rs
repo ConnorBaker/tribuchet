@@ -448,7 +448,10 @@ impl Replay {
     /// The clients' lock, held: no answer is decided or switched meanwhile.
     #[cfg(test)]
     pub(in crate::hub) fn hold_clients(&self) -> impl Sized + '_ {
-        self.shared.inner.try_lock().expect("the clients' lock is free")
+        self.shared
+            .inner
+            .try_lock()
+            .expect("the clients' lock is free")
     }
 
     /// Decide the build's answer now: each listening client whose own Nix

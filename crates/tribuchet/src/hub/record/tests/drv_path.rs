@@ -27,6 +27,9 @@ fn a_drv_path_row_is_recorded_in_a_record_of_either_age() {
             .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap();
         let want = (1, Some(format!("b k {drv}")));
-        assert_eq!(got, want, "old {old}: the drv_path rows (none: no row recorded)");
+        assert_eq!(
+            got, want,
+            "old {old}: the drv_path rows (none: no row recorded)"
+        );
     }
 }

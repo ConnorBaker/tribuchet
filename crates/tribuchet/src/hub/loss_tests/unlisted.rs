@@ -108,18 +108,21 @@ async fn unlisted(finished: bool, cancelled: bool, taker: &str) -> ([(u32, u32);
     ([lost.expect("not queued"), after], marked)
 }
 
-/// A worker that resumed a build and later leaves its key out of a
-/// heartbeat no longer has it: the build is requeued at once, though the
-/// session lives on, and the next dispatch starts it over. A started or
-/// cancelled run so ended is a genuine loss that marks its key lost; a
-/// finished one's result is lost in transport, unmarked. Each is counted
-/// once. Before a heartbeat after the Resumed, and while heartbeats list
-/// it (taken by key again or not), nothing changes. A build cancelled as
-/// its client left is requeued too, waited for no more.
+/// A worker that resumed a build and later leaves its key out of a heartbeat
+/// no longer has it: the build is requeued at once, though the session lives
+/// on, and the next dispatch starts it over. A started or cancelled run so
+/// ended is a genuine loss that marks its key lost; a finished one's result is
+/// lost in transport, unmarked. Each is counted once. Before a heartbeat after
+/// the Resumed, and while heartbeats list it (taken by key again or not),
+/// nothing changes. A build cancelled as its client left is requeued too.
 #[tokio::test(start_paused = true)]
 async fn a_resumed_build_its_worker_stops_listing_is_requeued() {
     let (genuine, transport) = (([(1, 0); 2], true), ([(0, 1); 2], false));
-    assert_eq!(unlisted(false, false, "w1").await, genuine, "unfinished run");
+    assert_eq!(
+        unlisted(false, false, "w1").await,
+        genuine,
+        "unfinished run"
+    );
     assert_eq!(unlisted(true, false, "w1").await, transport, "finished run");
     assert_eq!(unlisted(false, true, "w1").await, genuine, "cancelled");
     assert_eq!(unlisted(false, false, "w2").await, genuine, "taken by w2");
@@ -144,7 +147,16 @@ async fn a_held_key_is_honoured_once_per_listing() {
     // No stray is cancelled on this channel: nothing reads it.
     let strays = mpsc::channel(1).0;
     let w = (w1.id, "w1".to_owned());
-    route_loop(rx, Router::default(), Arc::default(), state.clone(), w.0, w.1, strays).await;
+    route_loop(
+        rx,
+        Router::default(),
+        Arc::default(),
+        state.clone(),
+        w.0,
+        w.1,
+        strays,
+    )
+    .await;
     let again = state.take_job_by_key(&w1.caps, w1.id).await;
     assert!(again.is_some(), "listed again by a heartbeat, not honoured");
     assert!(

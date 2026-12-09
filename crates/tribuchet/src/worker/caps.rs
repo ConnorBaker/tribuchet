@@ -37,14 +37,13 @@ pub(super) fn refuse_rootless(a: &BuildAssignment) -> Result<()> {
     Ok(())
 }
 
-/// System features this worker can honor, advertised to the hub for
-/// scheduling. Mirrors Nix's defaults. Emulated systems get only the
-/// baseline: kvm is an x86 device to an emulated guest, and uid-range
-/// under emulation is untested. uid-range needs the delegated cgroup
-/// that spawned agents lack; /dev/kvm must be 0666, for a groupless
-/// build uid. Whatever the system: NETWORK where a build with network
-/// gets a network of its own (`fod_isolation`); ROOT by `own_root`, and
-/// nothing else.
+/// System features this worker can honor, advertised to the hub for scheduling.
+/// Mirrors Nix's defaults. Emulated systems get only the baseline: kvm is an x86
+/// device to an emulated guest, and uid-range under emulation is untested.
+/// uid-range needs the delegated cgroup that spawned agents lack; /dev/kvm must
+/// be 0666, for a groupless build uid. Whatever the system: NETWORK where a
+/// build with network gets a network of its own (`fod_isolation`); ROOT by
+/// `own_root`, and nothing else.
 fn local_features(
     native: bool,
     own_root: bool,

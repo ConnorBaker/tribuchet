@@ -287,12 +287,10 @@ impl Kept {
     }
 }
 
-/// One session's look at the queue. A session whose slots are all busy
-/// leaves a build to one with an idle slot, and one with an idle slot
-/// to one where it would finish sooner or whose builds weigh less per
-/// core, or less on its memory if that is the more (`keeps`), memory
-/// where all with an idle slot registered theirs. One whose worker does
-/// not tell its idle slots is full.
+/// One session's look at the queue. A session whose slots are all busy leaves a build to one with
+/// an idle slot, and one with an idle slot to one where it would finish sooner or whose builds
+/// weigh less per core, or less on its memory if that is the more (`keeps`), memory where all with
+/// an idle slot registered theirs. One whose worker does not tell its idle slots is full.
 pub(super) struct Scan<'a> {
     /// Keys the asking session holds: those builds are its own.
     own: Option<&'a HashSet<String>>,
@@ -589,7 +587,9 @@ impl Scan<'_> {
     /// left to. A build that waits for room is not passed over.
     pub(super) fn takes(&mut self, job: &mut Job) -> bool {
         let now = tokio::time::Instant::now().into_std();
-        self.graced = job.deferred.is_some_and(|at| now.duration_since(at) >= GRACE);
+        self.graced = job
+            .deferred
+            .is_some_and(|at| now.duration_since(at) >= GRACE);
         self.left_it = false;
         let keeps = self.keeps(job, job.deferred.is_none());
         if self.left_it {

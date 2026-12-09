@@ -177,14 +177,13 @@ fn paths(dir: &Path, sub: &str, names: &[&str]) -> serde_json::Value {
     serde_json::Value::Object(names.iter().map(at).collect())
 }
 
-/// A build declined after one output was delivered and another in
-/// part (OutputRestart for both, then exit 222) leaves neither tree,
-/// nor one written in part to a hub gone before: Nix builds it next,
-/// in place on Darwin or without a sandbox. What it did not write stays,
-/// and (#261) a tree at an output's place that attach did not write
-/// fails the decline, naming that place. The hub goes away once, and
-/// run_async sends the same submission again. So under version 1, and
-/// under 2 at the places it names.
+/// A build declined after one output was delivered and another in part
+/// (OutputRestart for both, then exit 222) leaves neither tree, nor one
+/// written in part to a hub gone before: Nix builds it next, in place on
+/// Darwin or without a sandbox. What it did not write stays, and (#261) a
+/// tree at an output's place that attach did not write fails the decline,
+/// naming that place. The hub goes away once, and run_async sends the same
+/// submission again. So under version 1, and under 2 at the places it names.
 #[tokio::test]
 async fn a_decline_leaves_no_output_tree_attach_wrote() {
     for (version, unsent) in [(1, false), (2, false), (1, true), (2, true)] {

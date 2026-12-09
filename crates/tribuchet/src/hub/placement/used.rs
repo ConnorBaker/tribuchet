@@ -467,7 +467,7 @@ impl Used {
                 oom: r.oom,
             };
         }
-        let key =(stem.as_deref()).and_then(|s| t.keys.get(&format!("{system}/{s}")));
+        let key = (stem.as_deref()).and_then(|s| t.keys.get(&format!("{system}/{s}")));
         let failed = key.filter(|r| !r.succeeded());
         let measured = |r: &&Runs| failed.is_none() || r.succeeded();
         let prefix = || {
