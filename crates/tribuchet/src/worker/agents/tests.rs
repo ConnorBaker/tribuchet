@@ -150,7 +150,7 @@ pub(in crate::worker) fn start_on_thread(
             cancelled()
         };
         let started = lease.start(&req, &pack, &log, None, look, || {});
-        let _ = tx.send((lease, started));
+        let _ = tx.send((lease, started.map_err(|e| *e)));
     });
     (rx, looks)
 }

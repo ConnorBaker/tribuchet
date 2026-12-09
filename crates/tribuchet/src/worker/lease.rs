@@ -224,23 +224,24 @@ impl Lease {
         within: Option<Duration>,
         cancelled: impl Fn() -> bool,
         waiting: impl FnOnce(),
-    ) -> Result<(PathBuf, AgentBuild)> {
+    ) -> Result<(PathBuf, AgentBuild), Box<Error>> {
         let mut waiting = Some(waiting);
         loop {
             if let Some(socket) = self.socket.clone() {
                 match AgentBuild::start(&socket, req, tmp_pack, log, within) {
                     Err(e @ Error::Framing(_)) if silent(&e) => {
                         self.pool.down_at_end(&socket);
-                        return Err(err_ctx("build timed out while its agent started it")(e));
+                        let why = err_ctx("build timed out while its agent started it")(e);
+                        return Err(Box::new(why));
                     }
                     Err(e) if unreachable(&e) => {
                         tracing::warn!(id = req.build_id, "{}; trying another agent", chain(&e));
                     }
-                    started => return started.map(|build| (socket, build)),
+                    started => return started.map(|build| (socket, build)).map_err(Box::new),
                 }
             }
             if !self.next_agent(&cancelled, &mut waiting) {
-                return Err(err_msg("build cancelled"));
+                return Err(Box::new(err_msg("build cancelled")));
             }
         }
     }

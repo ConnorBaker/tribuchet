@@ -170,7 +170,7 @@ impl ActiveBuild {
             || self.tell_waiting(),
         );
         self.ctx.wait_for_agent(&a.dedupe_key, false);
-        let (socket, mut build) = started?;
+        let (socket, mut build) = started.map_err(|e| *e)?;
         drop(log_w);
         if let Some(handoffs) = handoffs {
             let listener = (build.listener.take())
