@@ -16,7 +16,7 @@ use crate::fsutil::io_ctx;
 #[path = "linux/seccomp.rs"]
 mod seccomp;
 #[path = "linux/stage.rs"]
-mod stage;
+pub(super) mod stage;
 pub use stage::setup_stage;
 
 /// Prepare the on-disk sandbox root and finalize the spec. Only the
