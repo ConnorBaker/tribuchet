@@ -817,6 +817,15 @@ keeps a finished result only for a later dispatch of its key, a while.
   path (`--check`, `--rebuild` or `--repair` of a valid output) or
   under git hashing is not told fixed-output, and gets none; attach
   says so in its log, where Nix reports the fetch or hash mismatch.
+* With `externalBuilders.dynamic`, the hub's nix.conf fragment lists
+  only the systems a known worker serves, and nix.conf lists none of
+  its own: for a system no known worker serves, Nix never asks the
+  hub, and the hub host's own nix-daemon builds a fixed-output build
+  for it, in the host's network. A known system stays listed while its
+  workers are away, so its builds go to the hub, which declines them
+  once no worker is expected back within `worker-grace-secs`. No VM
+  test runs a hub in dynamic mode: only unit tests cover the fragment
+  and the known workers.
 
 ## Deployment
 
