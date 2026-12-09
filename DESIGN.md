@@ -852,7 +852,12 @@ while running builds keep going (KillMode=process plus re-adoption).
 The agent units run at OOMScoreAdjust=-1000, which the kernel's OOM
 killer never picks; each build starts at score 0 and cannot lower
 it.
-The e2e test consumes the same module. macOS hosts use the
+The e2e test consumes the same module. Only a worker serving the
+handoff socket (`services.tribuchet-worker.handoffSocket`) advertises
+`builder-rpc-v0`, for its native system, and so builds
+dynamic-derivation producers. Set that socket only on the hub's host,
+where attach runs; the module then passes attach its path. macOS
+hosts use the
 `darwinModules.default` nix-darwin module, which ships both services:
 the hub adopts its listeners from launchd (`launch_activate_socket`,
 the analogue of the socket-activated NixOS unit), the worker's
