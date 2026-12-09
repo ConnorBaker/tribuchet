@@ -16,9 +16,16 @@ lets us own transfer, scheduling, and execution.
 
 ## Key insight: scratch paths are identical on both sides
 
-Nix hands the external builder *scratch* output paths and expects them to
-be populated on exit. The worker sandbox writes to the very same scratch
-paths; the shim unpacks the returned outputs at those paths unchanged. Nix
+Nix hands the external builder *scratch* output paths, which the builder
+is told as its outputs, and expects each output where it says on exit. The
+worker sandbox writes to the very same scratch paths; the shim unpacks the
+returned outputs where Nix reads them. Under build.json version 1 that is
+the scratch path itself. Under version 2 it is the place `hostOutputs`
+names for the output: Nix then tells every floating content-addressed
+derivation of one name the same scratch paths, made from the name alone,
+and reads each build's outputs under a root of that build's own, so a
+worker runs such a build only where each build writes under a root of its
+own (it advertises `tribuchet-root`). Nix
 then performs self-reference rewriting, hashing, and registration itself.
 No store-path rewriting in tribuchet and no drvPath needed. Workers run a
 nix-daemon of their own: inputs are imported through it (AddToStoreNar),
@@ -33,9 +40,11 @@ GC by per-build temp roots. The worker must be a trusted daemon user
 ## Build flow
 
 1. Nix invokes `tribuchet attach <build.json>`. The shim parses build.json
-   (version 1: builder, args, env, inputPaths, outputs, system, topTmpDir,
-   tmpDirInSandbox) and submits a build request to the hub over a unix
-   socket, followed by a zstd tar of its own `topTmpDir`: structured
+   (version 1 or 2: builder, args, env, inputPaths, outputs, system,
+   topTmpDir, tmpDirInSandbox, and under version 2 hostOutputs) and
+   submits a build request to the hub over a unix socket, followed, where
+   an output lands elsewhere than its scratch path, by the places the
+   outputs land, and by a zstd tar of its own `topTmpDir`: structured
    attrs / `passAsFile` place files there that env refers to via
    `tmpDirInSandbox` (`/build/.attrs.json` etc.). The hub only buffers
    and forwards that archive. It never reads client directories off
@@ -43,13 +52,18 @@ GC by per-build temp roots. The worker must be a trusted daemon user
 2. Hub validates the request (store dir pinned to `/nix/store`, store-path
    basenames restricted to Nix's name charset, absolute builder,
    `tmpDirInSandbox` pinned to `/build`, no duplicate or input-aliasing
-   outputs, tmp dir archive size capped) and dedupes by a hash of the
-   request but its client's limits. Nix derives the scratch outputs
-   deterministically from the drvPath, so submissions of the same
-   derivation hash identically:
-   a matching request attaches to the in-flight build's log and result,
-   while a *different* request claiming an in-flight scratch path is
-   rejected.
+   outputs, tmp dir archive size capped; the places the outputs land, if
+   sent, named for exactly the request's outputs, and never sent for a
+   producer) and dedupes by a hash of the request but its client's
+   limits, the tmp dir and those places. Nix derives the scratch outputs
+   and the places deterministically from the derivation, so submissions
+   of the same derivation hash identically: a matching submission
+   attaches to the in-flight build's log and result, while a *different*
+   one that would leave an output where an in-flight build leaves one
+   waits for that build to end. That place is the scratch path under
+   build.json version 1 and the one `hostOutputs` names under version 2,
+   so two floating derivations of one name, told one scratch path, do not
+   wait for each other.
    Otherwise it queues the request for a worker matching `system` and
    its required features. A build for a system that no connected
    worker serves is declined, so Nix can build it locally, once no
@@ -118,9 +132,11 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    size and by the build deadline, where the build has one) and
    announces the chunk manifests.
    The hub requests the chunks its cache lacks and assembles each NAR,
-   checking every chunk's BLAKE3 against the manifest as it relays. The shim unpacks into a temp
-   path next to each scratch path and renames into place only after the
-   verified end-of-stream event, then exits 0. Builder failure ⇒ shim
+   checking every chunk's BLAKE3 against the manifest as it relays. The
+   shim unpacks each output in place, where Nix reads it (the scratch
+   path, or the place build.json version 2 names for it), replacing what
+   an earlier attempt left there, and exits 0 after the verified
+   end-of-stream events. Builder failure ⇒ shim
    exits with the builder's status; Nix reports a normal build failure.
 
 ## Sandbox
@@ -205,6 +221,18 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   as step 2 says for a system no worker serves. Workers older than the
   hub never advertise it, so workers are upgraded before or with the
   hub.
+  A hub also sends a build whose outputs land elsewhere than its scratch
+  paths (a floating content-addressed derivation under build.json version
+  2) only to a worker advertising `tribuchet-root`: one each of whose
+  builds writes under a root of its own, as a Linux worker's do. Older
+  workers never advertise it, nor any macOS worker, and a worker without
+  such a root refuses a build that requires it, whoever handed it out.
+  The hub's Nix moves to one that writes version 2 last, once every worker
+  is upgraded and `/workers` lists the feature on every worker for each
+  system it serves that is not a Darwin one: until a worker lists it, such
+  a build is declined to the client's Nix, which builds it on the hub's
+  host without a word, up to its `max-jobs` at once, or refused where that
+  Nix cannot build it.
 
 Accepted tradeoffs: no recursive-nix, sandbox parity is ours to maintain,
 trusted worker pool assumed (output authenticity rests on the
