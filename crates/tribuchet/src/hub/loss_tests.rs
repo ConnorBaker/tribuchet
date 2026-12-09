@@ -446,11 +446,11 @@ async fn taken(state: &Arc<HubState>, how: Take) -> Option<(Job, CapsGuard)> {
     Some((job, worker))
 }
 
-/// The queued build, taken as `last` after dispatches taken and lost as
+/// The queued build, taken as `next` after dispatches taken and lost as
 /// `lost`: its genuine losses, losses in transport and whether a loss is
 /// pending; or, once it is no longer handed out, what its client was
 /// told last.
-async fn after_losses(lost: &[(Take, Said)], last: Take) -> Result<(u32, u32, bool), String> {
+async fn after_losses(lost: &[(Take, Said)], next: Take) -> Result<(u32, u32, bool), String> {
     // No grace: a take refused only to wait for a worker's return would
     // read as a build no longer handed out (restarted_worker_gets_its_
     // build_back tests the grace).
@@ -466,7 +466,7 @@ async fn after_losses(lost: &[(Take, Said)], last: Take) -> Result<(u32, u32, bo
         let session = (worker.id, worker.caps.name.clone());
         lose_as(&state, job, said(s), session).await;
     }
-    if let Some((job, _)) = taken(&state, last).await {
+    if let Some((job, _)) = taken(&state, next).await {
         return Ok((job.attempts, job.transport_losses, job.loss.is_some()));
     }
     let told = to_end(&mut client).await.pop();
