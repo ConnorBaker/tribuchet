@@ -914,3 +914,24 @@ objects and submits its outputs while it runs.
   `SELECT count(*), sum(n > 1) FROM (SELECT build, count(*) AS n FROM
   dispatch WHERE resumed = 0 AND ',' || features || ',' LIKE
   '%,builder-rpc-v0,%' GROUP BY build);`
+* Sandbox socket: a producer's `NIX_REMOTE` must be
+  `unix://<tmpDirInSandbox>/<name>`, as Nix sets it; anything else is
+  refused. Only a producer gets a listening socket there, bound by the
+  agent as the builder's uid, mode 0600, on Linux workers only.
+* Listener custody: the listener goes from the agent to the worker to
+  the request that presents the run's token, every holder but the last
+  closing its copy; it is close-on-exec, so neither the setup stage nor
+  the builder holds it. The worker records `handed_off` in the run's
+  dir only once the send succeeded; a failed send leaves the listener
+  for the next request. It expects the run before it says Started, so a
+  request waits for the listener however long the agent takes to start
+  the builder. Unfetched `HANDOFF_DEADLINE` (60 s) after the
+  StartReply, or found by a restarted worker without `handed_off`, the
+  run is killed and reported `handoff_expired`; a producer on a worker
+  serving no handoff socket is reported so without starting. A resume
+  retoken gives a listener not yet handed off its deadline again.
+* Handoff authority: the worker hands a run's listener, once, only to a
+  request with that run's handoff token: 16 random bytes per dispatch,
+  which the hub sends the worker in the assignment and the build's
+  attach in RelayReady, and never logs. A resume retokens the run. An
+  empty token names no run.
