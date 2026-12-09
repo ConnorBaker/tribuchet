@@ -25,6 +25,10 @@ pub enum Error {
     },
     #[error("{0}")]
     Msg(String),
+    /// The hub gave the build up: its last attach client left while it
+    /// waited. No verdict for anyone.
+    #[error("no attach client left")]
+    GivenUp,
     /// The worker took nothing sent on a stream of its session for
     /// SILENCE_TIMEOUT: it may be gone, a lost session.
     #[error("the worker read nothing for too long")]

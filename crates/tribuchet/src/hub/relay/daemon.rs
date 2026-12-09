@@ -41,7 +41,7 @@ use tokio_util::sync::CancellationToken;
 
 pub(in crate::hub) use evidence::Evidence;
 
-use crate::errors::{Result, err_msg};
+use crate::errors::{Error, Result, err_msg};
 use crate::hub::state::{HubState, Job, Wait};
 use crate::worker::unix_now;
 
@@ -227,14 +227,13 @@ impl<'a> DaemonWait<'a> {
     }
 
     /// The outcome of `op`, unless the clientless decider gives the build
-    /// up first, as run_job follows it. Its error fails the build, which
-    /// cancels it on a worker that has it (hub.rs supervise_job).
+    /// up first, as run_job follows it: Error::GivenUp, which ends the
+    /// build with no verdict and cancels it on a worker that has it
+    /// (hub.rs supervise_job).
     async fn heed<T>(&self, op: impl Future<Output = T>) -> Result<T> {
         tokio::select! {
             out = op => Ok(out),
-            () = self.given_up.cancelled() => {
-                Err(err_msg("no attach client left; cancelling build"))
-            }
+            () = self.given_up.cancelled() => Err(Error::GivenUp),
         }
     }
 

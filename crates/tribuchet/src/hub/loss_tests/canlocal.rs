@@ -1,6 +1,9 @@
 //! Which clients of a given-up build are declined, wait, or fail, by
 //! whether their own Nix builds it (canLocal).
 
+use std::iter;
+use std::sync::atomic::AtomicU64;
+
 use super::*;
 
 use crate::hub::relay::daemon::fake::{Daemon, hub_with};
@@ -235,4 +238,65 @@ async fn a_given_up_build_answers_its_clients_in_the_core_as_in_the_hub() {
             "fixed output {fixed_output}, lost {lost}"
         );
     }
+}
+
+/// A build the clientless decider gives up while it waits on the hub's
+/// daemon gets no verdict: its worker is told to cancel it, it ends
+/// unlisted, neither requeued nor counted failed or declined. A client
+/// whose Nix builds it, joined after the decision, is not declined: its
+/// stream ends with no verdict, and asked again it gets a build of its own.
+#[tokio::test(start_paused = true)]
+async fn a_build_given_up_in_the_daemon_wait_gets_no_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(hub_with(dir.path(), Daemon::Drops, 1));
+    let replay = Arc::new(Replay::default());
+    let first = replay.subscribe_as(true).await;
+    let mut job = job(replay.clone());
+    let input = "/nix/store/00000000000000000000000000000000-in".to_owned();
+    let recipe = Arc::default();
+    state.chunks.store_recipe(input.clone(), vec![], recipe);
+    job.req.input_paths = vec![input];
+    let listing = state::Inflight::list(&state.inflight, &job.key, Vec::new(), &replay);
+    *job.listing.lock().unwrap() = listing;
+    let id = job.id.clone();
+    let router = Router::default();
+    let in_rx = router.register(&job.id, (0, 0), None, None, None, Vec::new());
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let (adm, worker) = (Arc::default(), (0, "w1".to_owned(), false));
+    // A live session: its bulk stream open.
+    let (bulk, _bulk_rx) = mpsc::channel(1);
+    let sess = Arc::new(WorkerSession::new(chunkio::Bulk(bulk)));
+    let supervised = supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm);
+    let supervised = tokio::spawn(supervised);
+    // It waits on the dropping daemon; its client leaves, another joins,
+    // and the decider gives the build up.
+    tokio::time::sleep(Duration::from_mins(1)).await;
+    drop(first);
+    let mut joined = replay.subscribe_as(true).await;
+    state.given_up(&id).cancel();
+    let ended = tokio::time::timeout(Duration::from_mins(1), supervised).await;
+    assert!(matches!(ended, Ok(Ok(()))), "the build did not end");
+    let told = so_far(&mut joined).await;
+    let verdict = |e: &&attach_event::Event| {
+        matches!(
+            e,
+            attach_event::Event::ExitCode(_) | attach_event::Event::Error(_)
+        )
+    };
+    let verdicts: Vec<_> = told.iter().filter(verdict).collect();
+    assert_eq!(verdicts, Vec::<&attach_event::Event>::new(), "a verdict");
+    let end = tokio::time::timeout(Duration::from_mins(1), joined.recv()).await;
+    assert!(matches!(end, Ok(None)), "its stream did not end: {end:?}");
+    let listed = state.inflight.lock().unwrap().by_key.contains_key("k1");
+    let cancelled = iter::from_fn(|| out_rx.try_recv().ok())
+        .any(|m| matches!(m.map(|m| m.msg), Ok(Some(hub_message::Msg::Cancel(_)))));
+    let m = &state.metrics;
+    let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    let counts = [load(&m.failed), load(&m.declined), load(&m.requeued)];
+    let queued = state.queue.lock().await.len();
+    assert_eq!(
+        (listed, cancelled, counts, queued),
+        (false, true, [0; 3], 0),
+        "listed, cancelled, failed/declined/requeued, queued"
+    );
 }

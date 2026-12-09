@@ -532,6 +532,15 @@ async fn supervise_job(
         let _ = producer::lost_relayed(&state, job, "staged afresh").await;
         return;
     }
+    if matches!(err, Error::GivenUp) {
+        // Its clients left while it waited on the hub's daemon. Nobody
+        // gets a verdict: a client resubmitting just now would get a
+        // stream that ends without one, and resubmit again.
+        tracing::info!(id = job.id, "no attach client left; giving the build up");
+        let _ = cancel(&out_tx, &job).await;
+        state.finish(&job).await;
+        return;
+    }
     let err = chain(&err);
     // A dead session or a lost result (a transport loss) is no build
     // verdict: requeue for this worker (by key) or another, until a cap
