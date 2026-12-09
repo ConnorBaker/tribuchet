@@ -143,6 +143,24 @@ fn validate_landing(req: &BuildRequest, landing: &HostOutputs) -> Result<(), Sta
     Ok(())
 }
 
+/// What declines a submission before anything is looked up, in order.
+fn check_submission(req: &BuildRequest, landing: Option<&HostOutputs>) -> Result<(), Status> {
+    if req.outputs.is_empty() {
+        return Err(Status::invalid_argument("build request without outputs"));
+    }
+    validate_request(req)?;
+    if let Some(landing) = landing {
+        validate_landing(req, landing)?;
+    }
+    if producer::is_request(req) && req.attach_id.is_empty() {
+        return Err(Status::failed_precondition(producer::NO_ATTACH_ID));
+    }
+    if req.relay_started && !producer::is_request(req) {
+        return Err(Status::invalid_argument(producer::NOT_RELAYED));
+    }
+    Ok(())
+}
+
 /// Hash of the whole request but its client's limits, canLocal, name, a
 /// producer's relay_started and drvPath, plus the tmp dir pack. prost maps are
 /// BTreeMaps, so the encoding is deterministic.
@@ -362,19 +380,7 @@ impl AttachSvc {
         tmp_dir_pack: Vec<u8>,
         inbound: Option<Streaming<BuildMessage>>,
     ) -> Result<Response<BuildStream>, Status> {
-        if req.outputs.is_empty() {
-            return Err(Status::invalid_argument("build request without outputs"));
-        }
-        validate_request(&req)?;
-        if let Some(landing) = &landing {
-            validate_landing(&req, landing)?;
-        }
-        if producer::is_request(&req) && req.attach_id.is_empty() {
-            return Err(Status::failed_precondition(producer::NO_ATTACH_ID));
-        }
-        if req.relay_started && !producer::is_request(&req) {
-            return Err(Status::invalid_argument(producer::NOT_RELAYED));
-        }
+        check_submission(&req, landing.as_ref())?;
         let tmp_dir_pack = Arc::new(tmp_dir_pack);
         let key = submission_key(&req, landing.as_ref(), &tmp_dir_pack);
         let relayed = inbound.filter(|_| producer::is_request(&req));
