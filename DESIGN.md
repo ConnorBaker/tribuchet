@@ -121,6 +121,14 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    holds nothing while it waits, so a client the hub can name would
    wait behind every one of them. It can enter the order once
    nix-grpc-store forwards each build's originating client.
+   A worker may take one build beyond its free slots, to stage it
+   ahead. Which connected worker takes a queued build, and when the
+   asker leaves it to another, is Placement's (`hub/placement.rs`). A
+   worker that does not tell its free slots counts as having none. A
+   build is passed over for at most 2 s from the first time, then the
+   next worker that asks takes it, so none waits on another worker's
+   ask; only that first pass wakes a worker, and a requeued build
+   starts afresh.
 3. Staging: the assignment carries the input closure, with a manifest
    (Nix db metadata plus chunk list) inline for paths the hub has
    chunked before and does not know the worker to have. The worker asks
