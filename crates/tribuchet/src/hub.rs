@@ -579,10 +579,12 @@ async fn supervise_job(
     }
 }
 
-/// Tell the worker to cancel `job`; Err if its session is gone. A worker
-/// that does not hold the build ignores it (worker/session.rs,
-/// handle_cancel).
-async fn cancel(out_tx: &mpsc::Sender<Result<HubMessage, Status>>, job: &Job) -> Result<()> {
+/// Tell the worker to cancel `job`; Err (boxed, to stay small) if its session is gone. A
+/// worker that does not hold the build ignores it (worker/session.rs, handle_cancel).
+async fn cancel(
+    out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
+    job: &Job,
+) -> Result<(), Box<Error>> {
     send(
         out_tx,
         hub_message::Msg::Cancel(CancelBuild {
@@ -591,6 +593,7 @@ async fn cancel(out_tx: &mpsc::Sender<Result<HubMessage, Status>>, job: &Job) ->
         }),
     )
     .await
+    .map_err(Box::new)
 }
 
 #[cfg(test)]

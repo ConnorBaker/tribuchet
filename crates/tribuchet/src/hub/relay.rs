@@ -137,7 +137,7 @@ pub(super) async fn run_job(
                 tracing::info!(id = job.id, "no attach client left; cancelling build");
                 state.shadow.abort("clientless give-up", Some(&run));
                 job.unlist();
-                cancel(out_tx, job).await?;
+                cancel(out_tx, job).await.map_err(|gone| *gone)?;
                 cancel_sent = true;
                 continue;
             }
