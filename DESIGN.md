@@ -642,6 +642,16 @@ more; a result that comes after its build was given up gets no
 verdict and no acknowledgement: its worker is told to cancel, and
 keeps a finished result only for a later dispatch of its key, a while.
 
+## Dynamic-derivation producers
+
+A producer is a derivation requiring `builder-rpc-v0`, whose builder
+adds objects to the client's store and submits its outputs there while
+it runs on a worker.
+
+* A client joining a producer in flight (its attach reconnecting) is
+  replayed the latest fresh RelayReady and each resume's after it, as
+  published, none of a run a fresh start replaced.
+
 ## Known limitations (MVP)
 
 * Workers run up to `max-jobs` concurrent builds over one session; a
