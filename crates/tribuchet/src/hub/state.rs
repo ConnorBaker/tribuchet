@@ -68,8 +68,9 @@ pub(super) struct Job {
     /// The client's zstd-packed build tmp dir, buffered so redispatch can
     /// resend it without another round-trip to the client.
     pub(super) tmp_dir_pack: Arc<Vec<u8>>,
-    /// requiredSystemFeatures, and CLIENT_LIMITS for a client's limit;
-    /// only workers advertising them get the job.
+    /// requiredSystemFeatures, CLIENT_LIMITS for a client's limit, NETWORK
+    /// for a build with network and ROOT for one with a landing
+    /// (job_features, admit_from); only workers advertising them get the job.
     pub(super) features: Vec<String>,
     /// The running time learned to follow it, as it was first queued.
     pub(super) path: Duration,

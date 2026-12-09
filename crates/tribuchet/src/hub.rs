@@ -1,8 +1,8 @@
 //! `tribuchet hub`: scheduler and NAR relay, colocated with nix-daemon.
 //!
 //! - accepts build submissions from `attach` over a unix socket (gRPC/UDS)
-//! - dedupes in-flight builds by scratch-output set; later identical
-//!   submissions replay buffered events and then follow live
+//! - dedupes in-flight builds by request and landing places; later
+//!   identical submissions replay buffered events and then follow live
 //! - queues per system type; submitters block until a worker is free
 //! - serves the WorkerHub gRPC service over mTLS; workers dial in
 //! - reads input store paths directly from local disk

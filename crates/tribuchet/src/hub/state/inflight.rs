@@ -11,8 +11,9 @@ use super::Replay;
 pub(in crate::hub) struct Inflight {
     /// Dedupe key (hash of the request but its limits) -> replay buffer.
     pub(in crate::hub) by_key: HashMap<String, Arc<Replay>>,
-    /// Scratch output paths of in-flight jobs. Different requests naming
-    /// the same scratch path would unpack into the same destination.
+    /// Where the outputs of in-flight jobs land (producer::claims).
+    /// Different requests with one such place would unpack into the same
+    /// destination.
     pub(in crate::hub) by_path: HashSet<String>,
     /// Woken when a listing drops, freeing its paths.
     pub(in crate::hub) released: Arc<Notify>,

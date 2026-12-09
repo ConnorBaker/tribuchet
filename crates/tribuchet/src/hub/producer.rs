@@ -3,7 +3,8 @@
 //! - A producer's request carries its attach's `attach_id`, which is in
 //!   the dedupe key, so another client's goal never joins its run. A
 //!   request without one is refused: its attach relays nothing.
-//! - A producer returns no scratch outputs and claims no scratch path.
+//! - A producer returns no scratch outputs and claims no place; a
+//!   landing on its request is refused.
 //! - RelayStarted counts, and is acknowledged, only with a token of the
 //!   run current now (`RelayRun::tokens`). A run whose build is requeued
 //!   is current no more (`Replay::run_lost`).
@@ -29,7 +30,9 @@ use tonic::Streaming;
 
 use super::losses;
 use super::state::{HubState, Job, Replay};
-use crate::proto::{BuildMessage, BuildRequest, RelayReady, attach_event, build_message, producer};
+use crate::proto::{
+    BuildMessage, BuildRequest, HostOutputs, RelayReady, attach_event, build_message, producer,
+};
 
 /// What the clients of a relayed producer whose run was lost are told,
 /// those whose Nix cannot build it or did not say: Tribuchet's rule, not Nix's.
@@ -68,14 +71,16 @@ pub(super) fn outputs(job: &Job) -> BTreeMap<String, String> {
     }
 }
 
-/// The scratch paths a submission claims while in flight: a producer's
-/// none, as it writes none, so no other goal ever waits on it.
-pub(super) fn claims(req: &BuildRequest) -> Vec<String> {
+/// The places a submission claims while in flight, where its attach
+/// leaves its outputs: those of its landing if it sent one, else its
+/// scratch paths. A producer's none, as it writes none (DD6), so no other
+/// goal ever waits on it.
+pub(super) fn claims(req: &BuildRequest, landing: Option<&HostOutputs>) -> Vec<String> {
     if is_request(req) {
-        Vec::new()
-    } else {
-        req.outputs.values().cloned().collect()
+        return Vec::new();
     }
+    let places = landing.map_or(&req.outputs, |l| &l.paths);
+    places.values().cloned().collect()
 }
 
 impl Replay {

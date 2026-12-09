@@ -7,14 +7,15 @@ use super::*;
 /// A hub relaying one producer: to the first submission it sends
 /// RelayReady, acknowledges RelayStarted, and goes away once told; to the
 /// next, the exit code (`then`). It records each submission's
-/// relay_started and attach_id, and the token each RelayStarted named.
-/// `resumed`: it knows the run by a resume's token only (8), as a hub
+/// relay_started and attach_id, each RelayStarted's token, and the
+/// landings sent it. `resumed`: it knows the run by a resume's token only (8), as a hub
 /// that restarted does, and answers a RelayStarted naming the start's (7)
 /// with that resume's RelayReady.
 struct RelayingHub {
     submitted: Mutex<Vec<bool>>,
     ids: Mutex<Vec<Vec<u8>>>,
     started: Mutex<Vec<Vec<u8>>>,
+    landings: Mutex<u32>,
     go_away: Notify,
     then: i32,
     resumed: bool,
@@ -26,6 +27,7 @@ impl RelayingHub {
             submitted: Mutex::default(),
             ids: Mutex::default(),
             started: Mutex::default(),
+            landings: Mutex::default(),
             go_away: Notify::new(),
             then,
             resumed,
@@ -92,7 +94,10 @@ impl AttachHub for Arc<RelayingHub> {
                             };
                             let _ = tx.send(Ok(send(ev))).await;
                         }
-                        Ok(Some(_)) => {}
+                        Ok(Some(m)) => {
+                            let landing = matches!(m.msg, Some(build_message::Msg::HostOutputs(_)));
+                            *hub.landings.lock().unwrap() += u32::from(landing);
+                        }
                         _ => future::pending().await,
                     },
                 }
@@ -103,8 +108,9 @@ impl AttachHub for Arc<RelayingHub> {
 }
 
 /// An attach running `hub`'s producer in `dir`, its output already
-/// there: its task, the client's socket, and the producer's first
-/// connection, on which it wrote "rpc".
+/// there, its document of version 2 with an output that lands elsewhere
+/// than its scratch path: its task, the client's socket, and the
+/// producer's first connection, on which it wrote "rpc".
 async fn attach_with(
     dir: &Path,
     hub: &Arc<RelayingHub>,
@@ -127,6 +133,8 @@ async fn attach_with(
     fs::write(&out, b"").unwrap();
     build.outputs = [("out".to_owned(), out.to_string_lossy().into_owned())].into();
     build.top_tmp_dir = top;
+    build.version = 2;
+    build.host_outputs = Some(serde_json::json!({"out": "/host"}));
     let attach = tokio::spawn(run_async(build, socket, Some(handoff)));
     let mut producer = connected(&run).await;
     producer.write_all(b"rpc").await.unwrap();
@@ -191,6 +199,8 @@ async fn attach_sends_relay_started_and_resubmits_it_acknowledged() {
         [false, true],
         "the resubmission forgot RelayStarted was acknowledged"
     );
+    // A producer is sent no output: it says where none lands (DD6).
+    assert_eq!(*hub.landings.lock().unwrap(), 0, "a producer's landing");
     // The attach's own id, the same across its reconnects.
     let ids = hub.ids.lock().unwrap().clone();
     assert_eq!(ids.len(), 2);

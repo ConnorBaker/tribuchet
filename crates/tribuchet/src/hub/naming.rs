@@ -3,10 +3,12 @@
 use crate::proto::BuildRequest;
 
 /// The output a build is known by (`out`, else the first by name) and
-/// its scratch path. build.json names no derivation path, but the scratch
-/// path joins to one: the output path when not yet valid, else a fallback
-/// hashed from the derivation path; only an impure derivation's is
-/// random (derivation-builder.cc, scratchPath, makeFallbackPath).
+/// its scratch path. Under build.json version 1 that path joins to one
+/// derivation: the output path when not yet valid, else a fallback hashed
+/// from the derivation path; an impure derivation's is random. Under
+/// version 2 a floating build is told a path made from its name alone,
+/// as every derivation of that name is (derivation-builder.cc,
+/// scratchPath, makeFallbackPath).
 pub(super) fn named_output(req: &BuildRequest) -> Option<(&String, &String)> {
     req.outputs
         .get_key_value("out")

@@ -38,13 +38,12 @@ async fn outcome(dir: &Path, code: i32, out: &Path) -> Result<Outcome> {
         let incoming = UnixListenerStream::new(listener);
         tokio::spawn(hub.serve_with_incoming(incoming));
     }
-    let expected = [out.to_string_lossy().into_owned()];
+    let places = [(out.to_string_lossy().into_owned(), out.to_owned())].into();
     let mut written = HashSet::new();
     attempt_build(
-        &BuildRequest::default(),
-        &[],
+        (&BuildRequest::default(), None, &[]),
         connect(&socket).await,
-        &expected,
+        &places,
         &mut written,
         None,
     )

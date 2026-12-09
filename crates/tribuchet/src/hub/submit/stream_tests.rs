@@ -15,7 +15,15 @@ use crate::proto::attach_hub_client::AttachHubClient;
 /// What the attach service of a hub answers the submission `msgs`
 /// with, sent over a connection in memory.
 async fn submit(msgs: Vec<BuildMessage>) -> Result<Streaming<AttachEvent>, Status> {
-    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    submit_to(Arc::new(HubState::for_test(Duration::ZERO)), msgs).await
+}
+
+/// What the attach service of `state` answers the submission `msgs`
+/// with, sent over a connection in memory of its own.
+pub(super) async fn submit_to(
+    state: Arc<HubState>,
+    msgs: Vec<BuildMessage>,
+) -> Result<Streaming<AttachEvent>, Status> {
     let svc = attach_hub_server::AttachHubServer::new(AttachSvc { state });
     let (client, server) = tokio::io::duplex(1 << 16);
     tokio::spawn(
