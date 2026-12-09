@@ -48,7 +48,8 @@ Follow-ups owed:
 - Upstream, once a released Nix writes `drvPath` and build.json version 2: the carried commits above.
 - The per-build IPv6 decision and presto-pasta pin: waiting on the user's decision on the fork crate (W-FOD-CRATE).
 - Drafts stacked on #230, #233 and #420 take their base's fix when they land after it.
-- #365's fast-forward, so that it compiles after #230 (its freed closure reads cores as a number).
+- STACKED-COMPILE: a clean merge with the fixed base that fails to compile; textual conflicts are named in the fix's text.
+- #365 owes a merge of #230's fix with its freed check reading cores as a number.
 
 Coverage: the landing merge is gated before it is made (lint, package with all tests, e2e, darwin-module, worker-image, every VM driver, the VM checks on their own go), with the results in the close records. This file claims no result.
 
