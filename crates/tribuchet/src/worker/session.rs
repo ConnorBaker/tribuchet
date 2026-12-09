@@ -82,7 +82,11 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         .send(msg(worker_message::Msg::Register(Register {
             worker_name: hostname(),
             cores: cores(),
-            build_memory: build_memory(Path::new("/proc/meminfo"), Path::new("/sys/fs/cgroup")),
+            build_memory: build_memory(
+                Path::new("/proc/meminfo"),
+                Path::new("/sys/fs/cgroup"),
+                Path::new("/proc/self/cgroup"),
+            ),
             caps: system_caps(opts, ctx),
             build_timeout_secs: opts.build_timeout_secs.map(NonZeroU64::get),
             resumable_keys: ctx.resumable_keys(),
