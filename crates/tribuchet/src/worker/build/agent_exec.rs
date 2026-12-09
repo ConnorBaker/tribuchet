@@ -137,24 +137,7 @@ impl ActiveBuild {
             spec.outputs.clone_from(&outputs);
             (String::new(), Some(serde_json::to_string(&spec)?), spec)
         };
-        // Re-pack the staged tmp dir: the agent unpacks it into its own
-        // scratch dir, since the worker's copy is not agent-writable.
-        fs::write(
-            self.dir.join("top.tmpdir.zst"),
-            pack_zstd_dir(&self.dir.join("top/build"))?,
-        )?;
-        let req = sandbox_proto::agent::StartRequest {
-            build_id: a.build_id.clone(),
-            builder: a.builder.clone(),
-            args: a.args.clone(),
-            env: a.env.clone().into_iter().collect(),
-            tmp_dir_in_sandbox: a.tmp_dir_in_sandbox.clone(),
-            profile,
-            sandbox_json,
-            outputs: outputs.clone(),
-            memory_max_bytes: self.ctx.build_memory_max_bytes,
-            rpc_socket: rpc_socket.clone(),
-        };
+        let req = self.start_request(profile, sandbox_json, outputs, rpc_socket.clone())?;
         // The builder writes dir/build.log directly through this fd.
         let log_w = fs::OpenOptions::new()
             .create(true)
@@ -219,6 +202,35 @@ impl ActiveBuild {
         log_done.store(true, Ordering::Relaxed);
         let _ = tailer.join();
         Ok(fin)
+    }
+
+    /// The agent's Start request for this build, its staged tmp dir packed
+    /// again: the agent unpacks it into its own scratch dir, since the
+    /// worker's copy is not agent-writable.
+    fn start_request(
+        &self,
+        profile: String,
+        sandbox_json: Option<String>,
+        outputs: Vec<String>,
+        rpc_socket: Option<String>,
+    ) -> Result<sandbox_proto::agent::StartRequest> {
+        let a = &self.assignment;
+        fs::write(
+            self.dir.join("top.tmpdir.zst"),
+            pack_zstd_dir(&self.dir.join("top/build"))?,
+        )?;
+        Ok(sandbox_proto::agent::StartRequest {
+            build_id: a.build_id.clone(),
+            builder: a.builder.clone(),
+            args: a.args.clone(),
+            env: a.env.clone().into_iter().collect(),
+            tmp_dir_in_sandbox: a.tmp_dir_in_sandbox.clone(),
+            profile,
+            sandbox_json,
+            outputs,
+            memory_max_bytes: self.ctx.build_memory_max_bytes,
+            rpc_socket,
+        })
     }
 
     /// The thread that sends the build's log to `out_tx` until `log_done`.
