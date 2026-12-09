@@ -13,10 +13,10 @@ use tonic::{Request, Response, Status, Streaming};
 
 use super::link::{Half, beat, route_bulk};
 use super::metrics::Metrics;
-use super::placement::{Room, Used, hand_over, log_dispatch, placed, share, wake_all};
+use super::placement::{Expected, Room, Used, hand_over, log_dispatch, placed, share, wake_all};
 use super::record::{Dispatched, Of};
 use super::relay::{self, WorkerSession};
-use super::state::{HubState, WorkerCaps};
+use super::state::{HubState, Job, WorkerCaps};
 use super::{
     Admission, CapsGuard, PeerAuth, Router, WORKER_SILENCE_TIMEOUT, WorkerSvc, losses,
     supervise_job,
@@ -223,11 +223,39 @@ fn enrol(state: &HubState, worker_id: u64, register: &Register) {
         .insert(worker_id, register.resumable_keys.iter().cloned().collect());
 }
 
+/// Log and record `job`'s dispatch to worker session `worker` (its id and
+/// name): where it was placed by `expected`, its `owners`' share, and the
+/// session's admission as it was counted (`resumed` when the worker held
+/// the build already).
+fn record_dispatch(
+    state: &HubState,
+    job: &Job,
+    (worker_id, worker): (u64, &str),
+    (resumed, admitted): (bool, Admission),
+    owners: &[Option<Arc<str>>],
+    expected: &Expected,
+) {
+    // The worker's size is the one it registered; the cores worker_loop
+    // keeps stay the ones this build's quiet is judged by.
+    let (idle_elsewhere, load, memory, size) = placed(&state.rooms, worker_id, job, expected);
+    let dispatched = Dispatched {
+        resumed,
+        capacity: admitted.capacity,
+        assignments: admitted.assignments,
+        free: admitted.free,
+        sent: admitted.sent,
+        expected: *expected,
+        idle_elsewhere,
+        load,
+        memory,
+        cores: size,
+    };
+    let share = share(&state.rooms, owners);
+    log_dispatch(job, worker, &dispatched, &state.used, share);
+    state.record.dispatch(&job.req, &Of::new(job), worker, &dispatched);
+}
+
 /// A worker session: its Control, and its Session.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one loop joins the drafts' take, settle, dispatch-record and hand-over arms"
-)]
 pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: Half, bulk: Half) {
     let ((out_tx, in_rx), (bulk_tx, bulk_rx)) = (ctl, bulk);
     tokio::spawn(beat(out_tx.downgrade()));
@@ -308,26 +336,8 @@ pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: H
         let k = Used::key(&job.req);
         // Read before this build is routed: its own hold is not in it.
         let owners = job.replay.owners().await;
-        // The worker's size is the one it registered; `cores` stays the
-        // one this build's quiet is judged by.
-        let (idle_elsewhere, load, memory, size) = placed(&state.rooms, worker_id, &job, &expected);
-        // The session's admission as this build was counted, as logged.
-        let dispatched = Dispatched {
-            resumed,
-            capacity: admitted.capacity,
-            assignments: admitted.assignments,
-            free: admitted.free,
-            sent: admitted.sent,
-            expected,
-            idle_elsewhere,
-            load,
-            memory,
-            cores: size,
-        };
-        let (of, worker) = (Of::new(&job), &register.worker_name);
-        let share = share(&state.rooms, &owners);
-        log_dispatch(&job, worker, &dispatched, &state.used, share);
-        state.record.dispatch(&job.req, &of, worker, &dispatched);
+        let worker = (worker_id, register.worker_name.as_str());
+        record_dispatch(&state, &job, worker, (resumed, admitted), &owners, &expected);
         // Tell the attach client where its build runs.
         let told = attach_event::Event::Dispatched(register.worker_name.clone());
         let told = job.replay.publish(told);
