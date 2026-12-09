@@ -18,7 +18,7 @@ The second parent's first-parent line starts at upstream `main` `1a100209`, the 
 
 Pin: `65a98396` (`hub: carry a record of user_version 1 over to 4 (farm only)`), a cherry-pick of this branch's farm-only `72f2b861`, which is in no draft.
 
-Not merged: #356 and #403 move Nix to 2.36.0, and so does #415, cut on #403; #418 and #444 test the dynamic-derivation phase on #403's Nix 2.36. This branch stays on its Nix 2.35. The one line of #415 that holds on both versions (the e2e match for nix-daemon's fork failure) is carried on its own (`544da2cf`). Their heads when listed: #356 `30e5272f`, #403 `f8248599`, #415 `bc2c3233`, #418 `6295e81e`, #444 `430ae305`.
+Not merged: #356 and #403 move Nix to 2.36.0, and so does #415, cut on #403; #418 and #444 test the dynamic-derivation phase on #403's Nix 2.36. This branch stays on its Nix 2.35. The one line of #415 that holds on both versions (the e2e match for nix-daemon's fork failure) is carried on its own (`544da2cf`). Their heads when listed: #356 `30e5272f`, #403 `f8248599`, #415 `bc2c3233`, #418 `007cd38e`, #444 `d993c07d`.
 
 Behaviour that differs from `cef31c92` on purpose:
 
@@ -33,6 +33,13 @@ Behaviour that differs from `cef31c92` on purpose:
 - The pin (`65a98396`, with `900c9c8e` reading a record read-only before carrying it and `c1c254c8`) carries a hub record of user_version 1 over to 4. It is farm only: it migrates layouts no upstream hub wrote, and goes upstream with nothing.
 - The handoff test `the_deadline_closes_an_unfetched_listener` is #393's, which does not race the clock.
 - The dynamic-derivation VM phase's step 9 waits for its own producer's line before it stops the worker, and matches the hub's decline as this line words it (`d26134e9`, `20f97099`); `cef31c92`'s step could stop the worker before that producer reached its client.
+- `run_job` keeps `cef31c92`'s arms and their order: a Need is refused for a relayed build, then the shadow hears it, then the dispatch is marked staged; a clientless build is given up through the clientless decider, not by polling for attach clients. The drafts' splits of `run_job` are not taken: the `Watch` of #295, #310, #321, #333, #359, #376 and #377, and the `Dispatch::heard` of #268 and #377 (also as merged into the drafts stacked on #377). `heard` marks the dispatch staged before the Need arm runs, ahead of `cef31c92`'s order. `run_job` keeps the `#[allow(clippy::too_many_lines)]` that #257's merge `087cbaf2` gave it. In five merges the part git merged without a conflict rewrote `run_job`'s arms; `relay.rs` was then restored to the union's copy:
+  - #390 (`966702a0`): dropped `dispatch.staged = true` from the Need arm and added an unused `observe_usage`.
+  - #394 (`2426cbe7`): added an unused `observe_usage` and a second `msg_build_id` (the union keeps its own in `hub.rs`).
+  - #396 (`9ff3d76e`): moved the Relayed and handoff-expired checks into `refuse_relayed_need` and `refuse_expired`, and dropped `dispatch.staged = true`.
+  - #417 (`3a9fb0b0`): dropped the reached and resumed bookkeeping from the Resumed and Started arms, for #377's `Watch`.
+  - #445 (`1b828377`): dropped the Relayed check and `dispatch.staged = true`, and added `observe_usage` and a second `msg_build_id`.
+- The drafts' lint forms are taken on the union's lines: boxed errors, and tests that fail by `expect` (#222 through #445). Where the union moved a test to a file of its own, the draft's form is carried there. `supervise_job` takes #377's (session, admission) pair. `worker_loop` (in `hub/worker_loop.rs` here) takes #373's `caps_of`, and #382's `enrol` with the union's two registrations: #382 also notes the session in a clientless free-slot map, and the union has no such map.
 
 Per-file reading: `git diff cef31c92` over every file but the docs, read hunk by hunk at `adf9604f` (each hunk placed against upstream `main`, every open draft head and this tree, and every hunk with a line in none of them read by hand), then, for each file changed since, every line whose place changed by this tip, read against the commit that made it. Every difference is the form of upstream `main` or of a named draft, a commit carried below, or one of the differences above; the rest of `cef31c92`'s behaviour is here. Not here: `cef31c92`'s per-build IPv6 decision and its presto-pasta pin, owed but waiting on a decision of the user's (below); and the property-test model of the replay, whose laws the drafts test in their own form.
 
@@ -108,8 +115,8 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #219 | `departure-recorded-before-worker-leaves` | `1c12ab33fe36427709df0b53abf935eb15790353` |
 | #220 | `hub-keeps-result-for-its-session` | `311129259b21904fd4385f5a0da0c01cd85bc2a1` |
 | #221 | `late-client-joins-replay-past-cap` | `532ff5bd4d3eeb5601d61a38aad8d62dab17d6d6` |
-| #222 | `worker-tells-client-it-waits-for-agent` | `597762f47b3ad7edba63f77e0b985acf9b0aabb6` |
-| #223 | `hub-ends-assignment-wait-with-session` | `414022cf3b861104acb979fd8d4008f1a7d369f6` |
+| #222 | `worker-tells-client-it-waits-for-agent` | `8dc6656d649e5c143d2b17bcb178f4e5acf6003b` |
+| #223 | `hub-ends-assignment-wait-with-session` | `a61fea898b4ff503cd1a8c6d2f1b58cc73ce910a` |
 | #224 | `hub-leaves-build-to-free-slot` | `2992bd94e5bf94eed991cb1e08c1b0ef88335568` |
 | #225 | `worker-drops-kept-cancel-for-other-job` | `0bb838da74fb93da1b00c1fb38e50501f047ae76` |
 | #226 | `worker-registers-memory-and-cores` | `b87ecd4ace4f681351b3b34ad134092f51b37e49` |
@@ -120,46 +127,46 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #231 | `hub-cancel-grace-on-tokio-clock` | `7035423da6ddf465aa38c835ead12eae19a47d01` |
 | #232 | `hub-route-send-bounded-by-silence-timeout` | `d6b681f316f55b21bb789e7dad89082eab6e3131` |
 | #233 | `hub-cancel-unwanted-run-after-grace` | `3b55a2a68fa29b969a05f5ffdaddf54d836ee802` |
-| #234 | `worker-freeze-parallel-builds-behind-leader` | `b77b7fb1c5f0d57c1130b53ed7d07afbda5fab53` |
+| #234 | `worker-freeze-parallel-builds-behind-leader` | `539430f846447008a47f31498e6b7723568a6ef8` |
 | #235 | `hub-test-unknown-submission-message` | `828f41263306a53b8cc77781f0b87e3fb019c7fe` |
 | #236 | `worker-build-dir-per-run` | `34ec706cdc08dc56711ae90cde043cfdf2cbb7f8` |
 | #237 | `hub-worker-session-bulk-channel` | `53f91a79db7755d3277af95308f6201a28cfd419` |
 | #238 | `hub-weigh-builds-by-learned-cores` | `a53eacfc6ed81e7cb2d40c79e035d3cac8937002` |
 | #239 | `worker-session-bounded-by-silence` | `b58e24738b42a8e2e9812cf01c2f86481bd410e5` |
-| #240 | `worker-set-aside-dead-agent-sockets` | `d4bc9a11019bf28a52df4d02fc805b8ea598a7be` |
+| #240 | `worker-set-aside-dead-agent-sockets` | `11cf6c97aebecc097febfa48cf7e35bf0b40118f` |
 | #241 | `hub-write-machines-file-from-sessions` | `134eb5d87e00d9c8ce0a9b99c59ff5e1c132f108` |
 | #242 | `hub-place-builds-by-learned-memory` | `b480094adeca1d87230072303ab30cdc863c68c7` |
 | #243 | `hub-log-dispatch-features` | `2d8e74630de8170ac9ce68f041880744ae403d59` |
 | #244 | `hub-usage-line-frozen-time` | `a52fd5ff272f8af8c4e32f5e7fb5bbf0459a533e` |
 | #245 | `hub-count-losses-before-start-apart` | `8095b7fec3c7d320d4b08816c6fcddaf71e76b2a` |
 | #246 | `worker-remove-acked-files-off-session-thread` | `c35d0a37067ce6ee505a01f4d691d399a720c319` |
-| #247 | `worker-orphan-cleanup-holds-a-slot` | `968bb54d1688cc6d9136d75aaf95c49c97db298a` |
+| #247 | `worker-orphan-cleanup-holds-a-slot` | `13c48005a18853d2c3e1d0b5e8d5f73922a42bd7` |
 | #248 | `hub-take-queued-builds-by-learned-follow-time` | `841ef67773d906fb2756a02eadc842ff820c9e48` |
 | #249 | `hub-learn-worker-speed-place-by-finish` | `0869b47a74d61dfe4bdc6858d1153e4b352b4592` |
 | #250 | `hub-log-staging-needs-at-build-start` | `e8cd562d264d7d526cf048f242074c50f4d10ced` |
 | #251 | `hub-keep-build-while-no-build-wants-slot` | `d8ce6a4e4fd59b7415e6651ede1da0d12e9d9891` |
-| #252 | `hub-keep-build-record-and-learn-from-it` | `e270628e5e24c39083b30ef9a5a2212108f43dc3` |
+| #252 | `hub-keep-build-record-and-learn-from-it` | `da5763e98ddcab4b5e5f5e92a5a1bd2797b6ef16` |
 | #253 | `hub-report-builds-not-yet-started` | `593b811e3918b3b01db78b87db53998ef0699f6f` |
 | #254 | `worker-ack-latest-adoption-only` | `2649abaa7e2d0ac2d1272dd00155c399bd316d4a` |
 | #255 | `hub-follow-time-in-typical-worker-seconds` | `4b844b79bff774d0c3a2b477edc3f37e2082f8af` |
 | #256 | `hub-report-idle-slots-of-unstarted-build` | `1e7b16d9b9f710c01fc34a4b23aa7741f2e2b663` |
 | #257 | `hub-record-worker-speeds` | `965b543b85854b7246a5e3151d3f3d7b37b69af0` |
 | #258 | `worker-adopt-reply-bound` | `bcd14cbcbdc367b69fccde347ef1f3e21dd607c6` |
-| #259 | `worker-hold-silent-agent-builds` | `29cb52d545aae878a62bca4c2f790edb6d0feba6` |
+| #259 | `worker-hold-silent-agent-builds` | `44fd6f8b2b7fdd49e975e364af4e1816c52ba9ab` |
 | #260 | `hub-give-up-clientless-leader-of-frozen-build` | `126a811b04b0b8cb9a6df8689c0c66ebf1493b51` |
-| #261 | `hub-hand-back-build-lost-before-start` | `0637bec7bd6d3799fb4661d1582b5d10d7322bce` |
+| #261 | `hub-hand-back-build-lost-before-start` | `000998381501f2fc83d1051e21d0838c3f31dcd4` |
 | #262 | `hub-record-build-profile` | `e9caf82ea92ef1d1f1a8db26ed3f0a09893d55de` |
 | #263 | `hub-learn-running-time-by-content-inputs` | `caeca830274620ef281030249bcf5685eab8d172` |
 | #264 | `hub-record-fold-start-timeout` | `a717069c37b9d256f8282ba6aa9b89e1dc75f12b` |
-| #265 | `hub-known-workers-persisted` | `bfd3473350a28f15ec293487e691de8071a5eea8` |
+| #265 | `hub-known-workers-persisted` | `0b72376b09eec38c404beccbbf544e0fddebe886` |
 | #266 | `hub-losses-in-transport-resume-delivery` | `b835e5770c4f386dcfb84784849d6099f8337884` |
 | #267 | `hub-decline-at-loss-caps` | `ade7d8159c826c8b113d606c124c82bd904a0d8e` |
-| #268 | `hub-settle-lost-run-by-next-dispatch` | `2124cc736a154cc1556af3973584e954d1b7174f` |
+| #268 | `hub-settle-lost-run-by-next-dispatch` | `03e21ec8afefecce87683852e4e1637984d382a0` |
 | #269 | `hub-record-dispatch-keep-failed-rows` | `ff694f8ed2e43d6f65fc1fdb8d085ccff11cc562` |
 | #271 | `hub-dropped-result-transport-loss` | `06acc092254fa1c5f8b2b600574780166f72ab6e` |
 | #272 | `worker-keep-awaited-result-session` | `9a10f521fbce1f67d842edeba3c34a031de81c1d` |
 | #273 | `test-nix-e2e-phase` | `28554f8a73501c02d1889e3b0254105ed9746d3f` |
-| #274 | `hub-wait-for-nix-daemon` | `0b21ced985676e99a0111fe2f732ce2eecca1b5d` |
+| #274 | `hub-wait-for-nix-daemon` | `cd3ac92b1d492ffb9473eee3decaa78b89817dd5` |
 | #275 | `design-document-main-behaviours` | `1420f9371758dcec53b83c4d748141bfe054b3b3` |
 | #276 | `worker-registers-memory-and-cores-docs` | `4fb69ce47239d083cdcd26a788a53ffaaf88a444` |
 | #277 | `worker-build-dir-per-run-docs` | `2b022753e97fd237c4c7e4fa335918500c75171c` |
@@ -171,7 +178,7 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #283 | `hub-weigh-builds-by-learned-cores-docs` | `9d40400a8480a82137547db8f529fd784455213f` |
 | #284 | `hub-place-builds-by-learned-memory-docs` | `3a8080fb1c50f617494fd0e051617c0f3e32f43d` |
 | #285 | `hub-learn-worker-speed-place-by-finish-docs` | `a8998d6548818dc1ee01b6957eab7b7352e3c672` |
-| #286 | `hub-daemon-journal-refusal` | `125a8f55fd385b5fd85f53b24bbbf1fa268d9cfd` |
+| #286 | `hub-daemon-journal-refusal` | `cf4ec824e513d7258a971f0e49047894c2232fd2` |
 | #287 | `e2e-daemon-phase-real-nix` | `90ad0fe783876b96c8afd6de3e65fdd7b060a644` |
 | #288 | `hub-unpreparable-build-fails-uncounted` | `e5c890746358c60382c2bf13eac88cc620027404` |
 | #289 | `worker-disconnect-counter` | `8a70a78dd217448ec1c0eff6468a8d0e39bb7ea5` |
@@ -180,7 +187,7 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #292 | `replay-warnings-name-build` | `a7a97a1f82ef0963b461faf674567dc1797e7736` |
 | #293 | `worker-refuse-cancelled-run` | `187caae320a464fbcd756a344dc21869789850f0` |
 | #294 | `hub-prior-by-prefix-class` | `3077942307511a50b62659e2cc32654b2d7e9b36` |
-| #295 | `hub-cores-less-frozen-time` | `936f6c053197d31e4a3e4376ae081f1d16aa2d7f` |
+| #295 | `hub-cores-less-frozen-time` | `1c4f644d304508f579ddb060ffe09e970c4d93ca` |
 | #296 | `hub-name-drv-in-dispatch-lines` | `05c8e133470390188acf0a75893ef734e9573326` |
 | #297 | `hub-staging-served-line` | `164ceaba633f357a5c4fa436346e89c49c6931d3` |
 | #298 | `hub-log-declared-capacity` | `c43aed26778d9d9213a81082a8108fc6ced0c5c5` |
@@ -195,18 +202,18 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #307 | `worker-session-beat-bound` | `eebf9a97a08a95840f4d83f821877304c4b4f317` |
 | #308 | `worker-session-bound-cancel` | `b4472f0316c2bb8ab66b47b97d5d5201ac02a062` |
 | #309 | `worker-session-bound-send-stalled-peer` | `642db69d52eaa939bb181cf80a972ffa4dc31609` |
-| #310 | `hub-dispatch-line-use-and-where` | `78904fb6b905cbced14719e1e643b142b3386cab` |
+| #310 | `hub-dispatch-line-use-and-where` | `93c1d9db40f38d8929663a03ae37cb2c596b7a1b` |
 | #311 | `worker-frozen-build-pack-time` | `85a1a935421c7f62b24a21f83ed9642cc19d248f` |
 | #312 | `hub-windows-tokio-clock` | `62b2bf243020be5d0e7e1138e9ac6f7f3d690e18` |
-| #313 | `worker-agent-socket-whitespace` | `c1fb18702afdedbaf9a99d7c401c86bb8baed169` |
+| #313 | `worker-agent-socket-whitespace` | `7ebe8617e98438ab83d7165ad8b00213d1dfe9ed` |
 | #314 | `worker-profile-short-build` | `206fe01bedf0d7cb42258c7c58286d57a36e2a4f` |
 | #315 | `hub-sync-the-nix-conf-fragment-s` | `86eefc9988669ed2424db08a7bf860e673cdf613` |
 | #316 | `nix-run-the-package-s-tests-under` | `ed73b766a27ca1b6aac370a646c230bfa982ac2e` |
 | #317 | `hub-replay-the-build-record-a-tool` | `0c166e3645ba50c40899ee80e88f64a6eb93f6d3` |
-| #318 | `agent-answer-adopt-and-status-while-a` | `3c2630205a1b650e1b75696ae805e374ec2f6f2e` |
+| #318 | `agent-answer-adopt-and-status-while-a` | `74130435b6e6f59d23dead391cac1daa8bda4a08` |
 | #319 | `rt-eager-driver-hand-off-so-one` | `0e56f4c465956873e4c754394df52f950e321254` |
 | #320 | `hub-write-the-known-workers-as-machines` | `748673e0b4c36d1a61581e418a45a135febb0971` |
-| #321 | `hub-requeue-a-resumed-build-its-worker` | `b0e0d148a468b67c1e149026da7bca80fa31aa4a` |
+| #321 | `hub-requeue-a-resumed-build-its-worker` | `19b15422fd0df528ba3e48f7af0b8678129b02c0` |
 | #322 | `worker-keep-an-acked-result-while-a` | `ed27d520f93ca7d9ad8d273cee48f437752f9a31` |
 | #323 | `worker-serve-a-same-id-takeover-that` | `583385b9c05014df19bb3c1738b95ea6e9e16625` |
 | #324 | `hub-log-a-staging-s-frame-waits` | `780798d33200bae0cc73a65707ee94e9edaa1a55` |
@@ -218,12 +225,12 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #330 | `worker-bound-the-connect-to-a-build` | `751afed897a2cdd675b4600a171b558f3b4e7438` |
 | #331 | `e2e-run-the-spread-phase` | `443a7a78721369a5cbddbb7cb0bba5080b0c2fb3` |
 | #332 | `e2e-run-the-history-phase` | `a97e7b034c93cc77a1a487d9376afe40b1c09824` |
-| #333 | `hub-decline-a-lost-build-only-to` | `8a68f62c50494a1239f68728bc1ef6b5592eb387` |
+| #333 | `hub-decline-a-lost-build-only-to` | `bcad20afca34bc5d0d7a228e1bf57a866ca67ada` |
 | #334 | `hub-log-a-build-left-to-a` | `7cd26b91fcdb635586137c839e2c248c27d2c363` |
 | #335 | `proto-number-buildassignment-limits-15-and-16` | `50afc2efc42931f60a4894379cf9174069c86e6e` |
-| #336 | `worker-tell-a-full-or-taking-over` | `3159311b8933057f4fd2b8579f2e366961a6563e` |
+| #336 | `worker-tell-a-full-or-taking-over` | `c3918dae04ed58290da55a0a4e8df34827206a88` |
 | #337 | `worker-remove-an-acked-result-s-state` | `c825bfe4ba059cee44df43d26073837266e29cd6` |
-| #338 | `worker-units-write-the-agents-userdb-records` | `1325bcf8e251744e8b67574b21e4f6f9c5e4e921` |
+| #338 | `worker-units-write-the-agents-userdb-records` | `8d9d76535cec1604e0d4c9609893fd0609242101` |
 | #339 | `hub-serve-no-build-that-requires-recursive` | `202ef31c6a7c0264d90528fddf65ebe75072c03d` |
 | #340 | `worker-drop-recursive-nix` | `7c88459e0b424657ab6925d00cdd1f0bd7da0607` |
 | #341 | `proto-hub-retire-the-recursive-nix-extras` | `797c272e576cb0bb269e7bd652421f5d15437229` |
@@ -242,8 +249,8 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #354 | `worker-never-adopt-a-run-whose-kill` | `e7dfb67633504529b40c98a06fc4704b603f5ec5` |
 | #355 | `worker-fail-a-held-build-at-once` | `2f7e1a70c22fd966f209df430ab63bcc96a3d75c` |
 | #357 | `worker-test-that-a-killed-build-that` | `7ea11ca9144f6e54192568473abcf0c45b234352` |
-| #358 | `worker-a-build-leases-its-slot-and` | `c84a7733e87a51119171b4a51ea882aa8ba83272` |
-| #359 | `worker-say-what-a-build-waits-for` | `a4ebd3c1ee8d4c2233196f68bff508fdb391d0f4` |
+| #358 | `worker-a-build-leases-its-slot-and` | `b8c0902360ff58800dabc9d9394d4de8f7ffbaf3` |
+| #359 | `worker-say-what-a-build-waits-for` | `52e128ae4b3b7c444f0f6a22f10acfef6303abb6` |
 | #360 | `worker-report-a-build-while-it-is` | `f96527d5fbc62cefbb10963c6ac43900867be6af` |
 | #361 | `hub-a-staging-sends-a-need-s` | `e6448120c50e2eb93a03d7db9e9e167220d71c08` |
 | #362 | `hub-learn-nothing-of-what-follows-from` | `dd2edc529bef35f54c53696ad0acd52dc376f513` |
@@ -251,51 +258,51 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #364 | `worker-bound-start-by-the-build-s` | `cbab3ae7cc06583e0c79fe8451beeb2cc9186d00` |
 | #365 | `hub-give-up-a-build-with-no` | `9b6f9a669eadfb61ea6f2510fb8669ee09ca108d` |
 | #366 | `hub-decide-a-given-up-build-s` | `5becddcf80ccb2c725d0c7c37cc8840b969c23ae` |
-| #367 | `worker-tell-a-held-build-s-client` | `314c914459e161ab6b2e556eeff7fe416b2aba46` |
+| #367 | `worker-tell-a-held-build-s-client` | `af4cc4aee394ae013613e2bd92c6e9f48a680cce` |
 | #368 | `agent-tests-wait-for-the-held-work` | `200793888b38430ec7339537b89ce304d7c9c37f` |
 | #369 | `e2e-run-the-held-phase` | `9b4baa9988f04a5a945f326152eccc652cd2b854` |
 | #370 | `hub-worker-merge-269-s-placement-with` | `ee6dd3926799c0cdd50221d1e205cf545f984597` |
 | #371 | `hub-state-the-farm-s-meaning-as` | `168da376bb0141f6f204810a18a78bc5d954e843` |
 | #372 | `hub-number-each-dispatch-as-a-run` | `42b8a22bc3fdd3556ca53627cfb04d059e14c3b9` |
-| #373 | `hub-admit-a-build-by-memory-where` | `6e162e4379fefa82b5e055b1ba110960c93d7ab4` |
+| #373 | `hub-admit-a-build-by-memory-where` | `69d625a24257183662ca561acf8a09acbf2f62ab` |
 | #374 | `sandbox-proto-retry-a-signalled-socket-call` | `6fcc1f8dda1320af78974843fcb5700470e45257` |
-| #375 | `hub-take-a-build-of-an-unproven` | `e1602b51c59610d0c8b0cb8587204579a4628c8e` |
-| #376 | `hub-count-memory-in-where-a-build` | `a14d7d4943f815b47a0969f07d9dcfc4ca6eccd5` |
-| #377 | `worker-report-the-runs-it-holds-and` | `ea6324fa5d85475b6ad930d279009af590d6a380` |
+| #375 | `hub-take-a-build-of-an-unproven` | `32dd61bee90a41d8b4201f16b88eb6184978d16a` |
+| #376 | `hub-count-memory-in-where-a-build` | `c0953ec5aa62272d531151449d393e05f55f4f7e` |
+| #377 | `worker-report-the-runs-it-holds-and` | `18f955153d8e79b2ceafbab1d66ae23b01522df4` |
 | #378 | `hub-export-what-the-queue-s-order` | `75b981a6ada0ae0e850d2da2e9cbea285e9bd122` |
 | #379 | `hub-weigh-a-build-no-more-once` | `d090b5db0ccb334281171f4dac0960fa5e36216e` |
-| #380 | `attach-hub-decline-a-dynamic-derivation-producer` | `aa0bff59205c87ea5941c3bcac623d5f481c58c5` |
+| #380 | `attach-hub-decline-a-dynamic-derivation-producer` | `bd164907b0572a65499da834cd2bf1d93069c647` |
 | #381 | `attach-tell-the-hub-no-client-builds` | `653340a9b55bbe7ade6d3caf0bf1478194bec04e` |
-| #382 | `hub-give-up-a-clientless-build-only` | `841f5a111682de3afd91544a34af2c1d85129204` |
-| #383 | `hub-give-up-a-clientless-build-for` | `48a3cb31cdabdbfbf27e1d4c5602371bbe1b19c3` |
-| #384 | `merge-366-into-377-so-later-work` | `38d7a9e217b03a4d57fb164e21f34a21e5145bb0` |
+| #382 | `hub-give-up-a-clientless-build-only` | `dca7bb3c708342db09e6df183ba5b664c0cabeda` |
+| #383 | `hub-give-up-a-clientless-build-for` | `902f364741f3ace54ff1a61ac1dc8b70922905e0` |
+| #384 | `merge-366-into-377-so-later-work` | `b2053250d5fc9f9e488e4aa4950fef7c76d935a0` |
 | #385 | `hub-run-a-lost-key-alone-on` | `81acd7e1791aa463e3d5bc9f65ecef322b225619` |
 | #386 | `hub-keep-the-lost-keys-across-restarts` | `91f37f6faeffc9756bf4ab5c49c56024833337b0` |
 | #387 | `hub-send-a-fixed-output-build-only` | `b285d7f59d2405d75e0899770b978633743b02fe` |
 | #388 | `worker-refuse-a-build-with-network-it` | `d94551ed21c03db1d9824fff56d32cce2d41c65b` |
-| #389 | `hub-acknowledge-a-producer-s-relaystarted-only` | `25f82e425315f12def6e53c642becb8ab452f0b9` |
-| #390 | `hub-run-the-semantic-core-beside-the` | `1583680d8c588a71e9f4e55963e0b866685354a0` |
-| #391 | `hub-feed-the-shadow-each-decline-and` | `15dcf778d76272ad640d63af86ed6f237c66a4e7` |
-| #392 | `hub-never-run-a-producer-afresh-once` | `1fba865c51eb6b4c92c8b9254d8e9785e9cc81c6` |
-| #393 | `worker-hand-a-producer-s-listener-to` | `2c2e3ca2fa35252d44e7ebac0dab89dde81f6f59` |
-| #394 | `hub-requeue-a-producer-whose-listener-reached` | `4acacd964f7e875801388fc2fe62b2ac361ab32a` |
+| #389 | `hub-acknowledge-a-producer-s-relaystarted-only` | `b8ee6b1274cef496f7cd7b8f1fe4119354261bd4` |
+| #390 | `hub-run-the-semantic-core-beside-the` | `966702a06076ea9f9ab4a7b52b3c35e62e1f3ef3` |
+| #391 | `hub-feed-the-shadow-each-decline-and` | `2b4f4be717ffa9502c7afb1a7f52b8c4727fb3b7` |
+| #392 | `hub-never-run-a-producer-afresh-once` | `7c2f91bd8e188a5cb71bfc69d08283001b9d38ff` |
+| #393 | `worker-hand-a-producer-s-listener-to` | `c916cc95f3892649a29a10fd4f92de53f43c34cd` |
+| #394 | `hub-requeue-a-producer-whose-listener-reached` | `2426cbe75bc65a402ed5a649826c5c95ae239f97` |
 | #395 | `worker-want-a-spare-agent-with-agents` | `cb277e6c53baa9edaf484b141508ea0a0c6f4411` |
-| #396 | `hub-abort-a-run-in-the-shadow` | `d95d7da02daad6ff9ff4a00f1bdac897534f5252` |
-| #397 | `hub-feed-the-shadow-s-core-a` | `3bbb7eee1813b4dc99333648a54e1e0d4c620bb2` |
-| #398 | `attach-splice-a-producer-s-run-to` | `9c2964f16ce6e2a8767cf5b01b9d87e8a04a4188` |
-| #399 | `nix-let-the-worker-serve-producers-through` | `e9433cc844de7cf2909529a9010451f88e8c96ce` |
+| #396 | `hub-abort-a-run-in-the-shadow` | `9ff3d76e324b1d9f54ddab47df60ee0b8fd8d005` |
+| #397 | `hub-feed-the-shadow-s-core-a` | `e7fe66ce81fd35d5ce4da447b7fc6ec82a7a479d` |
+| #398 | `attach-splice-a-producer-s-run-to` | `3f0a452fa15bc1c38788dcfbe5783d65d92c5871` |
+| #399 | `nix-let-the-worker-serve-producers-through` | `9de81bd53113e06cf9e9db578f94e63c22ced442` |
 | #400 | `hub-leave-unserved-features-out-of-the` | `c2df3d46d1553403abc6e0bef105519e2e699536` |
-| #401 | `nix-refuse-a-handoff-socket-in-the` | `130c8d09eab88d534ab8d392984c129b0aec1c4e` |
-| #402 | `hub-the-shadow-counts-no-worker-as` | `87a488c70a07fd9a8a46d63ffb0a274ad0a49ac7` |
-| #404 | `hub-take-a-resultgone-before-the-result` | `3f14c1c812a276d1cf7e510a29a41a58e581a02f` |
-| #405 | `hub-capture-test-logs-only-in-a` | `d309f243d033290486ec9fc74d6140f01f918da4` |
-| #406 | `hub-log-each-counted-loss-of-a` | `24fb70495504be86ea19394acf629e9a80a7c078` |
+| #401 | `nix-refuse-a-handoff-socket-in-the` | `01805301b8e800b7b313627e95800662d39203f5` |
+| #402 | `hub-the-shadow-counts-no-worker-as` | `3cb29b0d2a75add6b5a31172c7d88e592b18114b` |
+| #404 | `hub-take-a-resultgone-before-the-result` | `7643b7a39eea878ab58ceca6638d1e5d5dbc8455` |
+| #405 | `hub-capture-test-logs-only-in-a` | `6c9d86370b1718fdc6a0737bcc79b88f0d249121` |
+| #406 | `hub-log-each-counted-loss-of-a` | `41af2ae7800e83d5da949be6218ea0752225d2bc` |
 | #407 | `hub-pass-a-build-over-again-only` | `1c149ac57b9b2204e43fb51c8d67f4e926c078b0` |
 | #408 | `worker-cap-build-memory-by-the-agents` | `7a504809e4d0c3bf1c55154fbd46383fce5b4dd5` |
 | #409 | `hub-name-a-build-not-started-and` | `82c69880ea96f28b0b6a8e73c53896c1fc7d4970` |
 | #414 | `nix-test-check-agent-1-s-state` | `119a8b67119645b0997bc0e063803680b3383699` |
 | #416 | `e2e-check-the-build-profile-in-the` | `830c9e466348bb951ce42b66620d39b454b9e38f` |
-| #417 | `hub-name-the-run-on-a-build` | `98145fddfdab3c470715794ff83d76ba3c1e2628` |
+| #417 | `hub-name-the-run-on-a-build` | `3a9fb0b037283fc06a6cb9dd57119aefa7bbe0c3` |
 | #419 | `hub-test-that-a-closed-session-releases` | `e737cad3e511afd9dbc3ca938319600fede99197` |
 | #420 | `hub-look-a-build-s-sources-up` | `dc5893855cccc0f91fcb1b9c4f75b8632dfadf63` |
 | #421 | `hub-expect-a-build-by-its-sources` | `10e348b376a0da9d2434688c94958122002e4fd4` |
@@ -305,12 +312,12 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #425 | `tribuchet-test-that-help-describes-the-program` | `a39c79a34b117c13e814ebb5250442a781642d48` |
 | #426 | `hub-test-that-a-held-key-is` | `38cb4077546864984491412a1bf711dc3955c465` |
 | #427 | `hub-keep-a-test-s-state-off` | `dc8c33ee714d659fa7c417daa04baf5439aa3d46` |
-| #428 | `hub-test-that-a-register-s-lost` | `62170588cab38c8886d385846a9b9745c36ed39d` |
-| #429 | `hub-refuse-a-build-record-sqlite-will` | `8f54d8195ae628a8dc97c2a5a98b46ef87d1ee42` |
+| #428 | `hub-test-that-a-register-s-lost` | `e763e21cb8dc6b56c65f5470940541fbdc60c4cf` |
+| #429 | `hub-refuse-a-build-record-sqlite-will` | `d13fda066272145c62bc12e1ecb66acd9be746d5` |
 | #430 | `worker-refuse-a-sandbox-spec-with-the` | `c891a226f3a95ea9ef9161a50a11754abd54a61e` |
 | #431 | `hub-print-the-replay-s-spread-under` | `cb33ab5cc9af917ae17eea9829f2f4e25a780197` |
-| #432 | `hub-take-a-client-s-share-by` | `d54b407bd14ec07a66f36bd7fc3d3d01a4f38aba` |
-| #433 | `hub-test-that-a-relayed-producer-resumed` | `9fefc7a2bde7cbb3aa36a0f56991f816f1085cb7` |
+| #432 | `hub-take-a-client-s-share-by` | `ee82888fbeb0b1b203bb665c09e763212e2ae654` |
+| #433 | `hub-test-that-a-relayed-producer-resumed` | `c54077ff6e81a5c767b19e9934547db3aaa0729f` |
 | #434 | `worker-test-how-an-agent-reads-an` | `12dfeafcd1d32404dcbb3836188ae9fb36cd9ad0` |
 | #435 | `worker-test-that-an-adopted-build-ends` | `ca8e0b3f8be974d181889e2025001d6f1444f741` |
 | #436 | `worker-test-a-wait-told-once-across` | `c0d75557425a8a0b2e74baa69cb8448c478ae616` |
@@ -318,12 +325,12 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #438 | `worker-network-only-in-a-network-of` | `364510cd74ef7266ef4c39ddd842d07234350edc` |
 | #439 | `hub-test-held-kept-and-chained-builds` | `c909b433d5ce98f7eee0948f264b9a9cbec4779b` |
 | #440 | `hub-fail-every-build-a-dropped-unservable` | `7dd5aa28a9ca9aaff1931f1a4153db52f6ed1b2c` |
-| #441 | `e2e-teach-each-pair-build-s-memory` | `73b488d22122fdbaec5e8ee55126d4f1334a8ca5` |
+| #441 | `e2e-teach-each-pair-build-s-memory` | `a1dd1aa32935cc8139fbdc86e438b9133318f587` |
 | #442 | `hub-mark-the-key-of-a-run` | `2e52f7839c948ea462f69766909482bcfacce70a` |
-| #443 | `hub-end-a-key-s-hold-when` | `816e2ddb14457f9af87148a19104f2841753a7ca` |
-| #445 | `hub-switch-a-client-s-answer-when` | `1efec862bfc84a3a2782cc219b1864812c0a441b` |
+| #443 | `hub-end-a-key-s-hold-when` | `f102c0e9e833b450032bda6adbab0d6f6be94997` |
+| #445 | `hub-switch-a-client-s-answer-when` | `1b828377b2bc92974d766f81797e8692ffb1eaf3` |
 
-The heads are those listed at 2026-12-09T08:37:57Z (269 open pull requests; the five under "Not merged" left out).
+The heads are those listed at 2026-12-09T17:24:12Z (269 open pull requests; the five under "Not merged" left out), with #443 at its head of 2026-12-09T17:41:02Z.
 
 ## Other heads
 
