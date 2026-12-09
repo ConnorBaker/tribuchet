@@ -248,7 +248,9 @@ async fn delivered(
     let names = ["out", "dev"];
     let told = paths(dir, ["", "told"][usize::from(version == 2)], &names);
     let host = host_outputs.map(|sub| paths(dir, sub, &names));
+    // Both exist, so an output left at the wrong one is found there.
     fs::create_dir_all(dir.join("host")).unwrap();
+    fs::create_dir_all(dir.join("told")).unwrap();
     let chunk = zstd_nar_of_file(dir, b"output");
     let stream = |n: &str| {
         let path = told[n].as_str().unwrap();
@@ -261,8 +263,9 @@ async fn delivered(
     let build = document(dir, version, &told, &host.unwrap_or_default());
     let code = run_async(build, socket, None).await.unwrap();
     assert_eq!(code, 0);
-    assert!(!dir.join("told").exists(), "written at a scratch path");
     let has = |sub: &str, n: &&str| fs::read(dir.join(sub).join(n)).is_ok_and(|b| b == b"output");
+    let scratch = names.iter().any(|n| has("told", n));
+    assert!(!scratch, "written at a scratch path");
     let other = ["host", ""][usize::from(at == "host")];
     assert!(
         !names.iter().any(|n| has(other, n)),
