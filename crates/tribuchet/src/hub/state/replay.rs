@@ -33,7 +33,7 @@ const TRUNCATED: &str =
 
 use super::{EventTx, MAX_REPLAY_BYTES, SUB_CHANNEL_SLACK};
 use crate::hub::semantics as sem;
-use crate::hub::shadow::Client;
+use crate::hub::shadow::{Bind, Client};
 use crate::proto::{AttachEvent, attach_event};
 
 /// Buffered event log of one in-flight build; late identical submissions
@@ -103,12 +103,25 @@ struct Sub {
     /// decline, and the events of its decline. It is sent the log before
     /// that, then those, and its stream ends.
     declined: Option<(usize, Arc<Vec<AttachEvent>>)>,
+    /// Whether it can once a run of the key reached it (Client::relayed).
+    relayed: bool,
+    /// What tells the core it no longer can.
+    bind: Bind,
 }
 
 impl Sub {
     /// Still listening, and not declined.
     fn waits(&self) -> bool {
         !self.tx.is_closed() && self.declined.is_none()
+    }
+
+    /// A run of the key reached it: its own Nix builds the key from now on
+    /// only as `relayed` says, and the core is told.
+    fn reached(&mut self) {
+        if self.can_local && !self.relayed {
+            self.can_local = false;
+            self.bind.bound();
+        }
     }
 }
 
@@ -353,7 +366,7 @@ impl Replay {
             }));
             let (next, joined) = (inner.start(), inner.base + inner.events.len());
             tokio::spawn(read(self.shared.clone(), tx.clone(), late));
-            inner.subs.push(Sub {
+            let sub = Sub {
                 tx,
                 next,
                 joined,
@@ -361,7 +374,10 @@ impl Replay {
                 owner,
                 client: client.id,
                 declined: None,
-            });
+                relayed: client.relayed,
+                bind: client.bind(),
+            };
+            inner.subs.push(self.reached_if_started(sub));
             return Some((rx, client));
         }
         // Enough capacity for the whole backlog plus live slack (and
@@ -391,7 +407,7 @@ impl Replay {
         } else {
             let next = inner.events.len();
             tokio::spawn(read(self.shared.clone(), tx.clone(), late));
-            inner.subs.push(Sub {
+            let sub = Sub {
                 tx,
                 next,
                 joined: next,
@@ -399,9 +415,40 @@ impl Replay {
                 owner,
                 client: client.id,
                 declined: None,
-            });
+                relayed: client.relayed,
+                bind: client.bind(),
+            };
+            inner.subs.push(self.reached_if_started(sub));
         }
         Some((rx, client))
+    }
+
+    /// `sub`, switched (Sub::reached) if it joins a build whose run
+    /// reached its client.
+    fn reached_if_started(&self, mut sub: Sub) -> Sub {
+        if self.relay.lock().unwrap().started {
+            sub.reached();
+        }
+        sub
+    }
+
+    /// Whether a run of the build reached its client, as `reached` decides
+    /// under the clients' lock: if so, each client's answer is switched to
+    /// what its Nix builds once so reached before the lock goes, so no
+    /// decision reads it in between.
+    pub(in crate::hub) async fn reached_when(&self, reached: impl FnOnce() -> bool) -> bool {
+        let mut inner = self.shared.inner.lock().await;
+        let reached = reached();
+        if reached {
+            inner.subs.iter_mut().for_each(Sub::reached);
+        }
+        reached
+    }
+
+    /// The clients' lock, held: no answer is decided or switched meanwhile.
+    #[cfg(test)]
+    pub(in crate::hub) fn hold_clients(&self) -> impl Sized + '_ {
+        self.shared.inner.try_lock().expect("the clients' lock is free")
     }
 
     /// Decide the build's answer now: each listening client whose own Nix

@@ -319,6 +319,8 @@ impl AttachSvc {
         // any build without network; a producer's only until its run
         // reached the client, as a resubmission says.
         let can_local = producer::can_local(&req, req.relay_started);
+        // What it is once a run reached it (Replay::reached_when).
+        let once_relayed = producer::can_local(&req, true);
         let reached = req.relay_started;
 
         let features = job_features(&req);
@@ -351,6 +353,7 @@ impl AttachSvc {
                 // this hub acknowledged its RelayStarted.
                 let sys = (req.system.as_str(), features.as_slice());
                 let client = || self.state.shadow.submit(&key, sys, can_local);
+                let client = || client().relayed(once_relayed);
                 if let Some((rx, client)) = replay.join(can_local, owner.clone(), client).await {
                     tracing::info!(key, client = client.id, "deduplicating build submission");
                     break (rx, client, replay);
@@ -381,6 +384,7 @@ impl AttachSvc {
             };
             let sys = (req.system.as_str(), features.as_slice());
             let client = || self.state.shadow.submit(&key, sys, can_local);
+            let client = || client().relayed(once_relayed);
             let joined = replay.join(can_local, owner.clone(), client).await;
             let (rx, client) = joined.expect("a build answered before it was listed");
             // Listed, the build is queued whatever becomes of this handler,
