@@ -152,40 +152,31 @@ mod tests {
     /// without `--exact`, or with two names.
     #[test]
     fn a_capture_refuses_a_process_that_may_run_other_tests() {
-        refused(&[PROBE], "1 failed");
-        refused(&["--exact", PROBE, WINDOW], "2 failed");
+        refused(&[PROBE], &[PROBE]);
+        refused(&["--exact", PROBE, WINDOW], &[PROBE, WINDOW]);
     }
-
-    /// The binary's other ignored tests, which do not capture: skipped,
-    /// so that the two above are the ones that run and fail.
-    const OTHERS: [&str; 4] = [
-        "--skip",
-        "hub::record::replay::replay",
-        "--skip",
-        "hub::tests::declarations_alone",
-    ];
 
     /// `--exact` with a skip runs every test not skipped.
     #[test]
     fn a_capture_refuses_exact_with_a_skip() {
-        let args = [&["--exact", "--skip", "foo"][..], &OTHERS[..]].concat();
-        refused(&args, "2 failed");
+        refused(&["--exact", "--skip", "foo"], &[PROBE, WINDOW]);
     }
 
     /// `--exact` with no name runs every test, here on four threads.
     #[test]
     fn a_capture_refuses_exact_on_four_threads() {
-        let args = [&["--exact", "--test-threads", "4"][..], &OTHERS[..]].concat();
-        refused(&args, "2 failed");
+        refused(&["--exact", "--test-threads", "4"], &[PROBE, WINDOW]);
     }
 
+    /// Each capturing test of `failed` fails, refused: by name, as the
+    /// binary's other ignored tests, which do not capture, run too.
     #[track_caller]
-    fn refused(args: &[&str], failed: &str) {
+    fn refused(args: &[&str], failed: &[&str]) {
         let text = ignored(args, None);
-        assert!(
-            text.contains(failed) && text.contains("runs one test"),
-            "{text}"
-        );
+        for name in failed {
+            assert!(text.contains(&format!("test {name} ... FAILED")), "{text}");
+        }
+        assert!(text.contains("runs one test"), "{text}");
     }
 
     /// Run the ignored test `name` alone in a process of its own, as
