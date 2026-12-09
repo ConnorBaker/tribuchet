@@ -1,11 +1,13 @@
 //! Tests of the replay: subscribers that stall, the cap, the streams'
 //! end, and who joins after the decision.
 
+use std::iter;
+
 use tokio::time::Instant;
 use tonic::Code;
 
 use super::*;
-use crate::proto::RelayReady;
+use crate::proto::{DECLINE_EXIT_CODE, OutputNar, RelayReady};
 
 type Rx = mpsc::Receiver<Result<AttachEvent, Status>>;
 
@@ -304,4 +306,121 @@ async fn a_rejoining_client_gets_no_relay_ready_of_a_replaced_run() {
     }
     let want = published[2..].to_vec();
     assert_eq!(told, want, "a rejoining client's backlog");
+}
+
+/// The output the decline tests' builds deliver.
+const OUT: &str = "/nix/store/o";
+
+/// A decline as the hub's: the output's restart, then exit 222.
+fn decline() -> Vec<attach_event::Event> {
+    let restart = attach_event::Event::OutputRestart(OUT.into());
+    vec![restart, attach_event::Event::ExitCode(DECLINE_EXIT_CODE)]
+}
+
+/// Every event `client` is sent until its stream ends.
+async fn events(client: &mut Rx) -> Vec<String> {
+    let mut seen = Vec::new();
+    while let Some(ev) = client.recv().await {
+        seen.push(format!("{:?}", ev.map(|e| e.event).map_err(|s| s.code())));
+    }
+    seen
+}
+
+/// A declined client is sent the log up to its decline, then the
+/// decline, and nothing after; a client whose Nix cannot build the key
+/// reads on.
+#[tokio::test(start_paused = true)]
+async fn a_declined_client_reads_the_log_to_its_decline_and_others_read_on() {
+    let test = async {
+        let replay = Arc::new(Replay::default());
+        let mut local = replay.subscribe_as(true).await;
+        let mut remote = replay.subscribe_as(false).await;
+        let chunk = attach_event::Event::Output(OutputNar {
+            store_path: OUT.into(),
+            zstd_nar_chunk: vec![1],
+            eof: false,
+        });
+        replay.publish(chunk.clone()).await;
+        for client in [&mut local, &mut remote] {
+            let got = client.recv().await.unwrap().unwrap().event;
+            assert_eq!(got, Some(chunk.clone()));
+        }
+        // Published, and not yet read by either.
+        let before = attach_event::Event::Log(b"before".to_vec());
+        replay.publish(before.clone()).await;
+        let answer = replay.decide(decline(), true, false, |_, _| {}).await;
+        assert_eq!(answer, (1, 1), "declined, waiting");
+        let after = attach_event::Event::Log(b"after".to_vec());
+        replay.publish(after.clone()).await;
+        replay.finish().await;
+        let want: Vec<_> = (iter::once(before.clone()).chain(decline()))
+            .map(|e| format!("{:?}", Ok::<_, Code>(Some(e))))
+            .collect();
+        assert_eq!(events(&mut local).await, want, "the declined client");
+        for ev in [before, after] {
+            assert_eq!(remote.recv().await.unwrap().unwrap().event, Some(ev));
+        }
+    };
+    bounded(test).await;
+}
+
+/// A log capped at 64 KiB, its canLocal client stalled with a full
+/// channel and declined while a client that cannot build it waits on.
+async fn declined_stalled() -> (Arc<Replay>, Rx, Rx) {
+    let replay = Replay::default();
+    replay.shared.inner.try_lock().unwrap().cap = Some(64 * 1024);
+    let replay = Arc::new(replay);
+    let local = replay.subscribe_as(true).await;
+    let remote = replay.subscribe_as(false).await;
+    for k in 0..SUB_CHANNEL_SLACK + 10 {
+        let line = format!("{k}\n").into_bytes();
+        replay.publish(attach_event::Event::Log(line)).await;
+    }
+    tokio::task::yield_now().await;
+    let answer = replay.decide(decline(), true, false, |_, _| {}).await;
+    assert_eq!(answer, (1, 1), "declined, waiting");
+    (replay, local, remote)
+}
+
+/// A declined client so far behind that the log forgot where it was
+/// still gets the decline, not the build's later events.
+#[tokio::test(start_paused = true)]
+async fn a_declined_client_the_log_forgot_is_still_declined() {
+    let test = async {
+        let (replay, mut local, _remote) = declined_stalled().await;
+        for k in 0..4000 {
+            let to = format!("w{k}");
+            replay.publish(attach_event::Event::Dispatched(to)).await;
+        }
+        replay.finish().await;
+        let mut seen = events(&mut local).await;
+        let last = seen.split_off(seen.len().saturating_sub(2));
+        let restart = r#"Ok(Some(OutputRestart("/nix/store/o")))"#;
+        assert_eq!(last, [restart, "Ok(Some(ExitCode(222)))"]);
+    };
+    bounded(test).await;
+}
+
+/// A declined client whose log before its decline was trimmed is sent
+/// nothing published after it, not even the build's verdict.
+#[tokio::test(start_paused = true)]
+async fn a_declined_client_is_sent_nothing_after_its_decline() {
+    let test = async {
+        let (replay, mut local, _remote) = declined_stalled().await;
+        replay
+            .publish(attach_event::Event::Error("boom".into()))
+            .await;
+        for k in 0..2000 {
+            let line = format!("after {k} {}\n", "x".repeat(64)).into_bytes();
+            replay.publish(attach_event::Event::Log(line)).await;
+        }
+        replay.finish().await;
+        let seen = events(&mut local).await;
+        assert_eq!(
+            seen.last().map(String::as_str),
+            Some("Ok(Some(ExitCode(222)))")
+        );
+        assert!(!seen.iter().any(|e| e.contains("boom")), "{seen:?}");
+    };
+    bounded(test).await;
 }
