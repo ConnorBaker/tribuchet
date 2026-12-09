@@ -437,7 +437,14 @@ builds' cores and memory and of workers' speeds is its fold, taken at
 start. Where the worker's CPU arbiter sampled a build, the result's
 profile (`BuildProfile`) is a row of the table `profile`, by the
 result row's `id`, committed with it: the hub stores it and reads it
-for nothing. It is not a source of truth for scheduling: a hub whose record
+for nothing. A build's sources, the content-addressed inputs it
+consumes (Build flow, step 2), have runs of their own within its name:
+each run of a build with sources teaches them, as it teaches its name.
+Where one of their runs succeeded with running time, the build is
+taken to use their cores, running time and largest peak; else as
+without them, with no less memory than their largest peak, since a run
+that failed or was killed bounds what its build needs from below. The
+record is not a source of truth for scheduling: a hub whose record
 is unreadable or of another schema starts from nothing learned, as a
 hub without one, and does not write that file; one whose record
 another hub writes folds what it reads and records nothing. One
