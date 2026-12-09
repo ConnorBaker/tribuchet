@@ -688,6 +688,17 @@ it runs on a worker.
   runs.
 * An output delivery fails its build when the hub's chunk cache cannot
   store or read back a chunk of it.
+* A producer's run killed because no attach fetched its listener in
+  time (its handoff expired) is recorded as its worker reports it: a
+  `result` row with exit code 1 and its usage, like a builder's failure.
+  Placement history takes it as it takes any failed run
+  (`hub/placement/used.rs`): it teaches no running time, and a peak it
+  reports bounds its key's memory from below. The loss is charged to
+  transport and marks no key lost; but the record alone cannot tell it
+  from a failure. The hub's journal can: an expired run's `build usage`
+  line is followed by `build lost in transport` for the same id, a
+  builder's failure by none. To be marked in the record if a
+  failure-rate count over producers needs it, once they are deployed.
 * An abandoned queued job is dropped when a worker would have picked
   it up, not immediately.
 * A build's timeout and max-silent-time count the time it runs: the
