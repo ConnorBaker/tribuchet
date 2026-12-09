@@ -30,6 +30,7 @@ mod frozen;
 mod harness;
 mod held;
 mod history;
+mod kept;
 mod limits;
 mod oom;
 mod pairs;
@@ -441,6 +442,9 @@ fn lifecycle() {
     assert_journal(Node::Hub, "reloadbuild", "log-after-reload");
     // The new instance logs its configuration: the max-jobs bump survived.
     assert_journal(Node::Worker, "tribuchet-worker", "max_jobs: 3");
+
+    // --- a build held from before a hub restart runs to completion ------
+    kept::a_held_build_runs_to_completion();
 
     // --- killing the client cancels the build once another build waits ----
     succeed(

@@ -17,6 +17,8 @@ use crate::proto::{
     RequestJob, SystemCaps, WorkerMessage, attach_event, hub_message, worker_message,
 };
 
+mod kept;
+
 type Client = mpsc::Receiver<Result<AttachEvent, Status>>;
 
 /// A worker session: what it sends the hub, what the hub sent it.
