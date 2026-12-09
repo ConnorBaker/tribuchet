@@ -884,6 +884,33 @@ objects and submits its outputs while it runs.
   random bytes, which the hub sends the worker in the assignment and
   the build's attach in RelayReady once the run starts (`fresh`) or
   resumes. RelayStarted, which attach sends before the run's first byte
-  reaches the client, names such a token. The hub acknowledges it only with a token of the run current
-  now (its fresh start's or a resume's), so one naming a run gone is
-  not acknowledged: a run whose build is requeued is current no more.
+  reaches the client, names such a token. The hub acknowledges it only
+  with a token of the run current now (its fresh start's or a
+  resume's), so one naming a run gone is not acknowledged: a run whose
+  build is requeued is current no more.
+* No fresh run once relayed: once the hub acknowledged a run's
+  RelayStarted, a loss of the run is
+  never followed by a fresh run; a resume, the same run, goes on. A
+  client whose build.json says `canBuildLocally` is declined (222),
+  and its Nix rebuilds the
+  producer in a fresh builder; every other client, one whose Nix does
+  not say included, fails, told why, as does every client of a
+  fixed-output producer. This is Tribuchet's rule, not Nix's. The
+  acknowledgement and every loss take one lock (the relay's): an
+  acknowledgement first, and the loss settles the build so; a loss
+  first (or a requeue), and the lost run's tokens are acknowledged no
+  more. The loss is decided at three points: a loss of a started run
+  its worker says is gone, a fresh take of the build, and a worker
+  staging afresh a build handed it by key. A loss before the first
+  byte follows the loss policy. A resubmission after a hub restart may
+  carry `relay_started` (attach sets it once acknowledged), which only a
+  producer's request may carry and which is not in the dedupe key; the
+  hub applies it before any take can see the build. Whether a fresh
+  run before the first byte is worth RelayStarted (its
+  acknowledgements and token lists), rather than
+  declining every producer whose started run is lost, is unmeasured.
+  Measure it once producers run, on the hub's record (producers
+  dispatched afresh after a loss, of all producers):
+  `SELECT count(*), sum(n > 1) FROM (SELECT build, count(*) AS n FROM
+  dispatch WHERE resumed = 0 AND ',' || features || ',' LIKE
+  '%,builder-rpc-v0,%' GROUP BY build);`
