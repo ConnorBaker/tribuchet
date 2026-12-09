@@ -221,7 +221,7 @@ impl WorkerCtx {
                 }
                 // No result goes to the new session before it asks.
                 e.adoption = ADOPTIONS.fetch_add(1, Ordering::Relaxed);
-                (e.resuming, e.delivered) = (true, false);
+                (e.delivery.resuming, e.delivery.delivered) = (true, false);
                 e.build_id.clone_from(&a.build_id);
                 e.out_tx = Some(out_tx.clone());
                 e.awaited = true;

@@ -20,7 +20,8 @@ use super::build::{ActiveBuild, Negotiation, StagingStatus, Wake, validate_assig
 use super::caps::{build_memory, cores, system_caps};
 use super::lease::Lease;
 use super::resume::{
-    ResumableBuild, ack_delivery, execute_to_finished, record_finished, serve_chunks, try_deliver,
+    DeliveryState, ResumableBuild, ack_delivery, execute_to_finished, record_finished, serve_chunks,
+    try_deliver,
 };
 use super::{CANCELLED, WorkerCtx, hostname, loadavg1, msg};
 use crate::chunkio;
@@ -485,10 +486,8 @@ fn launch_build(
             finished: None,
             adopting: false,
             adopt_call: None,
-            delivering: false,
+            delivery: DeliveryState::default(),
             adoption: 0,
-            delivered: false,
-            resuming: false,
             dir: build.dir.clone(),
             // execute() streams the log live itself
             log_tail: None,

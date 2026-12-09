@@ -96,7 +96,7 @@ fn begin_delivery(ctx: &Arc<WorkerCtx>) -> thread::JoinHandle<()> {
     let (deliverer, n) = (ctx.clone(), latest(ctx));
     let delivery = thread::spawn(move || ask(&deliverer, n));
     let begun = Instant::now();
-    while !ctx.resumable.lock().unwrap()[KEY].delivering {
+    while !ctx.resumable.lock().unwrap()[KEY].delivery.delivering {
         assert!(
             begun.elapsed() < Duration::from_mins(1),
             "no delivery began"
@@ -278,7 +278,7 @@ fn the_round_for_the_asking_assignment_keeps_the_claim() {
         assert!(freed.elapsed() < Duration::from_mins(1), "no round began");
         thread::yield_now();
     }
-    let claimed = ctx.resumable.lock().unwrap()[KEY].delivering;
+    let claimed = ctx.resumable.lock().unwrap()[KEY].delivery.delivering;
     let second = release(&mut second_rx, delivery);
     first.extend(sent(&mut first_rx));
     assert!(claimed, "the round gave up the delivery's claim");
@@ -304,7 +304,7 @@ fn a_delivery_leaves_a_new_runs_entry_alone() {
     adopt(&ctx, "second", &second_tx);
     let later = begin_delivery(&ctx);
     release(&mut first_rx, earlier);
-    let marked = ctx.resumable.lock().unwrap()[KEY].delivering;
+    let marked = ctx.resumable.lock().unwrap()[KEY].delivery.delivering;
     release(&mut second_rx, later);
     assert!(marked, "the delivery before unmarked the new run's");
 }

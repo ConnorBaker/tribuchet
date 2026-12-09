@@ -66,7 +66,7 @@ fn expired(e: &ResumableBuild) -> Option<&PathBuf> {
     let since = e
         .released
         .map_or(fin.finished_at, |r| r.max(fin.finished_at));
-    let idle = !e.delivering && !e.awaited && Arc::strong_count(fin) == 1;
+    let idle = !e.delivery.delivering && !e.awaited && Arc::strong_count(fin) == 1;
     (idle && since.elapsed() > TTL).then_some(&fin.dir)
 }
 
@@ -110,6 +110,19 @@ fn unrecord(dir: &Path) -> bool {
     gone.map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |()| true)
 }
 
+/// Where the delivery of a build's result stands (ResumableBuild::delivery).
+#[derive(Default)]
+pub(in crate::worker) struct DeliveryState {
+    /// A delivery is in flight; a concurrent re-assignment must not
+    /// start a second one.
+    pub(in crate::worker) delivering: bool,
+    /// Its result was delivered to its latest adoption (or registration).
+    pub(in crate::worker) delivered: bool,
+    /// Its latest adoption's assignment has not asked yet (after
+    /// Resumed): nothing is delivered to it until then (try_deliver).
+    pub(in crate::worker) resuming: bool,
+}
+
 /// A build past staging: running, or finished with its result not yet
 /// delivered to any hub. Keyed by the assignment's dedupe_key, which
 /// survives hub restarts (build ids do not).
@@ -135,17 +148,11 @@ pub(in crate::worker) struct ResumableBuild {
     /// it waits on, which a cancel takes and shuts down to wake it.
     pub(in crate::worker) adopting: bool,
     pub(in crate::worker) adopt_call: Option<UnixStream>,
-    /// A delivery is in flight; a concurrent re-assignment must not
-    /// start a second one.
-    pub(in crate::worker) delivering: bool,
+    /// Where the delivery of its result stands.
+    pub(in crate::worker) delivery: DeliveryState,
     /// The number of its latest adoption by an assignment, unique in the
     /// worker (adopt_assignment); 0 for the one it was registered under.
     pub(in crate::worker) adoption: u64,
-    /// Its result was delivered to its latest adoption (or registration).
-    pub(in crate::worker) delivered: bool,
-    /// Its latest adoption's assignment has not asked yet (after
-    /// Resumed): nothing is delivered to it until then (try_deliver).
-    pub(in crate::worker) resuming: bool,
     /// Build dir holding build.log, for log replay on resume.
     pub(in crate::worker) dir: PathBuf,
     /// Replays the log to the resumed session; joined before the
@@ -207,10 +214,8 @@ impl ResumableBuild {
                 finished,
                 adopting: false,
                 adopt_call: None,
-                delivering: false,
+                delivery: DeliveryState::default(),
                 adoption: 0,
-                delivered: false,
-                resuming: false,
                 dir,
                 log_tail: None,
                 cancelled: false,

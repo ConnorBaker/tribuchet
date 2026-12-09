@@ -36,7 +36,7 @@ pub(in crate::worker) fn ack_delivery(ctx: &Arc<WorkerCtx>, key: &str, build_id:
                 {
                     tracing::warn!(id = build_id, "keeping {}: {err}", state.display());
                     None
-                } else if e.delivering || e.finished.as_ref().map(Arc::strong_count) != Some(1) {
+                } else if e.delivery.delivering || e.finished.as_ref().map(Arc::strong_count) != Some(1) {
                     // A delivery or a chunk request reading the result
                     // keeps it: the reaper ends it once nothing does.
                     None
@@ -74,11 +74,11 @@ type Claim = (
 /// adoption's assignment asked and was delivered none.
 fn claim(e: &mut ResumableBuild) -> Option<Claim> {
     let out_tx = e.out_tx.clone()?;
-    if e.resuming || e.delivered {
+    if e.delivery.resuming || e.delivery.delivered {
         return None;
     }
-    e.delivering = true;
-    e.delivered = true;
+    e.delivery.delivering = true;
+    e.delivery.delivered = true;
     Some(((e.build_id.clone(), e.run), out_tx, e.log_tail.take()))
 }
 
@@ -94,9 +94,9 @@ pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str, asked: Opt
         let mut map = ctx.resumable.lock().unwrap();
         let Some(e) = map.get_mut(key) else { return };
         if asked == Some(e.adoption) {
-            e.resuming = false;
+            e.delivery.resuming = false;
         }
-        if e.delivering {
+        if e.delivery.delivering {
             return;
         }
         let Some(fin) = e.finished.clone() else {
@@ -130,7 +130,7 @@ pub(in crate::worker) fn try_deliver(ctx: &Arc<WorkerCtx>, key: &str, asked: Opt
             .filter(|e| (e.finished.as_ref()).is_some_and(|f| Arc::ptr_eq(f, &fin)));
         next = ours.and_then(|e| {
             let next = claim(e);
-            e.delivering = next.is_some();
+            e.delivery.delivering = next.is_some();
             next
         });
     }

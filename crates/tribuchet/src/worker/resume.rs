@@ -47,7 +47,7 @@ use delivery::drop_held;
 use held::wait_for_agent;
 
 pub(super) use delivery::{
-    FinishedBuild, OutChunk, PackedOutput, ResumableBuild, Usage, ack_delivery,
+    DeliveryState, FinishedBuild, OutChunk, PackedOutput, ResumableBuild, Usage, ack_delivery,
     execute_to_finished, persist_finished, record_finished, serve_chunks, spawn_resumable_reaper,
     try_deliver,
 };

@@ -100,7 +100,7 @@ fn an_ack_while_the_result_is_read_keeps_it() {
         let held = |ctx: &WorkerCtx| ctx.resumable.lock().unwrap().contains_key("k");
         let delivering = |on| {
             let mut map = ctx.resumable.lock().unwrap();
-            map.get_mut("k").unwrap().delivering = on;
+            map.get_mut("k").unwrap().delivery.delivering = on;
         };
 
         delivering(true);
@@ -195,7 +195,7 @@ fn an_ack_while_the_result_is_read_removes_its_state_json() {
         let dir = finished(&ctx, 32);
         record(&dir);
         if let Some(e) = ctx.resumable.lock().unwrap().get_mut("k") {
-            e.delivering = true;
+            e.delivery.delivering = true;
         }
 
         ack_delivery(&ctx, "k", "");

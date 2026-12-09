@@ -118,7 +118,7 @@ fn await_delivery(ctx: &Arc<WorkerCtx>) {
     let delivered = || {
         let map = ctx.resumable.lock().unwrap();
         let fin = map["k"].finished.as_ref().unwrap();
-        !map["k"].delivering && Arc::strong_count(fin) == 1
+        !map["k"].delivery.delivering && Arc::strong_count(fin) == 1
     };
     while !delivered() {
         assert!(began.elapsed() < Duration::from_mins(1), "no delivery");
