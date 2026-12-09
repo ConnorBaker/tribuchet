@@ -252,7 +252,9 @@ fn record_dispatch(
     };
     let share = share(&state.rooms, owners);
     log_dispatch(job, worker, &dispatched, &state.used, share);
-    state.record.dispatch(&job.req, &Of::new(job), worker, &dispatched);
+    state
+        .record
+        .dispatch(&job.req, &Of::new(job), worker, &dispatched);
 }
 
 /// A worker session: its Control, and its Session.
@@ -337,7 +339,14 @@ pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: H
         // Read before this build is routed: its own hold is not in it.
         let owners = job.replay.owners().await;
         let worker = (worker_id, register.worker_name.as_str());
-        record_dispatch(&state, &job, worker, (resumed, admitted), &owners, &expected);
+        record_dispatch(
+            &state,
+            &job,
+            worker,
+            (resumed, admitted),
+            &owners,
+            &expected,
+        );
         // Tell the attach client where its build runs.
         let told = attach_event::Event::Dispatched(register.worker_name.clone());
         let told = job.replay.publish(told);

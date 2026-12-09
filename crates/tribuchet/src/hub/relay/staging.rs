@@ -494,7 +494,9 @@ async fn query_path_info_chunk(state: &HubState, job: &Job, paths: &[String]) ->
             // Its slot is free during the backoff.
             drop(guard);
             let what = format!("querying path info for {p}: {why}");
-            wait.failed(failure, began, p, &what).await.map_err(|e| *e)?;
+            wait.failed(failure, began, p, &what)
+                .await
+                .map_err(|e| *e)?;
             continue 'attempt;
         }
         return Ok(out);

@@ -183,7 +183,16 @@ async fn run(state: &Arc<HubState>, job: Job, said: Vec<worker_message::Msg>) {
     let sess = Arc::new(WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0)));
     let worker = (u64::MAX, "w1".to_owned(), false);
     let adm = Arc::default();
-    supervise_job(state.clone(), job, router, out_tx, in_rx, (sess, adm), worker).await;
+    supervise_job(
+        state.clone(),
+        job,
+        router,
+        out_tx,
+        in_rx,
+        (sess, adm),
+        worker,
+    )
+    .await;
 }
 
 fn started() -> worker_message::Msg {

@@ -222,7 +222,16 @@ async fn dispatch(
     let worker = (w.id, w.caps.name.clone(), false);
     drop(w);
     let adm = Arc::default();
-    supervise_job(state.clone(), job, router, out_tx, in_rx, (sess, adm), worker).await;
+    supervise_job(
+        state.clone(),
+        job,
+        router,
+        out_tx,
+        in_rx,
+        (sess, adm),
+        worker,
+    )
+    .await;
     let mut sent = Vec::new();
     while let Ok(Ok(m)) = out_rx.try_recv() {
         sent.extend(m.msg);
