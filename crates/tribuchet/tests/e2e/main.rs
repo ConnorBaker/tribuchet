@@ -25,6 +25,7 @@ mod arbiter;
 mod canlocal;
 mod client;
 mod daemon;
+mod dyndrv;
 mod fod;
 mod frozen;
 mod harness;

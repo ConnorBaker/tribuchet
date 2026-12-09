@@ -7,6 +7,12 @@
     url = "github:numtide/treefmt-nix";
     inputs.nixpkgs.follows = "nixpkgs";
   };
+  # Only the dyndrv VM phase's Nix: the farm's fork at its integration
+  # branch (f6dd2170be), which carries builder-rpc-v0 for external
+  # builders, the 222 decline, canBuildLocally, and build.json version 2
+  # (hostOutputs) with drvPath; nix/patches do not apply to nixVersions.git.
+  inputs.nix-dyndrv.url = "github:ConnorBaker/nix/f6dd2170bef77d489dbe921d72561699d3ca4acc";
+  inputs.nix-dyndrv.inputs.nixpkgs.follows = "nixpkgs";
   # only used to evaluate the darwin module in checks
   inputs.nix-darwin = {
     url = "github:nix-darwin/nix-darwin";
@@ -20,6 +26,7 @@
       crane,
       nix-darwin,
       treefmt-nix,
+      ...
     }:
     let
       systems = [
@@ -132,6 +139,11 @@
           nixos-test-pairs = vmTest ./nix/test.nix { phase = "pairs"; };
           nixos-test-history = vmTest ./nix/test.nix { phase = "history"; };
           nixos-test-daemon = vmTest ./nix/test.nix { phase = "daemon"; };
+          # nix/test.nix's dyndrv phase, on the farm's Nix (nix-dyndrv)
+          nixos-test-dyndrv = vmTest ./nix/test.nix {
+            phase = "dyndrv";
+            nixDyndrv = inputs.nix-dyndrv.packages.x86_64-linux.nix;
+          };
           nixos-test-container = vmTest ./nix/container-test.nix {
             workerImage = self.packages.x86_64-linux.worker-image;
             seccompProfile = self.packages.x86_64-linux.seccomp-profile;
