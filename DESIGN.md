@@ -880,3 +880,10 @@ objects and submits its outputs while it runs.
   build any build declaring a content hash (OQ1). At such a loss another
   producer's client whose Nix said it can build it is declined, and
   that Nix rebuilds it (DD8a).
+* RelayStarted: each dispatch of a producer gets a handoff token, 16
+  random bytes, which the hub sends the worker in the assignment and
+  the build's attach in RelayReady once the run starts (`fresh`) or
+  resumes. RelayStarted, which attach sends before the run's first byte
+  reaches the client, names such a token. The hub acknowledges it only with a token of the run current
+  now (its fresh start's or a resume's), so one naming a run gone is
+  not acknowledged: a run whose build is requeued is current no more.
