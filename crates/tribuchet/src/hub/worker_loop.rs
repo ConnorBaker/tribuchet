@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::TcpConnectInfo;
 use tonic::{Request, Response, Status, Streaming};
@@ -339,14 +340,8 @@ pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: H
         // Read before this build is routed: its own hold is not in it.
         let owners = job.replay.owners().await;
         let worker = (worker_id, register.worker_name.as_str());
-        record_dispatch(
-            &state,
-            &job,
-            worker,
-            (resumed, admitted),
-            &owners,
-            &expected,
-        );
+        let how = (resumed, admitted);
+        record_dispatch(&state, &job, worker, how, &owners, &expected);
         // Tell the attach client where its build runs.
         let told = attach_event::Event::Dispatched(register.worker_name.clone());
         let told = job.replay.publish(told);
@@ -368,18 +363,38 @@ pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: H
             (sess.clone(), admission.clone()),
             (worker_id, register.worker_name.clone(), resumed),
         );
-        tokio::spawn(async move {
-            supervise.await;
-            drop(resident);
-        });
+        spawn_supervised(supervise, resident);
     }
-    // Builds in flight fail through their closed router channels when
-    // they read them, or while their assignment waits to be sent.
+    let worker = register.worker_name.as_str();
+    disconnect(&state, (&route, &bulk), &router, caps_guard, worker).await;
+}
+
+/// Run a build's supervision, keeping `resident` until it ends.
+fn spawn_supervised<R: Send + 'static>(
+    supervise: impl Future<Output = ()> + Send + 'static,
+    resident: R,
+) {
+    tokio::spawn(async move {
+        supervise.await;
+        drop(resident);
+    });
+}
+
+/// A worker session's end. Builds in flight fail through their closed
+/// router channels when they read them, or while their assignment waits
+/// to be sent.
+async fn disconnect<A, B>(
+    state: &Arc<HubState>,
+    (route, bulk): (&JoinHandle<A>, &JoinHandle<B>),
+    router: &Router,
+    caps_guard: CapsGuard,
+    worker: &str,
+) {
     route.abort();
     bulk.abort();
     router.close_all();
     drop(caps_guard);
     state.fail_unservable().await;
     Metrics::inc(&state.metrics.disconnected);
-    tracing::info!(worker = register.worker_name, "worker disconnected");
+    tracing::info!(worker, "worker disconnected");
 }
