@@ -547,8 +547,10 @@ fn answer_need(
 ) {
     let run = held.as_ref().and_then(|h| h.2);
     if let Some((key, fin, _)) = held {
-        let res = parse_hashes(hashes)
-            .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), bulk));
+        let res = match parse_hashes(hashes) {
+            Ok(needed) => send_chunks(&fin, &build_id, needed.into_iter().collect(), bulk),
+            Err(e) => Err(e),
+        };
         match res {
             // A closed session: the result stays for the next.
             Ok(()) | Err(Error::Send(_)) => return,
