@@ -12,7 +12,7 @@ use crate::hub::CapsGuard;
 use crate::hub::known::Known;
 use crate::hub::serve::local_services;
 use crate::hub::state::{Job, Replay, WorkerCaps};
-use crate::proto::{AttachEvent, BuildRequest, attach_event};
+use crate::proto::{AttachEvent, BuildRequest, Register, attach_event};
 
 /// A hub past its startup grace, which awaits a departed worker 30 s,
 /// rendering a nix.conf fragment, its known workers kept under `dir`.
@@ -125,4 +125,21 @@ async fn a_decommissioned_worker_is_unlisted_forgotten_and_not_awaited() {
         })) => assert!(e.contains("no connected worker"), "{e}"),
         other => panic!("expected an error event, got {other:?}"),
     }
+}
+
+/// The shadow's core is told of a decommission: it no longer counts the
+/// retired worker among the known workers.
+#[tokio::test]
+async fn a_decommission_reaches_the_shadow() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = hub(dir.path());
+    drop(register(&state, "w"));
+    let worker_name = "w".to_owned();
+    state.shadow.register(&Register {
+        worker_name,
+        ..Register::default()
+    });
+    assert!(state.shadow.knows("w"), "the core never knew w");
+    assert_eq!(retire(&state, "w").await, Ok(()));
+    assert!(!state.shadow.knows("w"), "the core still knows w");
 }
