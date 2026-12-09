@@ -47,8 +47,10 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    topTmpDir, tmpDirInSandbox, and under version 2 hostOutputs) and
    submits a build request to the hub over a unix socket, followed, where
    an output lands elsewhere than its scratch path, by the places the
-   outputs land, and by a zstd tar of its own `topTmpDir`: structured
-   attrs / `passAsFile` place files there that env refers to via
+   outputs land (never for a producer, which returns no outputs and
+   claims no place, whatever its build.json's version), and by a zstd
+   tar of its own `topTmpDir`: structured attrs / `passAsFile` place
+   files there that env refers to via
    `tmpDirInSandbox` (`/build/.attrs.json` etc.). The hub only buffers
    and forwards that archive. It never reads client directories off
    disk.
@@ -56,8 +58,8 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    basenames restricted to Nix's name charset, absolute builder,
    `tmpDirInSandbox` pinned to `/build`, no duplicate or input-aliasing
    outputs, tmp dir archive size capped; the places the outputs land, if
-   sent, named for exactly the request's outputs, and never sent for a
-   producer) and dedupes by a hash of the request but its client's
+   sent, named for exactly the request's outputs, and refused on a
+   producer's request) and dedupes by a hash of the request but its client's
    limits, the tmp dir and those places. Nix derives the scratch outputs
    and the places deterministically from the derivation, so submissions
    of the same derivation hash identically: a matching submission
