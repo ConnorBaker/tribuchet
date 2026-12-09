@@ -3,16 +3,6 @@ use super::*;
 #[path = "tests/unserved.rs"]
 mod unserved;
 
-impl HubState {
-    pub(in crate::hub) fn for_test(worker_grace: Duration) -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = ChunkCache::open(dir.path().to_path_buf(), 1 << 20).unwrap();
-        let mut state = Self::new(worker_grace, None, Arc::new(cache));
-        state.scratch = Some(dir);
-        state
-    }
-}
-
 pub(super) fn queued(system: &str, replay: Arc<Replay>) -> Job {
     Job {
         id: "j1".into(),
