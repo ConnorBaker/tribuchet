@@ -100,13 +100,7 @@ async fn a_client_after_the_decision_starts_a_build_of_its_own() {
     let late = tokio::time::timeout(Duration::from_secs(10), late).await;
     assert!(late.expect("no build of its own").is_ok(), "refused");
     // Its build is pushed by its own task (submit.rs admit_from).
-    let pushed = async {
-        while state.queue.lock().await.is_empty() {
-            tokio::task::yield_now().await;
-        }
-    };
-    let pushed = tokio::time::timeout(Duration::from_secs(10), pushed).await;
-    assert!(pushed.is_ok(), "no build of its own");
+    submit::pushed_past(&state, 0).await;
     assert_eq!(state.queue.lock().await.len(), 1, "no build of its own");
 }
 

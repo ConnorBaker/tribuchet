@@ -182,13 +182,7 @@ async fn each_client_of_a_build_says_whether_its_nix_builds_it() {
         clients.push(admitted.await.expect("joined no build").unwrap());
     }
     // The first client's build is pushed by its own task (admit_from).
-    let pushed = async {
-        while svc.state.queue.lock().await.is_empty() {
-            tokio::task::yield_now().await;
-        }
-    };
-    let pushed = tokio::time::timeout(Duration::from_secs(10), pushed).await;
-    assert!(pushed.is_ok(), "never queued");
+    pushed_past(&svc.state, 0).await;
     assert_eq!(svc.state.queue.lock().await.len(), 1, "not one build");
     let replay = svc.state.queue.lock().await[0].replay.clone();
     let decline = vec![attach_event::Event::ExitCode(DECLINE_EXIT_CODE)];
