@@ -23,9 +23,10 @@ fn a_drv_path_row_is_recorded_in_a_record_of_either_age() {
         closed(&record);
         let conn = Connection::open(&path).unwrap();
         let sql = "SELECT count(*), max(id || ' ' || key || ' ' || drv_path) FROM drv_path";
-        let got: (i64, String) = conn
+        let got: (i64, Option<String>) = conn
             .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap();
-        assert_eq!(got, (1, format!("b k {drv}")), "old {old}: the drv_path rows");
+        let want = (1, Some(format!("b k {drv}")));
+        assert_eq!(got, want, "old {old}: the drv_path rows (none: no row recorded)");
     }
 }
