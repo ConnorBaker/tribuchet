@@ -866,6 +866,9 @@ A producer is a derivation requiring `builder-rpc-v0`: its builder gets
 a socket to the client's store (`NIX_REMOTE`), through which it adds
 objects and submits its outputs while it runs.
 
+* Detection: a build is a producer iff its requiredSystemFeatures has
+  `builder-rpc-v0` (`proto::producer`, which attach and the hub ask).
+  `NIX_REMOTE` never decides: a recursive-nix build has one too.
 * A client joining a producer in flight skips a replaced run's
   RelayReady only if it was published before the client joined: one
   published after it joined goes to it as published, even one a fresh
