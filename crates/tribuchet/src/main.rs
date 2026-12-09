@@ -178,7 +178,9 @@ fn run() -> Result<(), Error> {
             socket,
             handoff_socket,
         } => attach::run(&build_json, &socket, handoff_socket.as_deref()),
-        Command::Decommission { worker, socket } => hub::decommission(&socket, &worker),
+        Command::Decommission { worker, socket } => {
+            hub::decommission(&socket, &worker).map_err(|e| *e)
+        }
         Command::Hub { config } => {
             let cfg: config::HubConfig = config::load(&config)?;
             hub::run(cfg)
