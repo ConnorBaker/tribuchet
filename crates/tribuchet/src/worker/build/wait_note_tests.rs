@@ -10,7 +10,6 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use super::{ActiveBuild, WorkerCtx};
-use crate::errors::Result;
 use crate::hub::testlog;
 use crate::proto::{BuildAssignment, WorkerMessage, worker_message};
 use crate::worker::resume::ResumableBuild;
@@ -91,7 +90,7 @@ async fn the_session_holding_the_build_is_told_under_its_build_id() {
 /// tailnet node name), not this host's own name.
 #[tokio::test(start_paused = true)]
 async fn the_note_names_the_worker_as_the_hub_knows_it() {
-    let dir = tempfile::tempdir().expect("a temporary directory");
+    let dir = tempfile::tempdir().expect("tempdir");
     let (tx, mut rx) = mpsc::channel(4);
     let (_ctx, build) = launched(dir.path(), &tx, "w-as-the-hub-knows-it");
     build.tell_waiting();
@@ -108,8 +107,8 @@ async fn settle() {
 /// it queued first; the build's start does not wait for that room
 /// (tell_waiting returns on this task, which then makes the room).
 #[tokio::test(start_paused = true)]
-async fn a_full_session_is_told_once_it_has_room() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+async fn a_full_session_is_told_once_it_has_room() {
+    let dir = tempfile::tempdir().expect("tempdir");
     let (tx, mut rx) = mpsc::channel(1);
     let (_ctx, build) = launched(dir.path(), &tx, "w");
     tx.try_send(WorkerMessage::default()).expect("one place");
@@ -117,15 +116,14 @@ async fn a_full_session_is_told_once_it_has_room() -> Result<()> {
     settle().await;
     assert_eq!(rx.recv().await, Some(WorkerMessage::default()));
     assert_eq!(ids(&told(&mut rx).await), [ID], "told once it had room");
-    Ok(())
 }
 
 /// A session that takes over a waiting build is told too, under its
 /// own build id and the worker's name as its hub knows it; the session
 /// told before is not told again.
 #[tokio::test(start_paused = true)]
-async fn a_session_taking_over_a_waiting_build_is_told() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+async fn a_session_taking_over_a_waiting_build_is_told() {
+    let dir = tempfile::tempdir().expect("tempdir");
     let (tx, mut rx) = mpsc::channel(4);
     let (ctx, build) = launched(dir.path(), &tx, "w");
     build.tell_waiting();
@@ -141,15 +139,14 @@ async fn a_session_taking_over_a_waiting_build_is_told() -> Result<()> {
     assert_eq!(ids(&notes), [LATER_ID], "the takeover");
     assert_eq!(notes[0].1, note("w-new"), "the takeover's name");
     assert_eq!(ids(&told(&mut rx).await), Vec::<&str>::new());
-    Ok(())
 }
 
 /// A full session that takes the waiting build over again before it has
 /// room is told once: the note pending from before the takeover is not
 /// sent besides the takeover's.
 #[tokio::test(start_paused = true)]
-async fn a_wait_is_told_once_to_each_holding() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+async fn a_wait_is_told_once_to_each_holding() {
+    let dir = tempfile::tempdir().expect("tempdir");
     let (tx, mut rx) = mpsc::channel(1);
     let (ctx, build) = launched(dir.path(), &tx, "w");
     tx.try_send(WorkerMessage::default()).expect("one place");
@@ -162,7 +159,6 @@ async fn a_wait_is_told_once_to_each_holding() -> Result<()> {
     settle().await;
     assert_eq!(rx.recv().await, Some(WorkerMessage::default()));
     assert_eq!(ids(&told(&mut rx).await), [LATER_ID], "told once");
-    Ok(())
 }
 
 /// The wait's line says which wait it is: for the one agent leased by
