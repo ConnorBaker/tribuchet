@@ -207,7 +207,7 @@ impl AgentBuild {
     /// The reply is waited for AGENT_ANSWER at most; the exit notice
     /// after it comes when the build ends, so the lease has no bound.
     pub(super) fn adopt(socket: &Path, build_id: &str) -> Result<(Self, Option<i32>)> {
-        Self::adopt_within(socket, build_id, AGENT_ANSWER, |_| {})
+        Self::adopt_within(socket, build_id, AGENT_ANSWER, |_| {}).map_err(|e| *e)
     }
 
     /// `adopt`, waiting `within` for the agent's reply. `asked` gets the
@@ -218,7 +218,7 @@ impl AgentBuild {
         build_id: &str,
         within: Duration,
         asked: impl FnOnce(&UnixStream),
-    ) -> Result<(Self, Option<i32>)> {
+    ) -> Result<(Self, Option<i32>), Box<Error>> {
         let conn = connect(socket, within)?;
         bound(&conn, Some(within))?;
         framing::send_call(
@@ -227,12 +227,15 @@ impl AgentBuild {
                 build_id: build_id.into(),
             }),
             &[],
-        )?;
+        )
+        .map_err(Error::from)?;
         asked(&conn);
-        let (reply, fds) = framing::recv_reply(&conn)?;
+        let (reply, fds) = framing::recv_reply(&conn).map_err(Error::from)?;
         bound(&conn, None)?;
         let reply::Reply::Adopt(reply) = reply else {
-            return Err(err_msg(format!("unexpected agent reply {reply:?}")));
+            return Err(Box::new(err_msg(format!(
+                "unexpected agent reply {reply:?}"
+            ))));
         };
         let build = Self {
             conn,
