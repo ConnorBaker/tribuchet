@@ -182,7 +182,7 @@ impl<'a> DaemonWait<'a> {
     pub(in crate::hub) async fn connect(
         &mut self,
         pool: &ConnectionPool,
-    ) -> Result<(PooledConnectionGuard, Instant)> {
+    ) -> Result<(PooledConnectionGuard, Instant), Box<Error>> {
         loop {
             let began = Instant::now();
             let acquire = pool.acquire();
@@ -215,7 +215,7 @@ impl<'a> DaemonWait<'a> {
     pub(in crate::hub) async fn ask<T>(
         &self,
         op: impl Future<Output = DaemonResult<T>>,
-    ) -> Result<Result<T, (Failure, String)>> {
+    ) -> Result<Result<T, (Failure, String)>, Box<Error>> {
         Ok(match self.heed(timeout(ANSWER, op)).await? {
             Ok(Ok(out)) => Ok(out),
             Ok(Err(e)) => Err((classify(&e), e.to_string())),
@@ -230,10 +230,10 @@ impl<'a> DaemonWait<'a> {
     /// up first, as run_job follows it: Error::GivenUp, which ends the
     /// build with no verdict and cancels it on a worker that has it
     /// (hub.rs supervise_job).
-    async fn heed<T>(&self, op: impl Future<Output = T>) -> Result<T> {
+    async fn heed<T>(&self, op: impl Future<Output = T>) -> Result<T, Box<Error>> {
         tokio::select! {
             out = op => Ok(out),
-            () = self.given_up.cancelled() => Err(Error::GivenUp),
+            () = self.given_up.cancelled() => Err(Box::new(Error::GivenUp)),
         }
     }
 
@@ -248,7 +248,7 @@ impl<'a> DaemonWait<'a> {
         began: Instant,
         request: &str,
         what: &str,
-    ) -> Result<()> {
+    ) -> Result<(), Box<Error>> {
         let (failure, shown) = self.shown(failure, began, request).await?;
         let run = match &mut self.run {
             Some((f, r, n)) if *f == failure && r == request => {
@@ -261,7 +261,7 @@ impl<'a> DaemonWait<'a> {
             }
         };
         if let Some(why) = verdict(failure, run, request, what, &shown) {
-            return Err(err_msg(why));
+            return Err(Box::new(err_msg(why)));
         }
         self.failures += 1;
         self.tell(what).await;
@@ -286,7 +286,7 @@ impl<'a> DaemonWait<'a> {
         failure: Failure,
         began: Instant,
         request: &str,
-    ) -> Result<(Failure, String)> {
+    ) -> Result<(Failure, String), Box<Error>> {
         let since = unix_now().saturating_sub(began.elapsed().as_secs());
         let evidence = &self.state.daemon_evidence;
         let shown = match failure {
