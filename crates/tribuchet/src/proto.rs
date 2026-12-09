@@ -25,6 +25,13 @@ pub const DECLINE_EXIT_CODE: i32 = 222;
 /// Under the same name a hub's response says that it passes limits on.
 pub const CLIENT_LIMITS: &str = "tribuchet-client-limits";
 
+/// The feature of a worker each of whose builds writes under a root of
+/// its own, which a build whose outputs land elsewhere than its scratch
+/// paths requires: several derivations are told one such path. Not a Nix
+/// system feature: the hub adds it to the required features of a build
+/// that says where its outputs land, as it adds NETWORK.
+pub const ROOT: &str = "tribuchet-root";
+
 /// Cap on a single NAR transfer in either direction, enforced by both
 /// hub and worker; a `truncate -s 1P $out` build would otherwise tie
 /// up the peer and fill its disk.

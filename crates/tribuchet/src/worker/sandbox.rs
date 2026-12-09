@@ -121,9 +121,14 @@ impl SandboxSpec {
     }
 }
 
+/// Whether each build writes its outputs under a root made for it, where
+/// they are then read: what a worker advertises as proto::ROOT, and
+/// without which it refuses a build that requires it.
+pub const OWN_ROOT: bool = cfg!(target_os = "linux");
+
 /// Host path where the builder's output for `scratch` lands.
 pub fn output_host_path(spec: &SandboxSpec, scratch: &str) -> PathBuf {
-    if cfg!(target_os = "linux") {
+    if OWN_ROOT {
         spec.root.join(scratch.trim_start_matches('/'))
     } else {
         PathBuf::from(scratch)

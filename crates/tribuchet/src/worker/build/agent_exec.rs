@@ -27,7 +27,7 @@ use crate::worker::caps::requires_uid_range;
 use crate::worker::lease::Lease;
 use crate::worker::logtail::tail_log;
 use crate::worker::resume::{FinishedBuild, ResumeState, Usage, persist_finished};
-use crate::worker::{WorkerCtx, agents, frozen, handoff, sandbox};
+use crate::worker::{WorkerCtx, agents, caps, frozen, handoff, sandbox};
 
 #[cfg(test)]
 mod wait_note_tests;
@@ -44,6 +44,8 @@ impl ActiveBuild {
         out_tx: &mpsc::Sender<WorkerMessage>,
         timeout: Option<Duration>,
     ) -> Result<FinishedBuild> {
+        // Whoever handed it out, and before an output there is reused.
+        caps::refuse_rootless(&self.assignment)?;
         // Network only in a network of its own, which a macOS worker has
         // none of, reused outputs or not; Linux refuses in sandbox::prepare
         // and reuses no outputs.
