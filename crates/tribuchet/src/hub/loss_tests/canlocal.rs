@@ -124,7 +124,7 @@ async fn a_loss_past_the_cap_before_the_assignment_keeps_the_client() {
     let (out_tx, _out_rx) = mpsc::channel(64);
     let sess = session();
     let (adm, worker) = (Arc::default(), (0, "w1".to_owned(), false));
-    let supervised = supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm);
+    let supervised = supervise_job(state.clone(), job, router, out_tx, in_rx, (sess, adm), worker);
     // The daemon answers at once that it lacks the input.
     let ended = tokio::time::timeout(Duration::from_mins(3), supervised).await;
     assert!(ended.is_ok(), "the lookup did not end");
@@ -161,7 +161,7 @@ async fn a_hub_error_on_a_kept_build_fails_the_waiting_client() {
     let (out_tx, _out_rx) = mpsc::channel(64);
     let sess = session();
     let (adm, worker) = (Arc::default(), (0, "w1".to_owned(), false));
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
+    supervise_job(state.clone(), job, router, out_tx, in_rx, (sess, adm), worker).await;
     let told = to_end(&mut other).await;
     assert!(failed(told.last()), "not failed: {told:?}");
     assert!(state.queue.lock().await.is_empty(), "requeued");
@@ -268,7 +268,7 @@ async fn a_build_given_up_in_the_daemon_wait_gets_no_verdict() {
     // A live session: its bulk stream open.
     let (bulk, _bulk_rx) = mpsc::channel(1);
     let sess = Arc::new(WorkerSession::new(chunkio::Bulk(bulk)));
-    let supervised = supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm);
+    let supervised = supervise_job(state.clone(), job, router, out_tx, in_rx, (sess, adm), worker);
     let supervised = tokio::spawn(supervised);
     // It waits on the dropping daemon; its client leaves, another joins,
     // and the decider gives the build up.

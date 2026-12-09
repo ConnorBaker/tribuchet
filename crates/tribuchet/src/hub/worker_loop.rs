@@ -340,9 +340,8 @@ pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: H
             router.clone(),
             out_tx.clone(),
             in_rx,
-            sess.clone(),
+            (sess.clone(), admission.clone()),
             (worker_id, register.worker_name.clone(), resumed),
-            admission.clone(),
         );
         tokio::spawn(async move {
             supervise.await;

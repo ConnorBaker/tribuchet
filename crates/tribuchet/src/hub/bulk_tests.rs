@@ -275,9 +275,8 @@ async fn lose_bulk(bulk: mpsc::Sender<Result<HubMessage, Status>>) {
         router.clone(),
         out_tx,
         in_rx,
-        sess,
+        (sess, Arc::default()),
         (0, "w".to_owned(), false),
-        Arc::default(),
     ));
     let m = tokio::time::timeout(Duration::from_mins(1), from_hub.recv()).await;
     let m = m.ok().flatten().and_then(|m| m.ok()?.msg);

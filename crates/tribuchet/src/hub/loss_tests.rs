@@ -79,7 +79,7 @@ async fn lose_as(
     let sess = session();
     let worker = (worker.0, worker.1, false);
     let adm = Arc::default();
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
+    supervise_job(state.clone(), job, router, out_tx, in_rx, (sess, adm), worker).await;
     let first = out_rx.try_recv().ok().and_then(Result::ok);
     assert!(
         matches!(
@@ -326,7 +326,7 @@ async fn an_error_on_a_live_session_declines_the_build() {
     let sess = Arc::new(WorkerSession::new(chunkio::Bulk(bulk)));
     let worker = (0, "w1".to_owned(), false);
     let adm = Arc::default();
-    supervise_job(state.clone(), job, router, out_tx, in_rx, sess, worker, adm).await;
+    supervise_job(state.clone(), job, router, out_tx, in_rx, (sess, adm), worker).await;
     let told = to_end(&mut client).await;
     let restart = attach_event::Event::OutputRestart(out);
     let declined = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);

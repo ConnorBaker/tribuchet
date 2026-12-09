@@ -483,9 +483,8 @@ async fn supervise_job(
     router: Router,
     out_tx: mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: Inbox,
-    sess: Arc<WorkerSession>,
+    (sess, admission): (Arc<WorkerSession>, Arc<Mutex<Admission>>),
     worker: (u64, String, bool),
-    admission: Arc<Mutex<Admission>>,
 ) {
     let running = state.metrics.running(&job.req.system);
     let listed = state.list_dispatch(&job, worker.0, worker.2);
