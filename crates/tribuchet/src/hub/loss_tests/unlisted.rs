@@ -19,8 +19,9 @@ fn heartbeat(keys: &[&str]) -> WorkerMessage {
 /// on a session that lives on, until a heartbeat leaves its key out, its
 /// client gone and the build `cancelled` before that or not: its genuine
 /// losses and losses in transport once requeued, and once taken fresh by
-/// worker `taker` (w1 back on a new session, or another).
-async fn unlisted(finished: bool, cancelled: bool, taker: &str) -> [(u32, u32); 2] {
+/// worker `taker` (w1 back on a new session, or another); and whether its
+/// key was marked lost.
+async fn unlisted(finished: bool, cancelled: bool, taker: &str) -> ([(u32, u32); 2], bool) {
     let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
     let w1 = register(&state, "w1", &["k1"]);
     let replay = Arc::new(Replay::default());
@@ -99,38 +100,29 @@ async fn unlisted(finished: bool, cancelled: bool, taker: &str) -> [(u32, u32); 
         "waited for (cancelled: {cancelled})"
     );
     drop(queue);
+    let marked = state.lost.has("k1");
     let _client = replay.subscribe().await;
     let back = register(&state, taker, &[]);
     let next = take(&state, &back, false).await.expect("not taken");
     let after = (next.attempts, next.transport_losses);
-    [lost.expect("not queued"), after]
+    ([lost.expect("not queued"), after], marked)
 }
 
 /// A worker that resumed a build and later leaves its key out of a
 /// heartbeat no longer has it: the build is requeued at once, though the
-/// session lives on, and the next dispatch starts it over. A started run
-/// so ended is a genuine loss, a finished one's result lost in transport,
-/// each counted once. Before a heartbeat after the Resumed, and while
-/// heartbeats list it (taken by key again or not), nothing changes. A
-/// build cancelled as its client left is requeued too, waited for no more.
+/// session lives on, and the next dispatch starts it over. A started or
+/// cancelled run so ended is a genuine loss that marks its key lost; a
+/// finished one's result is lost in transport, unmarked. Each is counted
+/// once. Before a heartbeat after the Resumed, and while heartbeats list
+/// it (taken by key again or not), nothing changes. A build cancelled as
+/// its client left is requeued too, waited for no more.
 #[tokio::test(start_paused = true)]
 async fn a_resumed_build_its_worker_stops_listing_is_requeued() {
-    assert_eq!(
-        unlisted(false, false, "w1").await,
-        [(1, 0); 2],
-        "unfinished run"
-    );
-    assert_eq!(
-        unlisted(true, false, "w1").await,
-        [(0, 1); 2],
-        "finished run"
-    );
-    assert_eq!(unlisted(false, true, "w1").await, [(1, 0); 2], "cancelled");
-    assert_eq!(
-        unlisted(false, false, "w2").await,
-        [(1, 0); 2],
-        "taken by w2"
-    );
+    let (genuine, transport) = (([(1, 0); 2], true), ([(0, 1); 2], false));
+    assert_eq!(unlisted(false, false, "w1").await, genuine, "unfinished run");
+    assert_eq!(unlisted(true, false, "w1").await, transport, "finished run");
+    assert_eq!(unlisted(false, true, "w1").await, genuine, "cancelled");
+    assert_eq!(unlisted(false, false, "w2").await, genuine, "taken by w2");
 }
 
 /// A key a worker session lists as held is honoured once: no second
