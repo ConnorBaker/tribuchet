@@ -193,6 +193,20 @@ impl WorkerHub for WorkerSvc {
     }
 }
 
+/// The capabilities a worker registered, connected now.
+fn caps_of(register: &Register) -> WorkerCaps {
+    WorkerCaps {
+        name: register.worker_name.clone(),
+        connected_at: Instant::now(),
+        systems: register
+            .caps
+            .iter()
+            .map(|c| (c.system.clone(), c.features.iter().cloned().collect()))
+            .collect(),
+        max_jobs: register.max_jobs,
+    }
+}
+
 /// A worker session: its Control, and its Session.
 #[expect(
     clippy::too_many_lines,
@@ -206,16 +220,7 @@ pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: H
     // counts only what follows it.
     let first = worker_message::Msg::Register(register.clone());
     state.metrics.count_msg("Register", first.encoded_len());
-    let caps = WorkerCaps {
-        name: register.worker_name.clone(),
-        connected_at: Instant::now(),
-        systems: register
-            .caps
-            .iter()
-            .map(|c| (c.system.clone(), c.features.iter().cloned().collect()))
-            .collect(),
-        max_jobs: register.max_jobs,
-    };
+    let caps = caps_of(&register);
     let admission = Arc::new(Mutex::new(Admission::default()));
     let router = Router::default();
     let (cores, memory) = (register.cores, register.build_memory);
