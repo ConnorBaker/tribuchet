@@ -156,16 +156,27 @@ mod tests {
         refused(&["--exact", PROBE, WINDOW], "2 failed");
     }
 
+    /// The binary's other ignored tests, which do not capture: skipped,
+    /// so that the two above are the ones that run and fail.
+    const OTHERS: [&str; 4] = [
+        "--skip",
+        "hub::record::replay::replay",
+        "--skip",
+        "hub::tests::declarations_alone",
+    ];
+
     /// `--exact` with a skip runs every test not skipped.
     #[test]
     fn a_capture_refuses_exact_with_a_skip() {
-        refused(&["--exact", "--skip", "foo"], "2 failed");
+        let args = [&["--exact", "--skip", "foo"][..], &OTHERS[..]].concat();
+        refused(&args, "2 failed");
     }
 
     /// `--exact` with no name runs every test, here on four threads.
     #[test]
     fn a_capture_refuses_exact_on_four_threads() {
-        refused(&["--exact", "--test-threads", "4"], "2 failed");
+        let args = [&["--exact", "--test-threads", "4"][..], &OTHERS[..]].concat();
+        refused(&args, "2 failed");
     }
 
     #[track_caller]
