@@ -329,6 +329,10 @@ pub(super) struct Scan<'a> {
     now: Instant,
     /// Seats kept by this scan, by index, for the builds that waited AGE.
     kept: HashMap<usize, Kept>,
+    /// Set by `takes`: the build's GRACE since its first pass is over
+    /// (it is left no more); whether `keeps` left it to another seat.
+    graced: bool,
+    left_it: bool,
 }
 
 impl<'a> Scan<'a> {
@@ -413,6 +417,8 @@ impl<'a> Scan<'a> {
             held,
             now,
             kept: HashMap::new(),
+            graced: false,
+            left_it: false,
         }
     }
 
@@ -499,6 +505,12 @@ impl<'a> Scan<'a> {
             self.keep_aged(job, bytes, largest);
             return false;
         };
+        // Past its GRACE a build is left no more: the asker takes it
+        // where its seat admits it. A wait for room is no pass (takes).
+        if self.graced && asker.is_some_and(|i| self.seats[i].admits(bytes, largest)) {
+            return true;
+        }
+        self.left_it = true;
         // What of the order put it before the asker's own seat.
         self.why = match self.seats.iter().find(|s| s.asks).filter(|s| free(s)) {
             None => "an idle agent",
@@ -590,19 +602,18 @@ impl<'a> Scan<'a> {
 pub(super) const GRACE: Duration = Duration::from_secs(2);
 
 impl Scan<'_> {
-    /// Whether the asking session takes `job`: as `keeps` says until
-    /// GRACE after the build was first passed over since it queued, and
-    /// from then on always. A build passed over keeps when that first
-    /// was; only that first pass is told in `left` and wakes the session
-    /// it is left to.
+    /// Whether the asking session takes `job`: as `keeps` says, but a
+    /// build first left to another session since it queued is left
+    /// again only within GRACE of that pass; after, the asker takes it
+    /// where its seat admits it. A build left keeps when that first was;
+    /// only that first pass is told in `left` and wakes the session it is
+    /// left to. A build that waits for room is not passed over.
     pub(super) fn takes(&mut self, job: &mut Job) -> bool {
         let now = tokio::time::Instant::now().into_std();
-        let over = |at| now.duration_since(at) >= GRACE;
-        if job.deferred.is_some_and(over) {
-            return true;
-        }
+        self.graced = job.deferred.is_some_and(|at| now.duration_since(at) >= GRACE);
+        self.left_it = false;
         let keeps = self.keeps(job, job.deferred.is_none());
-        if !keeps {
+        if self.left_it {
             job.deferred.get_or_insert(now);
         }
         keeps
