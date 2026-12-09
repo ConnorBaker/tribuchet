@@ -375,7 +375,7 @@ async fn attempt_build(
                     for place in written.drain().filter_map(|path| places.get(&path)) {
                         remove_tree(place);
                     }
-                    refuse_decline_over_output(places)?;
+                    refuse_decline_over_output(places).map_err(|e| *e)?;
                 }
                 return Ok(Outcome::Done(code));
             }
@@ -392,12 +392,12 @@ async fn attempt_build(
 /// A patched Nix builds a declined build locally without first clearing
 /// its outputs' places (`places`), so a decline while one holds a tree
 /// attach did not write (and so did not remove) is a plain failure.
-fn refuse_decline_over_output(places: &Places) -> Result<()> {
+fn refuse_decline_over_output(places: &Places) -> Result<(), Box<Error>> {
     match places.values().find(|p| fs::symlink_metadata(p).is_ok()) {
-        Some(p) => Err(err_msg(format!(
+        Some(p) => Err(Box::new(err_msg(format!(
             "hub declined after {} was unpacked",
             p.display()
-        ))),
+        )))),
         None => Ok(()),
     }
 }

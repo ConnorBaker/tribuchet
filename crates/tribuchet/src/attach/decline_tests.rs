@@ -29,10 +29,10 @@ impl AttachHub for Exits {
 }
 
 /// What attach makes of a build of `out` that a hub ends with `code`.
-async fn outcome(dir: &Path, code: i32, out: &Path) -> Result<Outcome> {
+async fn outcome(dir: &Path, code: i32, out: &Path) -> Result<Outcome, Box<Error>> {
     let socket = dir.join(format!("hub-{code}.sock"));
     if !socket.exists() {
-        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let listener = tokio::net::UnixListener::bind(&socket).expect("binding the hub's socket");
         let svc = AttachHubServer::new(Exits(code));
         let hub = Server::builder().add_service(svc);
         let incoming = UnixListenerStream::new(listener);
@@ -40,14 +40,15 @@ async fn outcome(dir: &Path, code: i32, out: &Path) -> Result<Outcome> {
     }
     let places = [(out.to_string_lossy().into_owned(), out.to_owned())].into();
     let mut written = HashSet::new();
-    attempt_build(
+    let res = attempt_build(
         (&BuildRequest::default(), None, &[]),
         connect(&socket).await,
         &places,
         &mut written,
         None,
     )
-    .await
+    .await;
+    res.map_err(Box::new)
 }
 
 /// Nix clears nothing before building a declined build: one whose output
