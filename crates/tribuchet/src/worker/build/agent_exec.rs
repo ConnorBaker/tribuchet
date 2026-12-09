@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use super::validate::rpc_socket;
 use super::{ActiveBuild, pack_outputs, unix_now};
-use crate::errors::{Result, chain, err_ctx, err_msg};
+use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::fsutil::io_ctx;
 use crate::proto::WorkerMessage;
 use crate::tmpdir::pack_zstd_dir;
@@ -137,7 +137,8 @@ impl ActiveBuild {
             spec.outputs.clone_from(&outputs);
             (String::new(), Some(serde_json::to_string(&spec)?), spec)
         };
-        let req = self.start_request(profile, sandbox_json, outputs, rpc_socket.clone())?;
+        let req = self.start_request(profile, sandbox_json, outputs, rpc_socket.clone());
+        let req = req.map_err(|e| *e)?;
         // The builder writes dir/build.log directly through this fd.
         let log_w = fs::OpenOptions::new()
             .create(true)
@@ -213,12 +214,12 @@ impl ActiveBuild {
         sandbox_json: Option<String>,
         outputs: Vec<String>,
         rpc_socket: Option<String>,
-    ) -> Result<sandbox_proto::agent::StartRequest> {
+    ) -> Result<sandbox_proto::agent::StartRequest, Box<Error>> {
         let a = &self.assignment;
-        fs::write(
-            self.dir.join("top.tmpdir.zst"),
-            pack_zstd_dir(&self.dir.join("top/build"))?,
-        )?;
+        let packed = pack_zstd_dir(&self.dir.join("top/build"));
+        let packed = packed.map_err(Error::from)?;
+        let wrote = fs::write(self.dir.join("top.tmpdir.zst"), packed);
+        wrote.map_err(Error::from)?;
         Ok(sandbox_proto::agent::StartRequest {
             build_id: a.build_id.clone(),
             builder: a.builder.clone(),
