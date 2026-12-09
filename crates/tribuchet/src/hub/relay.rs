@@ -114,7 +114,8 @@ pub(super) async fn run_job(
             handoff_token: token.clone(),
         }),
     )
-    .await?;
+    .await
+    .map_err(|e| *e)?;
     dispatch.sent = true;
 
     let mut cancel_sent = false;
@@ -305,11 +306,11 @@ async fn send_assignment(
     out_tx: &mpsc::Sender<Result<HubMessage, Status>>,
     in_rx: &mut Inbox,
     assignment: hub_message::Msg,
-) -> Result<()> {
+) -> Result<(), Box<Error>> {
     tokio::select! {
         biased;
-        r = send(out_tx, assignment) => r,
-        Err(e) = recv(in_rx) => Err(e),
+        r = send(out_tx, assignment) => r.map_err(Box::new),
+        Err(e) = recv(in_rx) => Err(Box::new(e)),
     }
 }
 
