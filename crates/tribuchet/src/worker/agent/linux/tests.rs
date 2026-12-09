@@ -23,6 +23,23 @@ fn confined_agent_refuses_an_unsandboxed_start() -> Result<()> {
     Ok(())
 }
 
+/// A build was OOM-killed when its cgroup's memory.events counts an
+/// oom_kill; an oom alone is no kill.
+#[test]
+fn oom_killed_reads_the_memory_events() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("build-b")).unwrap();
+    let confinement = Confinement {
+        userns: None,
+        cgroup_base: Some(dir.path().into()),
+    };
+    let events = |text: &str| fs::write(dir.path().join("build-b/memory.events"), text).unwrap();
+    events("oom 1\noom_kill 0\noom_group_kill 1\n");
+    assert!(!oom_killed(&confinement, "b"));
+    events("oom 1\noom_kill 2\noom_group_kill 1\n");
+    assert!(oom_killed(&confinement, "b"));
+}
+
 #[test]
 fn the_agent_keeps_sys_resource_only_where_granted() {
     let spawned = CapabilitySet::SETUID | CapabilitySet::SETGID | CapabilitySet::CHOWN;
