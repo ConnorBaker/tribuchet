@@ -1,7 +1,8 @@
 //! The `dyndrv` phase (nix/tests/phase-dyndrv.nix): dynamic-derivation
 //! producers (builder-rpc-v0) built through Tribuchet, the hub's Nix being
 //! the farm's. In order, in one test, since each step sets the workers up
-//! for the next (DESIGN.md, "Dynamic-derivation producers": R1, DD8a, OQ1):
+//! for the next (DESIGN.md: R1 in the opening section; "Dynamic-derivation
+//! producers": DD8a, OQ1):
 //!
 //! - Step 8: both workers advertise builder-rpc-v0. Under a scripted load,
 //!   a producer whose build.json carries drvPath and one whose does not are
