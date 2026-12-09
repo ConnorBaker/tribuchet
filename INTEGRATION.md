@@ -18,17 +18,37 @@ The second parent's first-parent line starts at upstream `main` `1a100209`, the 
 
 Pin: `65a98396` (`hub: carry a record of user_version 1 over to 4 (farm only)`), a cherry-pick of this branch's farm-only `72f2b861`, which is in no draft.
 
-Not merged: #356 and #403 move Nix to 2.36.0, and so does the follow-up being cut on #403; this branch stays on its Nix.
+Not merged: #356 and #403 move Nix to 2.36.0, and so does #415, cut on #403; #418 and #444 test the dynamic-derivation phase on #403's Nix 2.36. This branch stays on its Nix 2.35. The one line of #415 that holds on both versions (the e2e match for nix-daemon's fork failure) is carried on its own (`544da2cf`).
 
 Behaviour that differs from `cef31c92` on purpose:
 
 - A build is past its running-time limit only once the time is beyond the deadline plus its frozen time, rounded up to a second (#366), not at the deadline (`>=`).
-- The Nix patch `nix/patches/external-builders-timeouts.patch` is the drafts', not `cef31c92`'s.
-- A clientless build's key is held only against sessions that have limits (#382), not against any session.
+- The Nix patch `nix/patches/external-builders-timeouts.patch` is the drafts', not `cef31c92`'s: Nix leaves a build's timeouts to an external builder only once the builder says it enforces them (attach's `\2timeouts` line), where `cef31c92`'s trusted every external builder.
+- A clientless build's key is held only against sessions that have limits (#382), not against any session; and memory admission applies only on workers that declared a build timeout (#373), so no build waits for ever beside a run with no limit.
+- Three holds of `cef31c92` are not carried, as nothing ends their wait while a client stays: a queued build no connected worker serves fails after the worker grace, as on `main`, even when a known worker serves it; a build whose input the hub lacks is requeued up to its attempts and then fails naming the path, as on `main`, not held until another client joins; and the replay does not hold a build until a client joins.
+- A fixed-output build that requires recursive-nix is declined to its client like any build no worker serves, not refused.
+- The `held` VM phase's worker sets `build-timeout-secs = 600` (#369; `cef31c92`'s sets none): the shared VM worker's value is a default (`lib.mkDefault`), so a phase sets its own.
+- `rusqlite` is built against the system SQLite: `cef31c92`'s `bundled` feature is dropped.
+- `tribuchet agent-generator` keeps upstream `main`'s `--max` option, which `cef31c92` dropped as unused; nothing under `nix/` passes it.
+- The pin (`65a98396`, with `900c9c8e` reading a record read-only before carrying it and `c1c254c8`) carries a hub record of user_version 1 over to 4. It is farm only: it migrates layouts no upstream hub wrote, and goes upstream with nothing.
 - The handoff test `the_deadline_closes_an_unfetched_listener` is #393's, which does not race the clock.
-- The dynamic-derivation VM phase is not on the line yet: it needs #399's handoff socket (final line, below).
+- The dynamic-derivation VM phase's step 9 waits for its own producer's line before it stops the worker, and matches the hub's decline as this line words it (`d26134e9`, `20f97099`); `cef31c92`'s step could stop the worker before that producer reached its client.
 
-PER-FILE READING (to be filled before the merge): further differences from the reading of `git diff cef31c92` go in the list above; remove this paragraph then.
+Per-file reading: `git diff cef31c92` over every file but the docs, read hunk by hunk at `adf9604f` (each hunk placed against upstream `main`, every open draft head and this tree, and every hunk with a line in none of them read by hand), then, for each file changed since, every line whose place changed by this tip, read against the commit that made it. Every difference is the form of upstream `main` or of a named draft, a commit carried below, or one of the differences above; the rest of `cef31c92`'s behaviour is here. Not here: `cef31c92`'s per-build IPv6 decision and its presto-pasta pin, owed but waiting on a decision of the user's (below); and the property-test model of the replay, whose laws the drafts test in their own form.
+
+Carried, integration-only (no released Nix writes what they read, so no draft can offer them yet):
+
+- The dynamic-derivation VM phase on the farm's Nix (`d26134e9`, `20f97099`).
+- A build.json's `drvPath`, logged and recorded, deciding nothing (`9a030634`; test `c6797ff9`; text `25c21d57`).
+- Outputs left where build.json version 2 says (`e62abaa9`; test `56371d3c`; text `5b68650c`, `27f3aab9`), and the `tribuchet-root` feature that routes them (`d621084c`).
+
+Follow-ups owed:
+
+- Once #442 and #394 land: the guard that marks no key lost for a producer's expired handoff, with its test, as a small draft (here a union commit, `1365c489`).
+- Upstream, once a released Nix writes `drvPath` and build.json version 2: the carried commits above.
+- The per-build IPv6 decision and presto-pasta pin: waiting on the user's decision on the fork crate (W-FOD-CRATE).
+- Drafts stacked on #230, #233 and #420 take their base's fix when they land after it.
+- #365's fast-forward, so that it compiles after #230 (its freed closure reads cores as a number).
 
 Coverage: the landing merge is gated before it is made (lint, package with all tests, e2e, darwin-module, worker-image, every VM driver, the VM checks on their own go), with the results in the close records. This file claims no result.
 
