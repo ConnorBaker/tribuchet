@@ -297,8 +297,11 @@ fn can_build_locally(drv: &str) -> String {
 }
 
 fn step9() {
+    // p9's own line: the earlier steps' producers reached their clients too.
+    let reached = "producer.s run reached its client";
+    let before = count(Node::Hub, HUB, reached);
     produce("p9", "--arg other true --arg seconds 60");
-    wait_journal(Node::Hub, HUB, "producer.s run reached its client", 300);
+    wait_until_succeeds(Node::Hub, &more_than(HUB, reached, before), 300);
     assert_eq!(can_build_locally("p9"), "true", "step 9's client");
     // Lose the run: the hub's worker goes, its agent and the run with it,
     // and the worker comes back without it.
