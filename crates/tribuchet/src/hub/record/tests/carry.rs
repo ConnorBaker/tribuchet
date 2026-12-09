@@ -111,3 +111,28 @@ fn a_plain_record_of_version_1_is_carried_over() {
     let kept: i64 = conn.query_row(kept, [], |r| r.get(0)).unwrap();
     assert_eq!(kept, 9);
 }
+
+/// A WAL database of another schema, with frames not yet checkpointed,
+/// is left byte for byte, its WAL too, and nothing is recorded.
+#[test]
+fn a_wal_file_of_another_schema_and_its_wal_are_left_byte_for_byte() {
+    let (_dir, path) = nowhere();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = Connection::open(&path).unwrap();
+    db.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )
+    .unwrap();
+    db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA user_version = 7; CREATE TABLE other (a);")
+        .unwrap();
+    drop(db);
+    let wal = path.with_file_name("record.sqlite-wal");
+    assert!(fs::metadata(&wal).unwrap().len() > 0, "no WAL frames left");
+    let (before, wal_before) = (fs::read(&path).unwrap(), fs::read(&wal).unwrap());
+    let (record, _) = opened(&path);
+    assert!(fs::read(&wal).ok() == Some(wal_before), "the WAL written");
+    assert!(fs::read(&path).unwrap() == before, "the file written");
+    assert!(!writes(&record), "recording");
+    closed(&record);
+}

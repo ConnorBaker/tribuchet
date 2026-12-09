@@ -110,10 +110,9 @@ fn counted(conn: Connection, progress: &Arc<AtomicU64>) -> rusqlite::Result<Conn
 /// Carry the record at `path` over from `user_version` 1 to 4, where it
 /// is of 1 (PLAIN_1): in one transaction its tables are renamed aside
 /// with `_v1`, kept, and their rows copied into 4's in rowid order, the
-/// order its hub folded them in; a result with no system or name (it
-/// taught nothing there either) is not copied. The result rows copied,
-/// or None where the file is not of 1. The file is read read-only
-/// until it is known to be of 1: one that is not is not written, nor
+/// order its hub folded them in; a result with no system or name is not
+/// copied. The result rows copied, or None where the file is not of 1:
+/// it is read read-only until then, so such a file is not written, nor
 /// its WAL checkpointed.
 fn carry(path: &Path, progress: &Arc<AtomicU64>) -> rusqlite::Result<Option<i64>> {
     let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY;
