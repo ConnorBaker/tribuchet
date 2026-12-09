@@ -484,6 +484,11 @@ MemTotal, or the `memory.max` in `/sys/fs/cgroup` where that is lower
 as one older than these fields does. The hub logs both; hub.toml holds
 no table of workers.
 
+The build record's replay tool `hub/record/replay.rs` is an ignored
+test that predicts each scored run of a copied record by the fold
+before it is learned, with worker speed and without (its command in its
+header). It refuses a record in which a run does not name its worker.
+
 ### Chunked staging
 
 A manifest is a path's FastCDC chunk boundaries and BLAKE3 hashes; the
