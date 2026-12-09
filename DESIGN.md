@@ -476,6 +476,14 @@ folded" lists every worker's speed factor and the weight of its
 comparisons, and the dispatch line adds the worker's `speed` and
 `expect_secs_on`, the build's expected seconds there.
 
+Each dispatch is logged with what the build is taken to use, where
+that expectation came from (its sources' runs, its name's, a prefix's,
+its class's or the prior) and the count of OOM kills among those runs; nothing
+ranks by the last two. A dispatch whose worker's expected memory, this
+build counted, is more than the worker's memory, as for a build larger
+than every worker, is logged as such ("placed over predicted memory"),
+and its dispatch line carries the worker's expected load and size.
+
 The hub's replay buffer is capped at 256 MiB per
 build; slow dedupe subscribers are left behind rather than buffered. A
 client that joins a build past that cap, or that the cap overtakes,
