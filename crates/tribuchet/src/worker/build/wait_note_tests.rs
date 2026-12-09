@@ -30,8 +30,8 @@ fn launched(
     dir: &Path,
     out_tx: &mpsc::Sender<WorkerMessage>,
     name: &str,
-) -> Result<(Arc<WorkerCtx>, ActiveBuild)> {
-    let ctx = WorkerCtx::for_test(dir, 1, vec![dir.join("down.sock")])?;
+) -> (Arc<WorkerCtx>, ActiveBuild) {
+    let ctx = WorkerCtx::for_test(dir, 1, vec![dir.join("down.sock")]).expect("a test worker");
     let (wake, _) = mpsc::unbounded_channel();
     let a = BuildAssignment {
         build_id: ID.into(),
@@ -39,14 +39,14 @@ fn launched(
         worker_name: name.into(),
         ..BuildAssignment::default()
     };
-    let build = ActiveBuild::new(a, ctx.clone(), wake)?;
+    let build = ActiveBuild::new(a, ctx.clone(), wake).expect("a build");
     ResumableBuild::insert(&ctx, KEY.into(), ID.into(), build.dir.clone(), None);
     let mut map = ctx.resumable.lock().unwrap();
     let e = map.get_mut(KEY).expect("just inserted");
     e.out_tx = Some(out_tx.clone());
     e.worker_name = name.into();
     drop(map);
-    Ok((ctx, build))
+    (ctx, build)
 }
 
 /// The log chunks `rx` gets, as (build id, text), until no task can
@@ -71,10 +71,10 @@ fn ids(notes: &[(String, String)]) -> Vec<&str> {
 /// build id it knows: an assignment that took the build over before
 /// its wait began replaced both.
 #[tokio::test(start_paused = true)]
-async fn the_session_holding_the_build_is_told_under_its_build_id() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+async fn the_session_holding_the_build_is_told_under_its_build_id() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
     let (tx, mut rx) = mpsc::channel(4);
-    let (ctx, build) = launched(dir.path(), &tx, "w")?;
+    let (ctx, build) = launched(dir.path(), &tx, "w");
     let (later_tx, mut later_rx) = mpsc::channel(4);
     {
         let mut map = ctx.resumable.lock().unwrap();
@@ -85,20 +85,18 @@ async fn the_session_holding_the_build_is_told_under_its_build_id() -> Result<()
     build.tell_waiting();
     assert_eq!(ids(&told(&mut later_rx).await), [LATER_ID]);
     assert_eq!(ids(&told(&mut rx).await), Vec::<&str>::new());
-    Ok(())
 }
 
 /// The note names the worker as its hub knows it (in tailscale mode the
 /// tailnet node name), not this host's own name.
 #[tokio::test(start_paused = true)]
-async fn the_note_names_the_worker_as_the_hub_knows_it() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+async fn the_note_names_the_worker_as_the_hub_knows_it() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
     let (tx, mut rx) = mpsc::channel(4);
-    let (_ctx, build) = launched(dir.path(), &tx, "w-as-the-hub-knows-it")?;
+    let (_ctx, build) = launched(dir.path(), &tx, "w-as-the-hub-knows-it");
     build.tell_waiting();
     let want = [(ID.to_owned(), note("w-as-the-hub-knows-it"))];
     assert_eq!(told(&mut rx).await, want);
-    Ok(())
 }
 
 /// Lets every task run until none can: the paused clock moves only then.
@@ -113,7 +111,7 @@ async fn settle() {
 async fn a_full_session_is_told_once_it_has_room() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (tx, mut rx) = mpsc::channel(1);
-    let (_ctx, build) = launched(dir.path(), &tx, "w")?;
+    let (_ctx, build) = launched(dir.path(), &tx, "w");
     tx.try_send(WorkerMessage::default()).expect("one place");
     build.tell_waiting();
     settle().await;
@@ -129,7 +127,7 @@ async fn a_full_session_is_told_once_it_has_room() -> Result<()> {
 async fn a_session_taking_over_a_waiting_build_is_told() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (tx, mut rx) = mpsc::channel(4);
-    let (ctx, build) = launched(dir.path(), &tx, "w")?;
+    let (ctx, build) = launched(dir.path(), &tx, "w");
     build.tell_waiting();
     assert_eq!(ids(&told(&mut rx).await), [ID]);
     let again = BuildAssignment {
@@ -153,7 +151,7 @@ async fn a_session_taking_over_a_waiting_build_is_told() -> Result<()> {
 async fn a_wait_is_told_once_to_each_holding() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (tx, mut rx) = mpsc::channel(1);
-    let (ctx, build) = launched(dir.path(), &tx, "w")?;
+    let (ctx, build) = launched(dir.path(), &tx, "w");
     tx.try_send(WorkerMessage::default()).expect("one place");
     build.tell_waiting();
     let again = BuildAssignment {
@@ -176,7 +174,7 @@ async fn the_wait_line_says_whether_the_agent_is_busy_or_unreachable() {
         testlog::capture();
         let dir = tempfile::tempdir().unwrap();
         let (tx, _rx) = mpsc::channel(8);
-        let (ctx, build) = launched(dir.path(), &tx, "w").unwrap();
+        let (ctx, build) = launched(dir.path(), &tx, "w");
         // Held to the end, as another build's lease.
         let other = if down {
             assert!(ctx.agents.mark_down(&dir.path().join("down.sock")));
@@ -199,7 +197,7 @@ async fn the_wait_line_says_whether_the_agent_is_busy_or_unreachable() {
 async fn a_wait_ended_and_begun_again_is_told_once() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let (tx, mut rx) = mpsc::channel(1);
-    let (ctx, build) = launched(dir.path(), &tx, "w").expect("a launched build");
+    let (ctx, build) = launched(dir.path(), &tx, "w");
     tx.try_send(WorkerMessage::default()).expect("one place");
     build.tell_waiting();
     ctx.wait_for_agent(KEY, false);
