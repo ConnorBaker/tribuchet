@@ -216,14 +216,13 @@ async fn a_decline_leaves_no_output_tree_attach_wrote() {
         let build = document(dir.path(), version, &told, &host);
         let code = run_async(build, socket, None).await;
         let at = format!("version {version}, unsent {unsent}");
-        match unsent {
-            false => assert_eq!(code.unwrap(), DECLINE_EXIT_CODE, "{at}"),
-            true => {
-                let said = code.expect_err("a decline over a tree passed on");
-                let place = not_attachs.display();
-                let named = format!("hub declined after {place} was unpacked");
-                assert_eq!(said.to_string(), named, "{at}");
-            }
+        if unsent {
+            let said = code.expect_err("a decline over a tree passed on");
+            let place = not_attachs.display();
+            let want = format!("hub declined after {place} was unpacked");
+            assert_eq!(said.to_string(), want, "{at}");
+        } else {
+            assert_eq!(code.unwrap(), DECLINE_EXIT_CODE, "{at}");
         }
         let left = names.map(|n| fs::symlink_metadata(dir.path().join(n)).is_ok());
         assert_eq!(left, [false, false, false, unsent], "{at}: left");
