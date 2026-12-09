@@ -71,6 +71,13 @@ const PROFILE: &str = "CREATE TABLE IF NOT EXISTS profile (at_ms INTEGER NOT NUL
 /// (Record::send), so committed with it.
 const INSERT_PROFILE: &str = "INSERT INTO profile (at_ms, id, running_usec, cpu_usec, \
     runnable, memory) VALUES (?, ?, ?, ?, ?, ?)";
+/// The table of builds' sources (hub/sources.rs), which a record of
+/// any version gains as it is taken: a row per result row of a build
+/// whose sources the hub's daemon gave, by that row's at_ms and build
+/// id, with their digest. The fold left-joins it where it is there.
+const SOURCE: &str = "CREATE TABLE IF NOT EXISTS source (at_ms INTEGER NOT NULL, \
+    id TEXT NOT NULL, sources TEXT NOT NULL)";
+const INSERT_SOURCE: &str = "INSERT INTO source (at_ms, id, sources) VALUES (?, ?, ?)";
 
 /// The one table of a record of `user_version` 1 that an earlier hub
 /// wrote without row ids. Another hub wrote 1 with `result` and
@@ -367,9 +374,12 @@ fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>> {
         "NULL, 0"
     };
     let used = Used::default();
-    let read = each_run(&conn, (wider, ran), |_, run| match &run.on {
-        Some((on, quiet)) => used.ran(&run.req, Some(&run.usage), on, *quiet),
-        None => used.result(&run.req, run.exit_code, &run.usage),
+    let read = each_run(&conn, (wider, ran), |_, run| {
+        let sources = run.sources.as_deref();
+        match &run.on {
+            Some((on, quiet)) => used.ran_of(&run.req, Some(&run.usage), (on, *quiet), sources),
+            None => used.result_of(&run.req, run.exit_code, &run.usage, sources),
+        }
     })?;
     Ok(Some(Folded { used, lacks, read }))
 }
@@ -382,6 +392,8 @@ struct Run {
     exit_code: i32,
     usage: BuildUsage,
     on: Option<(String, bool)>,
+    /// Its build's sources' digest, where the record has a `source` row.
+    sources: Option<String>,
 }
 
 /// Each result row's run in the record `conn`, with the unix time in
@@ -394,9 +406,20 @@ fn each_run(
     mut f: impl FnMut(i64, Run),
 ) -> rusqlite::Result<u64> {
     let mut read = 0;
+    let with_source: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'source'",
+        [],
+        |r| r.get(0),
+    )?;
+    // A result row's sources, where the record has a `source` row of it.
+    let sources = if with_source > 0 {
+        "(SELECT s.sources FROM source s WHERE s.at_ms = result.at_ms AND s.id = result.build)"
+    } else {
+        "NULL"
+    };
     let mut rows = conn.prepare(&format!(
         "SELECT at_ms, system, name, exit_code, wall_ms, cpu_usec, peak_memory_bytes, \
-         oom_killed, {wider}, {ran} FROM result ORDER BY id"
+         oom_killed, {wider}, {ran}, {sources} FROM result ORDER BY id"
     ))?;
     let mut rows = rows.query([])?;
     while let Some(r) = rows.next()? {
@@ -431,6 +454,7 @@ fn each_run(
             exit_code,
             usage,
             on,
+            sources: r.get(12)?,
         };
         f(r.get(0)?, run);
     }
@@ -476,6 +500,7 @@ fn take(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<(Connection, Fi
         conn.execute_batch(&schema)?;
     }
     conn.execute_batch(PROFILE)?;
+    conn.execute_batch(SOURCE)?;
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     Ok(Some((conn, lock, folded.unwrap_or_default())))

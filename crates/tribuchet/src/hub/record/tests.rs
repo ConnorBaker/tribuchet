@@ -9,6 +9,7 @@ use super::*;
 use crate::hub::testlog;
 
 mod carry;
+mod sources;
 mod writer;
 
 /// A request for a build named `name`, with its one output.

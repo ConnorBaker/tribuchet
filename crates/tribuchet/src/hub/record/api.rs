@@ -11,7 +11,8 @@ use tokio::sync::oneshot;
 
 use super::super::placement::{Used, declared, name_of};
 use super::{
-    Dispatched, INSERT_DISPATCH, INSERT_PROFILE, INSERT_RESULT, Of, Record, Row, Writer, cores,
+    Dispatched, INSERT_DISPATCH, INSERT_PROFILE, INSERT_RESULT, INSERT_SOURCE, Of, Record, Row,
+    Writer, cores,
     fold, int, now_ms, out_path, profile_values, release, take, write,
 };
 use crate::proto::{BuildRequest, BuildUsage};
@@ -105,6 +106,13 @@ impl Record {
             rows.push(Row {
                 sql: INSERT_PROFILE,
                 values: profile_values(at_ms, of.build, p),
+            });
+        }
+        if let Some(sources) = of.sources {
+            let (id, sources) = (of.build.to_owned(), sources.to_owned());
+            rows.push(Row {
+                sql: INSERT_SOURCE,
+                values: vec![at_ms.into(), id.into(), sources.into()],
             });
         }
         self.send(writer.as_ref(), rows);

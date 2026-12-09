@@ -319,6 +319,7 @@ impl Used {
     /// or was OOM-killed teaches its peak alone, right-censored: a bound
     /// below what its build needed; a kill counts. A build without a
     /// name teaches its class.
+    #[cfg(test)]
     pub(in crate::hub) fn result(&self, req: &BuildRequest, exit_code: i32, usage: &BuildUsage) {
         self.result_of(req, exit_code, usage, None);
     }
@@ -369,6 +370,7 @@ impl Used {
     /// whose dispatch was quiet is compared with the name's runs on
     /// other workers. What follows a build is learned once it is
     /// delivered (`follow`).
+    #[cfg(test)]
     pub(in crate::hub) fn ran(
         &self,
         req: &BuildRequest,
