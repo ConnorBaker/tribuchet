@@ -5,6 +5,8 @@
     reason = "tonic-generated code"
 )]
 
+use std::fmt;
+
 tonic::include_proto!("tribuchet.v1");
 
 /// gRPC message size cap. Metadata messages (BuildRequest, BuildAssignment)
@@ -49,6 +51,12 @@ pub const BUILDER_RPC: &str = "builder-rpc-v0";
 /// which a recursive-nix build has too.
 pub fn producer(features: &[String]) -> bool {
     features.iter().any(|f| f == BUILDER_RPC)
+}
+
+impl fmt::Display for RunId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.epoch, self.seq)
+    }
 }
 
 impl TmpDirArchive {

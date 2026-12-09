@@ -30,7 +30,7 @@ use crate::hub::Admission;
 use crate::hub::chunkcache::Recipe;
 use crate::hub::state::{HubState, Job};
 use crate::proto::{
-    ChunkFrame, HubMessage, Manifest, Need, PathInfoMsg, TmpDirArchive, hub_message,
+    ChunkFrame, HubMessage, Manifest, Need, PathInfoMsg, RunId, TmpDirArchive, hub_message,
 };
 
 #[cfg(test)]
@@ -135,7 +135,7 @@ pub(super) struct Staging<'a> {
 
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
-        self.summarize();
+        self.summarize(None);
     }
 }
 
@@ -170,16 +170,20 @@ impl<'a> Staging<'a> {
         self
     }
 
-    /// Log what the Needs were served so far, the first time it is asked.
-    pub(super) fn summarize(&mut self) {
+    /// Log what the Needs were served so far, the first time it is asked:
+    /// when the worker starts or resumes the build, with the run it names,
+    /// or as the staging ends.
+    pub(super) fn summarize(&mut self, run: Option<&RunId>) {
         if mem::replace(&mut self.summed, true) {
             return;
         }
         let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
         let s = &*self.served;
         let (permit_us, send_us) = self.waits_us();
+        let run = run.map(ToString::to_string);
         tracing::info!(
             id,
+            run,
             worker = self.sess.worker.as_str(),
             needs,
             chunks,
