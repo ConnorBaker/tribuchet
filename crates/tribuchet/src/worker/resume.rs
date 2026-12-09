@@ -83,7 +83,7 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
                 tracing::info!(id = build_id, "adopted finished build awaiting delivery");
                 let fin = FinishedBuild {
                     exit_code,
-                    usage,
+                    usage: *usage,
                     error,
                     outputs,
                     dir: dir.clone(),
@@ -373,7 +373,7 @@ pub(super) enum BuildState {
         run: Option<RunId>,
         exit_code: i32,
         #[serde(default)]
-        usage: Usage,
+        usage: Box<Usage>,
         error: String,
         outputs: Vec<PackedOutput>,
         /// Absent from a state persisted before it.

@@ -31,7 +31,7 @@ fn a_finished_state_written_before_usage_existed_still_loads() {
     else {
         panic!("old finished state did not load");
     };
-    assert_eq!((exit_code, usage, run), (0, Usage::default(), None));
+    assert_eq!((exit_code, *usage, run), (0, Usage::default(), None));
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn a_finished_state_keeps_its_usage() {
         build_id: "b".into(),
         run: Some(RunId { epoch: 1, seq: 2 }),
         exit_code: 1,
-        usage: u.clone(),
+        usage: Box::new(u.clone()),
         error: String::new(),
         outputs: vec![],
         handoff_expired: true,
@@ -72,7 +72,7 @@ fn a_finished_state_keeps_its_usage() {
     else {
         panic!("finished state did not round trip");
     };
-    assert_eq!((usage, run), (u.clone(), Some(RunId { epoch: 1, seq: 2 })));
+    assert_eq!((*usage, run), (u.clone(), Some(RunId { epoch: 1, seq: 2 })));
     // A usage persisted before profiles has none.
     let old = r#"{"wall_ms":1,"cpu_usec":2,"peak_memory_bytes":3,"oom_killed":false}"#;
     let old: Usage = serde_json::from_str(old).unwrap();

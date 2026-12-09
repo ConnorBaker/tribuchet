@@ -354,7 +354,7 @@ pub(in crate::worker) fn persist_finished(
         build_id: build_id.to_string(),
         run,
         exit_code: fin.exit_code,
-        usage: fin.usage.clone(),
+        usage: Box::new(fin.usage.clone()),
         error: fin.error.clone(),
         outputs: fin.outputs.clone(),
         handoff_expired: fin.handoff_expired,

@@ -169,7 +169,7 @@ fn record(dir: &Path) {
         dedupe_key: "k".into(),
         build_id: String::new(),
         exit_code: 0,
-        usage: Usage::default(),
+        usage: Box::default(),
         error: String::new(),
         outputs: vec![],
         run: None,
