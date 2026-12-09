@@ -29,8 +29,8 @@ own (it advertises `tribuchet-root`). Nix
 then performs self-reference rewriting, hashing, and registration itself.
 No store-path rewriting in tribuchet and no drvPath needed: build.json's
 drvPath, where Nix writes it, goes to the `queueing build` log line and
-the build record's `drv_path` table, and to nothing the hub decides.
-Workers run a
+the build record's `drv_path` table, and to nothing the hub decides
+(R1). Workers run a
 nix-daemon of their own: inputs are imported through it (AddToStoreNar),
 so they are registered in the worker's Nix database and protected from
 GC by per-build temp roots. The worker must be a trusted daemon user
@@ -47,7 +47,7 @@ GC by per-build temp roots. The worker must be a trusted daemon user
    topTmpDir, tmpDirInSandbox, and under version 2 hostOutputs) and
    submits a build request to the hub over a unix socket, followed, where
    an output lands elsewhere than its scratch path, by the places the
-   outputs land (never for a producer, which returns no outputs and
+   outputs land (DD6: never for a producer, which returns no outputs and
    claims no place, whatever its build.json's version), and by a zstd
    tar of its own `topTmpDir`: structured attrs / `passAsFile` place
    files there that env refers to via
@@ -672,7 +672,7 @@ keeps a finished result only for a later dispatch of its key, a while.
 * An output delivery fails its build when the hub's chunk cache cannot
   store or read back a chunk of it.
 * A producer's run killed because no attach fetched its listener in
-  time (its handoff expired) is recorded as its worker reports it: a
+  time (its handoff expired, DD10) is recorded as its worker reports it: a
   `result` row with exit code 1 and its usage, like a builder's failure.
   Placement history takes it as it takes any failed run
   (`hub/placement/used.rs`): it teaches no running time, and a peak it
@@ -771,9 +771,9 @@ objects and submits its outputs while it runs.
   published after it joined goes to it as published, even one a fresh
   start replaced before the client's reader got to it.
 * A loss of a fixed-output producer's run once the run reached the
-  client fails the build, told why: the hub declines no client of a
-  fixed-output build at a loss, since its Nix would build it in its
+  client fails the build, told why (DD1b): the hub declines no client
+  of a fixed-output build at a loss, since its Nix would build it in its
   host's network, and attach tells the hub that its client's Nix cannot
-  build any build declaring a content hash. At such a loss another
+  build any build declaring a content hash (OQ1). At such a loss another
   producer's client whose Nix said it can build it is declined, and
-  that Nix rebuilds it.
+  that Nix rebuilds it (DD8a).
