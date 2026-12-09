@@ -207,6 +207,22 @@ fn caps_of(register: &Register) -> WorkerCaps {
     }
 }
 
+/// Note what worker session `worker_id` registered for later dispatches:
+/// its build time limit and the builds it holds.
+fn enrol(state: &HubState, worker_id: u64, register: &Register) {
+    let limit = register.build_timeout_secs.map(Duration::from_secs);
+    state
+        .build_timeouts
+        .lock()
+        .unwrap()
+        .insert(worker_id, limit);
+    state
+        .held
+        .lock()
+        .unwrap()
+        .insert(worker_id, register.resumable_keys.iter().cloned().collect());
+}
+
 /// A worker session: its Control, and its Session.
 #[expect(
     clippy::too_many_lines,
@@ -230,17 +246,7 @@ pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: H
     // with these keys go to it regardless of capacity (their slots are
     // already occupied by them).
     let worker_id = caps_guard.id;
-    let limit = register.build_timeout_secs.map(Duration::from_secs);
-    state
-        .build_timeouts
-        .lock()
-        .unwrap()
-        .insert(worker_id, limit);
-    state
-        .held
-        .lock()
-        .unwrap()
-        .insert(worker_id, register.resumable_keys.iter().cloned().collect());
+    enrol(&state, worker_id, &register);
     state.shadow.register(&register);
     let mut route = tokio::spawn(route_loop(
         in_rx,
