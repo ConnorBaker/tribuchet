@@ -112,9 +112,12 @@ fn counted(conn: Connection, progress: &Arc<AtomicU64>) -> rusqlite::Result<Conn
 /// with `_v1`, kept, and their rows copied into 4's in rowid order, the
 /// order its hub folded them in; a result with no system or name (it
 /// taught nothing there either) is not copied. The result rows copied,
-/// or None where the file is not of 1.
+/// or None where the file is not of 1. The file is read read-only
+/// until it is known to be of 1: one that is not is not written, nor
+/// its WAL checkpointed.
 fn carry(path: &Path, progress: &Arc<AtomicU64>) -> rusqlite::Result<Option<i64>> {
-    let conn = counted(Connection::open(path)?, progress)?;
+    let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let conn = counted(Connection::open_with_flags(path, read_only)?, progress)?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version != 1 {
         return Ok(None);
@@ -158,6 +161,8 @@ fn carry(path: &Path, progress: &Arc<AtomicU64>) -> rusqlite::Result<Option<i64>
     } else {
         return Ok(None);
     };
+    drop(conn);
+    let conn = counted(Connection::open(path)?, progress)?;
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(&format!(
         "ALTER TABLE result RENAME TO result_v1; {aside} {TABLE}; {WORKERS} {WIDEN} \
