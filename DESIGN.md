@@ -27,7 +27,10 @@ and reads each build's outputs under a root of that build's own, so a
 worker runs such a build only where each build writes under a root of its
 own (it advertises `tribuchet-root`). Nix
 then performs self-reference rewriting, hashing, and registration itself.
-No store-path rewriting in tribuchet and no drvPath needed. Workers run a
+No store-path rewriting in tribuchet and no drvPath needed: build.json's
+drvPath, where Nix writes it, goes to the `queueing build` log line and
+the build record's `drv_path` table, and to nothing the hub decides.
+Workers run a
 nix-daemon of their own: inputs are imported through it (AddToStoreNar),
 so they are registered in the worker's Nix database and protected from
 GC by per-build temp roots. The worker must be a trusted daemon user
