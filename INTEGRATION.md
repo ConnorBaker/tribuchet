@@ -18,7 +18,7 @@ The second parent's first-parent line starts at upstream `main` `1a100209`, the 
 
 Pin: `65a98396` (`hub: carry a record of user_version 1 over to 4 (farm only)`), a cherry-pick of this branch's farm-only `72f2b861`, which is in no draft.
 
-Not merged: #356 and #403 move Nix to 2.36.0, and so does #415, cut on #403; #418 and #444 test the dynamic-derivation phase on #403's Nix 2.36. This branch stays on its Nix 2.35. The one line of #415 that holds on both versions (the e2e match for nix-daemon's fork failure) is carried on its own (`544da2cf`). Their heads when listed: #356 `bbe0187b`, #403 `dc197cc3`, #415 `bc2c3233`, #418 `df9452df`, #444 `8cdf880b`.
+Not merged: #356 and #403 move Nix to 2.36.0, and so does #415, cut on #403; #418 and #444 test the dynamic-derivation phase on #403's Nix 2.36. This branch stays on its Nix 2.35. The one line of #415 that holds on both versions (the e2e match for nix-daemon's fork failure) is carried on its own (`544da2cf`). Their heads when listed: #356 `bbe0187b`, #403 `dc197cc3`, #415 `bc2c3233`, #418 `debff182`, #444 `8cdf880b`. #418's head carries its dyndrv attach wrapper's fix, naming `cp` and `mktemp` by store path.
 
 Behaviour that differs from `cef31c92` on purpose:
 
@@ -53,7 +53,7 @@ Per-file reading: `git diff cef31c92` over every file but the docs, read hunk by
 
 Carried, integration-only (no released Nix writes what they read, so no draft can offer them yet):
 
-- The dynamic-derivation VM phase on the farm's Nix (`d26134e9`, `20f97099`). Its `tt-attach` wrapper names `mktemp` and `cp` by store path, so a build started without a login shell's `PATH` still reaches the hub. #333's wrapper in `nix/test.nix` had the same dependence on `PATH`, fixed in #333.
+- The dynamic-derivation VM phase on the farm's Nix (`d26134e9`, `20f97099`). Its `tt-attach` wrapper names `mktemp` and `cp` by store path, so a build started without a login shell's `PATH` still reaches the hub. #333's wrapper in `nix/test.nix` had the same dependence on `PATH`, fixed in #333 (`33eefbb5`). There #439's kept test starts builds without a login shell.
 - A build.json's `drvPath`, logged and recorded, deciding nothing (`9a030634`; test `c6797ff9`; text `25c21d57`).
 - Outputs left where build.json version 2 says (`e62abaa9`; test `56371d3c`; text `5b68650c`, `27f3aab9`), and the `tribuchet-root` feature that routes them (`d621084c`).
 
@@ -233,7 +233,7 @@ Coverage: the landing merge is gated before it is made (lint, package with all t
 | #330 | `worker-bound-the-connect-to-a-build` | `751afed897a2cdd675b4600a171b558f3b4e7438` |
 | #331 | `e2e-run-the-spread-phase` | `443a7a78721369a5cbddbb7cb0bba5080b0c2fb3` |
 | #332 | `e2e-run-the-history-phase` | `a97e7b034c93cc77a1a487d9376afe40b1c09824` |
-| #333 | `hub-decline-a-lost-build-only-to` | `bcad20afca34bc5d0d7a228e1bf57a866ca67ada` |
+| #333 | `hub-decline-a-lost-build-only-to` | `33eefbb5bb036f27a2a4462d3355185fa1c7e137` |
 | #334 | `hub-log-a-build-left-to-a` | `7cd26b91fcdb635586137c839e2c248c27d2c363` |
 | #335 | `proto-number-buildassignment-limits-15-and-16` | `50afc2efc42931f60a4894379cf9174069c86e6e` |
 | #336 | `worker-tell-a-full-or-taking-over` | `c3918dae04ed58290da55a0a4e8df34827206a88` |
