@@ -10,6 +10,8 @@ mod stream_tests;
 use std::collections::HashSet;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::time::Duration;
 use std::time::Instant;
 
 use prost::Message;
@@ -21,6 +23,8 @@ use super::metrics::Metrics;
 use super::placement::enqueue;
 use super::producer;
 use super::record::Of;
+#[cfg(test)]
+use super::relay::DAEMON_ANSWER;
 use super::shadow::{Attached, Client};
 use super::sources;
 use super::state::{HubState, Inflight, Job, Replay, Servability, WorkerCaps};
@@ -509,10 +513,10 @@ impl AttachSvc {
 pub(super) async fn pushed_past(state: &HubState, before: usize) {
     let pushed = async {
         while state.queue.lock().await.len() <= before {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
     };
-    let bound = tokio::time::timeout(super::relay::DAEMON_ANSWER, pushed);
+    let bound = tokio::time::timeout(DAEMON_ANSWER, pushed);
     assert!(bound.await.is_ok(), "not queued");
 }
 
