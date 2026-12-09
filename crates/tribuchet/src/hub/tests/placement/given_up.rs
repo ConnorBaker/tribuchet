@@ -48,3 +48,23 @@ fn the_winner_and_an_unweighed_scan_want_nothing_given_up() {
     assert!(Scan::new(&state.rooms, &state.used, a.id, None, &open, &no, at).keeps(&j, true));
     assert!(b.room.take_wants().is_empty(), "wanted unweighed");
 }
+
+/// A free seat without cores is weighed by its max_jobs (2 here) where
+/// builds may be given up too: with no build it is less full than the
+/// asker, 2 builds on 4 cores, which neither keeps the build nor wants
+/// anything given up. Build 2 has no client.
+#[test]
+fn a_seat_without_cores_is_weighed_where_builds_may_be_given_up() {
+    let open: HashSet<String> = ["2".to_owned()].into();
+    let (no, at) = (HashMap::new(), Instant::now());
+    let j = job(9, Arc::new(Replay::default()));
+    let state = hub();
+    let a = sized(&state, 1, Some(4), 2);
+    let _c = idle(&state, 1);
+    let mut scan = Scan::new(&state.rooms, &state.used, a.id, None, &open, &no, at);
+    assert!(
+        !scan.keeps(&j, true),
+        "kept as an equal of a seat without cores"
+    );
+    assert!(a.room.take_wants().is_empty(), "the asker wants");
+}
