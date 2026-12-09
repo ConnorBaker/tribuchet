@@ -20,8 +20,8 @@ use super::build::{ActiveBuild, Negotiation, StagingStatus, Wake, validate_assig
 use super::caps::{build_memory, cores, system_caps};
 use super::lease::Lease;
 use super::resume::{
-    DeliveryState, ResumableBuild, ack_delivery, execute_to_finished, record_finished, serve_chunks,
-    try_deliver,
+    DeliveryState, ResumableBuild, ack_delivery, execute_to_finished, record_finished,
+    serve_chunks, try_deliver,
 };
 use super::{CANCELLED, WorkerCtx, hostname, loadavg1, msg};
 use crate::chunkio;

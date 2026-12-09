@@ -36,7 +36,9 @@ pub(in crate::worker) fn ack_delivery(ctx: &Arc<WorkerCtx>, key: &str, build_id:
                 {
                     tracing::warn!(id = build_id, "keeping {}: {err}", state.display());
                     None
-                } else if e.delivery.delivering || e.finished.as_ref().map(Arc::strong_count) != Some(1) {
+                } else if e.delivery.delivering
+                    || e.finished.as_ref().map(Arc::strong_count) != Some(1)
+                {
                     // A delivery or a chunk request reading the result
                     // keeps it: the reaper ends it once nothing does.
                     None
