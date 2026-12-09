@@ -18,6 +18,7 @@ use tonic::{Request, Response, Status, Streaming};
 use super::metrics::Metrics;
 use super::placement::enqueue;
 use super::producer;
+use super::record::Of;
 use super::shadow::{Attached, Client};
 use super::sources;
 use super::state::{HubState, Inflight, Job, Replay, Servability, WorkerCaps};
@@ -111,8 +112,8 @@ async fn read_submission(
     }
 }
 
-/// Hash of the whole request but its client's limits, canLocal, name and
-/// a producer's relay_started, plus the tmp dir pack. prost maps are
+/// Hash of the whole request but its client's limits, canLocal, name, a
+/// producer's relay_started and drvPath, plus the tmp dir pack. prost maps are
 /// BTreeMaps, so the encoding is deterministic.
 pub(super) fn dedupe_key(req: &BuildRequest, tmp_dir_pack: &[u8]) -> String {
     // The build, not its client's limits: a client asking other limits joins
@@ -127,6 +128,7 @@ pub(super) fn dedupe_key(req: &BuildRequest, tmp_dir_pack: &[u8]) -> String {
         can_local: None,
         client: None,
         relay_started: false,
+        drv_path: None,
         ..req.clone()
     };
     let mut h = Sha256::new();
@@ -188,6 +190,7 @@ pub(super) fn log_queued(job: &Job, client: u32) {
         system = job.req.system,
         drv = super::naming::drv_name(&job.req).unwrap_or_default(),
         owner = job.req.client.as_deref().unwrap_or_default(),
+        drv_path = job.req.drv_path.as_deref().unwrap_or_default(),
         "queueing build"
     );
 }
@@ -415,6 +418,8 @@ impl AttachSvc {
                     deferred: None,
                 };
                 log_queued(&job, client_id);
+                let of = Of::new(&job);
+                state.record.drv_path(&of, job.req.drv_path.as_deref());
                 Metrics::inc(&state.metrics.submitted);
                 enqueue(&mut *state.queue.lock().await, job);
                 unqueued.queued();

@@ -109,6 +109,7 @@ async fn run_async(build: BuildJson, socket: PathBuf, handoff: Option<PathBuf>) 
         attach_id,
         client: client::named(build.client),
         relay_started: false,
+        drv_path: build.drv_path,
     };
     // Packed once and resent verbatim on every reconnect attempt.
     // Nix places everything the builder consumes in topTmpDir/build.

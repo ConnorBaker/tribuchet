@@ -9,6 +9,7 @@ use super::*;
 use crate::hub::testlog;
 
 mod carry;
+mod drv_path;
 mod sources;
 mod writer;
 

@@ -159,6 +159,26 @@ impl Record {
         self.send(writer.as_ref(), vec![row]);
     }
 
+    /// The row joining build `of` to the client's `.drv` (R1): only
+    /// where build.json carried drvPath. Recorded, never read back.
+    pub(in crate::hub) fn drv_path(&self, of: &Of<'_>, drv_path: Option<&str>) {
+        let Some(drv_path) = drv_path else {
+            return;
+        };
+        let writer = self.writer.lock().unwrap();
+        let values = vec![
+            now_ms().into(),
+            of.build.to_owned().into(),
+            of.key.to_owned().into(),
+            drv_path.to_owned().into(),
+        ];
+        let row = Row {
+            sql: super::INSERT_DRV_PATH,
+            values,
+        };
+        self.send(writer.as_ref(), vec![row]);
+    }
+
     /// Hand `rows` to `writer`, where the record is written, to be
     /// committed in one transaction, in order: they are uncommitted
     /// until the writer commits them, which it never does where the

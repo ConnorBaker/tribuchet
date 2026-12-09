@@ -78,6 +78,11 @@ const INSERT_PROFILE: &str = "INSERT INTO profile (at_ms, id, running_usec, cpu_
 const SOURCE: &str = "CREATE TABLE IF NOT EXISTS source (at_ms INTEGER NOT NULL, \
     id TEXT NOT NULL, sources TEXT NOT NULL)";
 const INSERT_SOURCE: &str = "INSERT INTO source (at_ms, id, sources) VALUES (?, ?, ?)";
+/// The hub's build id joined to the client's `.drv` (build.json's
+/// drvPath, where Nix writes it): added to a record of any version.
+const DRV_PATH: &str = "CREATE TABLE IF NOT EXISTS drv_path (at_ms INTEGER NOT NULL, \
+    id TEXT NOT NULL, key TEXT, drv_path TEXT NOT NULL);";
+const INSERT_DRV_PATH: &str = "INSERT INTO drv_path (at_ms, id, key, drv_path) VALUES (?, ?, ?, ?)";
 
 /// The one table of a record of `user_version` 1 that an earlier hub
 /// wrote without row ids. Another hub wrote 1 with `result` and
@@ -501,6 +506,7 @@ fn take(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<(Connection, Fi
     }
     conn.execute_batch(PROFILE)?;
     conn.execute_batch(SOURCE)?;
+    conn.execute_batch(DRV_PATH)?;
     wal(&conn)?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     Ok(Some((conn, lock, folded.unwrap_or_default())))

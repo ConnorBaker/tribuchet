@@ -19,6 +19,8 @@
 //!   a started run is gone (`losses::lost`), at a fresh take
 //!   (`HubState::take_job`), and where a worker stages afresh a build it
 //!   was handed by key (relay.rs, Error::Relayed).
+//! - build.json's drvPath is logged and recorded, nothing more
+//!   (`Record::drv_path`); it is not in the dedupe key.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

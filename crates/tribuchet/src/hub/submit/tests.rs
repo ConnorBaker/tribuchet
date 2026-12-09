@@ -101,6 +101,16 @@ fn the_client_is_not_in_the_dedupe_key() {
     assert_eq!(dedupe_key(&base_request(), b""), dedupe_key(&named, b""));
 }
 
+/// R1: build.json's drvPath is recorded only; it is not the build.
+#[test]
+fn the_drv_path_is_not_in_the_dedupe_key() {
+    let with = BuildRequest {
+        drv_path: Some("/nix/store/00000000000000000000000000000000-p.drv".into()),
+        ..base_request()
+    };
+    assert_eq!(dedupe_key(&base_request(), b""), dedupe_key(&with, b""));
+}
+
 /// A client's limit makes the build one for workers that apply
 /// limits; a build without one is for any worker of its system.
 #[test]

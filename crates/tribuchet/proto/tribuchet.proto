@@ -424,6 +424,9 @@ message BuildRequest {
   // acknowledged RelayStarted), so no fresh run of it may follow. Not part
   // of the build; refused on any other build.
   bool relay_started = 17;
+  // build.json's drvPath, where Nix writes it: logged and recorded only,
+  // never in the key or admission. Not part of the build.
+  optional string drv_path = 18;
 }
 
 message AttachEvent {
