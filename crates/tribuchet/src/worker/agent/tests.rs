@@ -47,17 +47,17 @@ type Answers = (
 /// are accepted after it and answered before it ends. Kill, Finish and
 /// Cleanup each wait for `work`, so no sweep runs into another's helper.
 #[test]
-fn status_and_adopt_are_answered_while_a_kill_or_finish_works() -> Result<()> {
+fn status_and_adopt_are_answered_while_a_kill_or_finish_works() {
     const ID: &str = "0123456789abcdef0123456789abcdea";
-    let dir = tempfile::tempdir()?;
+    let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("agent.sock");
-    let listener = sockpath::bind(&socket)?;
+    let listener = sockpath::bind(&socket).expect("bind");
     let state_dir = dir.path().join("state");
-    fs::create_dir(&state_dir)?;
+    fs::create_dir(&state_dir).expect("state dir");
     let opts = Options {
         socket: None,
         listen_fd: None,
-        state_dir: state_dir.canonicalize()?,
+        state_dir: state_dir.canonicalize().expect("canonical state dir"),
         worker_uid: None,
         uid_base: None,
         dedicated_uid: false,
@@ -65,7 +65,7 @@ fn status_and_adopt_are_answered_while_a_kill_or_finish_works() -> Result<()> {
     let agent = Arc::new(Agent {
         state_dir: opts.state_dir.clone(),
         worker_uid: getuid().as_raw(),
-        confinement: platform::Confinement::init(&opts)?,
+        confinement: platform::Confinement::init(&opts).expect("confinement"),
         current: Mutex::new(None),
         work: Mutex::new(()),
         dedicated_uid: false,
@@ -75,18 +75,19 @@ fn status_and_adopt_are_answered_while_a_kill_or_finish_works() -> Result<()> {
         let _ = serve(&served, &listener, false);
     });
     let top = dir.path().join("top");
-    fs::create_dir(&top)?;
+    fs::create_dir(&top).expect("top");
     let pack = dir.path().join("top.zst");
-    fs::write(&pack, pack_zstd_dir(&top)?)?;
-    let log = fs::File::create(dir.path().join("build.log"))?;
+    fs::write(&pack, pack_zstd_dir(&top).expect("pack")).expect("write pack");
+    let log = fs::File::create(dir.path().join("build.log")).expect("log");
     let req = start_request(ID, "true".into(), vec![]);
-    let build = AgentBuild::start(&socket, &req, &fs::File::open(&pack)?, &log, None)?;
-    assert_eq!(build.wait_exit()?.exit_code, 0);
+    let pack = fs::File::open(&pack).expect("open pack");
+    let build = AgentBuild::start(&socket, &req, &pack, &log, None).expect("start");
+    assert_eq!(build.wait_exit().expect("exit").exit_code, 0);
 
-    let answers = |c: call::Call| -> Result<Answers> {
+    let answers = |c: call::Call| -> Answers {
         let work = agent.work.lock().unwrap();
-        let conn = sockpath::connect(&socket)?;
-        framing::send_call(&conn, c, &[])?;
+        let conn = sockpath::connect(&socket).expect("connect");
+        framing::send_call(&conn, c, &[]).expect("send");
         let status = current_build(&socket).map_err(|e| chain(&e));
         let adopt = AgentBuild::adopt(&socket, ID)
             .map(|(_, exit)| exit)
@@ -95,14 +96,14 @@ fn status_and_adopt_are_answered_while_a_kill_or_finish_works() -> Result<()> {
         let done = framing::recv_reply(&conn)
             .map(|(r, _)| r)
             .map_err(|e| e.to_string());
-        Ok((status, adopt, done))
+        (status, adopt, done)
     };
     let kill = answers(call::Call::Kill(KillRequest {
         build_id: ID.into(),
-    }))?;
+    }));
     let finish = answers(call::Call::Finish(FinishRequest {
         build_id: ID.into(),
-    }))?;
+    }));
     let answered = || -> Answers {
         (
             Ok(Some(ID.to_string())),
@@ -120,27 +121,30 @@ fn status_and_adopt_are_answered_while_a_kill_or_finish_works() -> Result<()> {
     // replies within AGENT_ANSWER. The reply is read with no socket
     // timeout: a stop or freeze of this process ends a timed read early.
     let work = agent.work.lock().unwrap();
-    let waits = |c: call::Call| -> Result<bool> {
-        let conn = sockpath::connect(&socket)?;
-        framing::send_call(&conn, c, &[])?;
+    let waits = |c: call::Call| -> bool {
+        let conn = sockpath::connect(&socket).expect("connect");
+        framing::send_call(&conn, c, &[]).expect("send");
         let (replied, reply) = mpsc::channel();
         thread::spawn(move || {
             let _ = framing::recv_reply(&conn);
             let _ = replied.send(());
         });
-        Ok(reply.recv_timeout(AGENT_ANSWER) == Err(mpsc::RecvTimeoutError::Timeout))
+        reply.recv_timeout(AGENT_ANSWER) == Err(mpsc::RecvTimeoutError::Timeout)
     };
     let id = || ID.to_string();
-    let kill = waits(call::Call::Kill(KillRequest { build_id: id() }))?;
+    let kill = waits(call::Call::Kill(KillRequest { build_id: id() }));
     assert!(kill, "a Kill replied with `work` held");
-    let finish = waits(call::Call::Finish(FinishRequest { build_id: id() }))?;
+    let finish = waits(call::Call::Finish(FinishRequest { build_id: id() }));
     assert!(finish, "a Finish replied with `work` held");
-    let cleaned = waits(call::Call::Cleanup(CleanupRequest { build_id: id() }))?;
+    let cleaned = waits(call::Call::Cleanup(CleanupRequest { build_id: id() }));
     assert!(cleaned, "a Cleanup replied with `work` held");
     drop(work);
     // Status is read on the accept thread once its Cleanup is done.
-    assert_eq!(current_build(&socket)?, None, "the build after Cleanup");
-    Ok(())
+    assert_eq!(
+        current_build(&socket).expect("Status"),
+        None,
+        "the build after Cleanup"
+    );
 }
 
 /// On a real agent: a producer's socket is in its build
