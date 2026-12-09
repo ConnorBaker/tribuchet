@@ -20,6 +20,7 @@ use crate::hub::{Router, route_loop, testlog, worker_loop};
 use crate::proto::{BuildResult, Register, WorkerMessage, worker_message};
 
 mod late_manifest;
+mod waits;
 
 fn job_with_id(id: &str) -> Job {
     Job {
@@ -440,9 +441,11 @@ async fn a_staging_logs_its_waits_in_microseconds() {
     let state = HubState::for_test(Duration::from_secs(1));
     let job = test_job();
     let sess = WorkerSession::new(chunkio::Bulk(mpsc::channel(1).0));
-    let mut staging = Staging::new(&state, &job, &sess);
-    staging.waits.permit = Duration::from_micros(1500);
-    staging.waits.stream = Duration::from_micros(700);
+    let staging = Staging::new(&state, &job, &sess);
+    *staging.waits.lock().unwrap() = Waits {
+        permit: Duration::from_micros(1500),
+        stream: Duration::from_micros(700),
+    };
     drop(staging);
     let line = testlog::line("needs served");
     assert!(line.ends_with(" permit_us=1500 send_us=700"), "{line}");

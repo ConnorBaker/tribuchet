@@ -23,6 +23,9 @@ impl Staging<'_> {
             .get(&self.sess.session)
             .map(|c| c.max_jobs);
         let idle = self.sess.admission.lock().unwrap().idle();
+        // Where the Need being served waits: a Need never answered shows
+        // apart from a slow link.
+        let (permit_us, send_us) = self.waits_us();
         tracing::info!(
             id = self.job.id,
             worker = self.sess.worker.as_str(),
@@ -30,6 +33,7 @@ impl Staging<'_> {
             computing = self.tasks.len(),
             queued = self.queued.len(),
             serving = self.serving.is_some(),
+            needs_received = self.received,
             needs = self.needs,
             chunks = self.chunks,
             cached = s.cached.load(Relaxed),
@@ -40,7 +44,9 @@ impl Staging<'_> {
             slots = ?slots,
             idle = ?idle,
             worker_agents = worker_agents(slots, idle),
-            "worker has not said the build started"
+            permit_us,
+            send_us,
+            "build not started"
         );
     }
 }

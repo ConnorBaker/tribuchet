@@ -504,7 +504,7 @@ async fn a_report_names_the_sessions_idle_slots() {
         s.to_hub.send(WorkerMessage { msg }).await.unwrap();
         tokio::time::sleep(Duration::from_secs(150)).await;
     }
-    let line = testlog::line("worker has not said the build started");
+    let line = testlog::line("build not started");
     assert!(line.contains("idle=Some(2)"), "{line}");
     // Its two slots as it registered, so some agent is free.
     for field in ["slots=Some(2)", r#"worker_agents="some_free""#] {
