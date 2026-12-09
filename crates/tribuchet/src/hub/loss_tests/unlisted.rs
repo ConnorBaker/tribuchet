@@ -35,7 +35,7 @@ async fn unlisted(finished: bool, cancelled: bool, taker: &str) -> ([(u32, u32);
     let (to_hub, rx) = mpsc::channel(8);
     // No stray is cancelled on this channel: nothing reads it.
     let strays = mpsc::channel(1).0;
-    let loop_task = route_loop(
+    let routes = route_loop(
         rx,
         router.clone(),
         Arc::default(),
@@ -44,7 +44,7 @@ async fn unlisted(finished: bool, cancelled: bool, taker: &str) -> ([(u32, u32);
         "w1".to_owned(),
         strays,
     );
-    tokio::spawn(loop_task);
+    tokio::spawn(routes);
     let sess = session();
     let session = (w1.id, "w1".to_owned(), false);
     let admission = Arc::default();
