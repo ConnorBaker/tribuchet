@@ -293,7 +293,8 @@ pub(super) async fn worker_loop(state: Arc<HubState>, register: Register, ctl: H
                 _ = &mut bulk => break 'outer,
             }
         };
-        let (expected, k) = (state.used.expected(&job.req), Used::key(&job.req));
+        let expected = state.used.expected_of(&job.req, job.sources.as_deref());
+        let k = Used::key(&job.req);
         // Read before this build is routed: its own hold is not in it.
         let owners = job.replay.owners().await;
         // The worker's size is the one it registered; `cores` stays the

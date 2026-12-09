@@ -365,7 +365,7 @@ name ('' where none could be read), the exit code and the usage, the
 build's id, dedupe key and output, the worker that ran it and whether its dispatch was quiet; and
 a `dispatch` row for every dispatch, with the worker, the session's
 admission, what the build is taken to use and from which runs (its
-name's, a prefix's, its class's or a prior) and the worker's cores.
+sources', its name's, a prefix's, its class's or a prior) and the worker's cores.
 It is appended to and never changed, and what the hub learned of
 builds' cores and memory and of workers' speeds is its fold, taken at
 start. Where the worker's CPU arbiter sampled a build, the result's

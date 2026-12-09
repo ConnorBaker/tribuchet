@@ -6,6 +6,7 @@ mod hold;
 mod levels;
 mod memory;
 mod record;
+mod sources;
 
 use crate::hub::link::one_stream;
 use crate::hub::placement::Used;

@@ -75,9 +75,9 @@ impl Record {
     ) {
         let writer = self.writer.lock().unwrap();
         if exit_code == 0 {
-            used.ran(req, Some(usage), on, quiet);
+            used.ran_of(req, Some(usage), (on, quiet), of.sources);
         } else {
-            used.result(req, exit_code, usage);
+            used.result_of(req, exit_code, usage, of.sources);
         }
         let at_ms = now_ms();
         let values = vec![

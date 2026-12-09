@@ -430,9 +430,8 @@ impl<'a> Scan<'a> {
         if self.held_for_key(job) {
             return false;
         }
-        let more = self.used.expect(&job.req);
-        let bytes = self.used.peak(&job.req);
-        let secs = self.used.expected(&job.req).secs;
+        let e = self.used.expected_of(&job.req, job.sources.as_deref());
+        let (more, bytes, secs) = (e.milli, e.bytes, e.secs);
         let serves = |s: &Seat| s.room.caps.serves(&job.req.system, &job.features);
         let largest = self.largest(job);
         let asker = self.seats.iter().position(|s| s.asks);

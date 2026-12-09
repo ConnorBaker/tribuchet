@@ -192,12 +192,14 @@ const INSERT_DISPATCH: &str = "INSERT INTO dispatch (at_ms, build, key, worker, 
     expect_secs, oom_runs, load_mem, load_cores, memory, cores) \
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
-/// Which build a row is of: its id, dedupe key and features.
+/// Which build a row is of: its id, dedupe key and features, and its
+/// sources' digest where the hub's daemon gave one.
 #[derive(Default)]
 pub(in crate::hub) struct Of<'a> {
     pub(in crate::hub) build: &'a str,
     pub(in crate::hub) key: &'a str,
     pub(in crate::hub) features: &'a [String],
+    pub(in crate::hub) sources: Option<&'a str>,
 }
 
 impl<'a> Of<'a> {
@@ -206,6 +208,7 @@ impl<'a> Of<'a> {
             build: &job.id,
             key: &job.key,
             features: &job.features,
+            sources: job.sources.as_deref(),
         }
     }
 }
