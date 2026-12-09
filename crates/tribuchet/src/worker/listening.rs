@@ -129,13 +129,13 @@ mod tests {
     /// probe returns it).
     #[test]
     fn an_agent_that_is_a_symlink_of_another_name_is_set_aside() {
-        let dir = tempfile::tempdir().expect("a temporary directory");
+        let dir = tempfile::tempdir().expect("tempdir");
         let (bound, agent) = (dir.path().join("a.sock"), dir.path().join("1.sock"));
-        fs::write(&bound, "").expect("the bound socket file");
-        symlink(&bound, &agent).expect("the agent's symlink");
+        fs::write(&bound, "").expect("socket file");
+        symlink(&bound, &agent).expect("symlink");
         let listed = bound.display();
         let table = format!("ffff8881: 00000002 00000000 00010000 0001 01 12345 {listed}\n");
-        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![agent.clone()]).expect("a test worker");
+        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![agent.clone()]).expect("worker context");
         set_aside(&ctx, &table);
         assert_eq!(ctx.agents.down_sockets(), [agent], "symlinked agent kept");
     }
@@ -145,12 +145,12 @@ mod tests {
     /// to the build started on it, not set aside.
     #[test]
     fn an_agent_whose_path_holds_a_newline_is_left_to_its_start() {
-        let dir = tempfile::tempdir().expect("a temporary directory");
+        let dir = tempfile::tempdir().expect("tempdir");
         let agent = dir.path().join("1\nx.sock");
-        fs::write(&agent, "").expect("the agent's socket file");
+        fs::write(&agent, "").expect("socket file");
         let listed = agent.display();
         let table = format!("ffff8881: 00000002 00000000 00010000 0001 01 12345 {listed}\n");
-        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![agent]).expect("a test worker");
+        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![agent]).expect("worker context");
         set_aside(&ctx, &table);
         let down = ctx.agents.down_sockets();
         assert_eq!(
