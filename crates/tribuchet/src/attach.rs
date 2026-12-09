@@ -9,7 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::future;
 use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Once;
@@ -17,9 +19,9 @@ use std::time::Duration;
 
 use hyper_util::rt::TokioIo;
 use tokio::sync::mpsc;
-use tonic::Code;
 use tonic::metadata::MetadataMap;
 use tonic::transport::{Channel, Endpoint, Uri};
+use tonic::{Code, Streaming};
 use tower::service_fn;
 
 use crate::build_json::{BuildJson, flag, required_system_features};
@@ -27,18 +29,20 @@ use crate::chunkio;
 use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::nar;
 use crate::proto::{
-    BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, MAX_MSG_SIZE, OutputNar,
-    TmpDirChunk, attach_event, attach_hub_client::AttachHubClient, build_message, producer,
+    AttachEvent, BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, MAX_MSG_SIZE,
+    OutputNar, RelayStarted, TmpDirChunk, attach_event, attach_hub_client::AttachHubClient,
+    build_message, producer,
 };
 use crate::rt;
 use crate::tmpdir;
 
 mod client;
 
-pub fn run(build_json: &Path, socket: &Path) -> Result<()> {
+pub fn run(build_json: &Path, socket: &Path, handoff: Option<&Path>) -> Result<()> {
     let build = BuildJson::load(build_json)?;
     let rt = rt::runtime("trib-attach").map_err(err_ctx("creating the tokio runtime"))?;
-    let code = rt.block_on(run_async(build, socket.to_owned()))?;
+    let handoff = handoff.map(Path::to_owned);
+    let code = rt.block_on(run_async(build, socket.to_owned(), handoff))?;
     // Unix exposes only the low 8 bits of the exit status; never let a
     // nonzero code collapse to an observed 0.
     process::exit(if code != 0 && code.trailing_zeros() >= 8 {
@@ -54,7 +58,14 @@ pub fn run(build_json: &Path, socket: &Path) -> Result<()> {
 const RECONNECT_ATTEMPTS: u32 = 30;
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
-async fn run_async(build: BuildJson, socket: PathBuf) -> Result<i32> {
+/// What attach says of a producer whose client's Nix cannot build it
+/// itself: a lost run of it, once it reached the
+/// client, could only fail; so it never starts.
+pub(crate) const PRODUCER_REFUSED: &str = "tribuchet refuses a dynamic-derivation producer \
+    (builder-rpc-v0) that this Nix cannot build itself (build.json canBuildLocally: false): \
+    once its run reached this Nix, a lost run could only fail the build";
+
+async fn run_async(build: BuildJson, socket: PathBuf, handoff: Option<PathBuf>) -> Result<i32> {
     if build
         .real_store_dir
         .as_deref()
@@ -67,16 +78,20 @@ async fn run_async(build: BuildJson, socket: PathBuf) -> Result<i32> {
     let told = build.fixed_output(attrs.as_ref());
     let fixed_output = sends_fixed_output(told);
     let required_features = required_system_features(&build.env, attrs.as_ref());
-    if producer(&required_features) {
-        // Attach relays no producer's socket to a worker's run, so Nix
-        // builds it itself, as when no worker serves its system.
-        tracing::info!("a dynamic-derivation producer; declining so Nix builds it");
+    let ControlFlow::Continue(mut relay) = relay::of(&build, handoff).map_err(err_msg)? else {
+        tracing::info!("no handoff socket on this host; declining a producer so Nix builds it");
         return Ok(DECLINE_EXIT_CODE);
-    }
+    };
+    // A producer's goal is this attach's: another never joins its run.
+    let attach_id = if producer(&required_features) {
+        relay::attach_id()
+    } else {
+        Vec::new()
+    };
     let local_networking = flag(&build.env, attrs.as_ref(), "__darwinAllowLocalNetworking");
     let can_local = sends_can_local(told, build.can_build_locally);
     tracing::info!(fixed_output, can_local, system = %build.system, "submitting build");
-    let req = BuildRequest {
+    let mut req = BuildRequest {
         system: build.system,
         builder: build.builder,
         args: build.args,
@@ -91,7 +106,7 @@ async fn run_async(build: BuildJson, socket: PathBuf) -> Result<i32> {
         timeout_secs: build.timeout,
         max_silent_secs: build.max_silent_time,
         can_local,
-        attach_id: Vec::new(),
+        attach_id,
         client: client::named(build.client),
         relay_started: false,
     };
@@ -102,7 +117,11 @@ async fn run_async(build: BuildJson, socket: PathBuf) -> Result<i32> {
         move || tmpdir::pack_zstd_dir(&dir)
     })
     .await??;
-    let expected_outputs: Vec<String> = req.outputs.values().cloned().collect();
+    // A producer's outputs are what it submits to Nix itself.
+    let expected_outputs: Vec<String> = match relay {
+        Some(_) => Vec::new(),
+        None => req.outputs.values().cloned().collect(),
+    };
 
     // The hub holds no durable state of a build (its build record is
     // of results): when it restarts mid-build we
@@ -112,12 +131,15 @@ async fn run_async(build: BuildJson, socket: PathBuf) -> Result<i32> {
     let mut attempts = 0u32;
     let mut written = HashSet::new();
     loop {
+        // Once the hub acknowledged it, every resubmission says so.
+        req.relay_started = relay.as_ref().is_some_and(|r| r.gate.acked());
         match attempt_build(
             &req,
             &tmp_dir_pack,
             connect(&socket).await,
             &expected_outputs,
             &mut written,
+            relay.as_mut(),
         )
         .await?
         {
@@ -219,6 +241,7 @@ async fn attempt_build(
     hub: Result<Channel>,
     expected_outputs: &[String],
     written: &mut HashSet<String>,
+    mut relay: Option<&mut relay::Relay>,
 ) -> Result<Outcome> {
     let channel = match hub {
         Ok(c) => c,
@@ -233,10 +256,15 @@ async fn attempt_build(
     // not build failures.
     ready_marker()?;
 
-    let mut stream = match client
-        .build(tokio_stream::iter(submission(req, tmp_dir_pack)))
-        .await
-    {
+    // Kept open by a producer's attach, which sends RelayStarted on it
+    // later; any other's ends after the submission, as it always did.
+    let (tx, rx) = mpsc::channel(4);
+    let tx = relay.is_some().then_some(tx);
+    let requests = tokio_stream::StreamExt::chain(
+        tokio_stream::iter(submission(req, tmp_dir_pack)),
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+    );
+    let mut stream = match client.build(requests).await {
         Ok(s) if limits_dropped(req, s.metadata()) => {
             tracing::info!("hub does not take the build's limits; declining so Nix counts them");
             return Ok(Outcome::Done(DECLINE_EXIT_CODE));
@@ -249,9 +277,11 @@ async fn attempt_build(
     };
 
     let mut unpackers: HashMap<String, Unpacker> = HashMap::default();
+    // RelayStarted sent for the splice waiting at the gate (next_event).
+    let mut told = false;
 
     loop {
-        let ev = match stream.message().await {
+        let ev = match next_event(&mut stream, relay.as_deref(), tx.as_ref(), &mut told).await {
             Ok(Some(ev)) => ev,
             // Stream ended or broke without a result: the hub went
             // away; clean up partial output trees and resubmit.
@@ -270,6 +300,11 @@ async fn attempt_build(
                 return Err(err_ctx("build event stream")(e));
             }
         };
+        if let (Some(relay), Some(event)) = (relay.as_mut(), &ev.event) {
+            // After a RelayReady, a splice still waiting asks again.
+            told &= !matches!(event, attach_event::Event::RelayReady(_));
+            relay.event(event).await;
+        }
         match ev.event {
             Some(attach_event::Event::Log(data)) => {
                 io::stderr().write_all(&data)?;
@@ -329,6 +364,38 @@ fn refuse_decline_over_output(expected: &[String]) -> Result<()> {
 mod decline_tests;
 #[cfg(test)]
 mod limit_tests;
+
+/// The hub's next event on `stream`. Before it, once (`told`), while a
+/// splice of the run `relay` holds waits at the gate: RelayStarted naming
+/// that run, so the hub never takes a splice of a run gone for one of
+/// this run.
+async fn next_event(
+    stream: &mut Streaming<AttachEvent>,
+    relay: Option<&relay::Relay>,
+    tx: Option<&mpsc::Sender<BuildMessage>>,
+    told: &mut bool,
+) -> Result<Option<AttachEvent>, tonic::Status> {
+    loop {
+        let asked = async {
+            match relay {
+                Some(r) if !*told => r.gate.asked().await,
+                _ => future::pending().await,
+            }
+        };
+        tokio::select! {
+            m = stream.message() => return m,
+            () = asked => {
+                *told = true;
+                let token = relay.and_then(relay::Relay::token);
+                if let (Some(tx), Some(handoff_token)) = (tx, token) {
+                    let started = RelayStarted { handoff_token };
+                    let msg = Some(build_message::Msg::RelayStarted(started));
+                    let _ = tx.send(BuildMessage { msg }).await;
+                }
+            }
+        }
+    }
+}
 
 /// Deliberate hub rejections (no capable worker, bad request, output
 /// path conflict) are final; everything else is the transport dying
@@ -429,6 +496,8 @@ async fn cleanup_unpackers(unpackers: &mut HashMap<String, Unpacker>) {
         let _ = task.await;
     }
 }
+
+mod relay;
 
 #[cfg(test)]
 mod tests;

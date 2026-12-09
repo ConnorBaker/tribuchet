@@ -141,7 +141,7 @@ async fn a_decline_leaves_no_output_tree_attach_wrote() {
         "outputs": {"earlier": earlier, "whole": whole, "part": part},
     });
     let build = serde_json::from_value(build).unwrap();
-    let code = run_async(build, socket).await.unwrap();
+    let code = run_async(build, socket, None).await.unwrap();
     assert_eq!(code, DECLINE_EXIT_CODE);
     let left = [earlier, whole, part].map(|p| fs::symlink_metadata(&p).map(|_| p).ok());
     assert_eq!(left, [None, None, None], "trees left");
@@ -163,6 +163,6 @@ async fn a_producer_is_declined_before_any_hub() {
     });
     let build = serde_json::from_value(build).unwrap();
     let no_hub = dir.path().join("no-hub.sock");
-    let code = run_async(build, no_hub).await;
+    let code = run_async(build, no_hub, None).await;
     assert_eq!(code.map_err(|e| e.to_string()), Ok(DECLINE_EXIT_CODE));
 }

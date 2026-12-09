@@ -46,6 +46,7 @@ async fn outcome(dir: &Path, code: i32, out: &Path) -> Result<Outcome> {
         connect(&socket).await,
         &expected,
         &mut written,
+        None,
     )
     .await
 }
