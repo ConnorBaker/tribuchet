@@ -509,9 +509,9 @@ async fn supervise_job(
         Ok(usage) => {
             state.finish(&job).await;
             drop(running);
-            // Settled first: the lookup waits on the daemon with no bound.
             if let Some(u) = usage {
-                sources::learn(&state, &job.req, &u, &worker.1).await;
+                let sources = job.sources.as_deref();
+                state.used.follow(&job.req, &u, &worker.1, sources);
             }
             return;
         }

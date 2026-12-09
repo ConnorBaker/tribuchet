@@ -108,6 +108,7 @@ async fn a_decommissioned_worker_is_unlisted_forgotten_and_not_awaited() {
         queued_at: Instant::now(),
         loss: None,
         deferred: None,
+        sources: None,
     };
     state.queue.lock().await.push_back(job);
     state.fail_unservable().await;

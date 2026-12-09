@@ -28,6 +28,7 @@ async fn client_sees(exit_code: i32) -> (String, i32) {
         queued_at: Instant::now(),
         loss: None,
         deferred: None,
+        sources: None,
     };
     let mut client = job.replay.subscribe().await;
     let (out_tx, _out_rx) = mpsc::channel(1);

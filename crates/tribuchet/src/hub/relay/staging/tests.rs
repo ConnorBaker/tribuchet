@@ -62,6 +62,7 @@ pub(in crate::hub) fn test_job() -> Job {
         queued_at: Instant::now(),
         loss: None,
         deferred: None,
+        sources: None,
     }
 }
 

@@ -462,6 +462,7 @@ mod tests {
             queued_at: Instant::now(),
             loss: None,
             deferred: None,
+            sources: None,
         }
     }
 

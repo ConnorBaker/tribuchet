@@ -19,6 +19,7 @@ use super::metrics::Metrics;
 use super::placement::enqueue;
 use super::producer;
 use super::shadow::{Attached, Client};
+use super::sources;
 use super::state::{HubState, Inflight, Job, Replay, Servability, WorkerCaps};
 use crate::proto::{
     AttachEvent, BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, NETWORK,
@@ -281,6 +282,22 @@ impl AttachSvc {
         self.admit_from(req, tmp_dir_pack, None).await
     }
 
+    /// `req` admitted, once its build is queued: the push follows the
+    /// sources lookup, which `sources::of` ends by DAEMON_ANSWER.
+    #[cfg(test)]
+    pub(super) async fn queued(&self, req: BuildRequest) -> Response<BuildStream> {
+        let before = self.state.queue.lock().await.len();
+        let admitted = self.admit(req, Vec::new()).await.unwrap();
+        let pushed = async {
+            while self.state.queue.lock().await.len() == before {
+                tokio::task::yield_now().await;
+            }
+        };
+        let bound = tokio::time::timeout(super::relay::DAEMON_ANSWER, pushed);
+        assert!(bound.await.is_ok(), "not queued");
+        admitted
+    }
+
     /// Admit a submission read off its stream: decline it, join the build
     /// in flight with its key, or queue it. What a producer's attach sends
     /// after it (`inbound`) goes to `producer::relay_reader`.
@@ -372,37 +389,72 @@ impl AttachSvc {
             let client = || self.state.shadow.submit(&key, sys, can_local);
             let joined = replay.join(can_local, owner.clone(), client).await;
             let (rx, client) = joined.expect("a build answered before it was listed");
-            let path = self.state.used.path(&req);
-            let joined = replay.clone();
-            let job = Job {
-                id,
-                key,
-                req,
-                tmp_dir_pack,
-                features,
-                path,
-                replay,
-                listing: Mutex::new(Some(listing)),
-                attempts: 0,
-                transport_losses: 0,
-                queued_at: Instant::now(),
-                loss: None,
-                deferred: None,
-            };
-            log_queued(&job, client.id);
-            Metrics::inc(&self.state.metrics.submitted);
-            enqueue(&mut *self.state.queue.lock().await, job);
-            self.state.notify.notify_waiters();
+            // Listed, the build is queued whatever becomes of this handler,
+            // as a client may join it from now on: the lookup and the push
+            // are a task, begun before this handler next yields, that no
+            // cancelled submission drops. This handler's client joined
+            // first, so the push's sweep cannot end the build before it.
+            // A joining submission looks nothing up.
+            let (state, joined, client_id) = (self.state.clone(), replay.clone(), client.id);
+            tokio::spawn(async move {
+                let unqueued = Unqueued(Some((id.clone(), replay.clone())));
+                let sources = sources::of(&state.daemon_pool, &req).await;
+                let path = state.used.path(&req);
+                let job = Job {
+                    id,
+                    key,
+                    req,
+                    tmp_dir_pack,
+                    features,
+                    path,
+                    sources,
+                    replay,
+                    listing: Mutex::new(Some(listing)),
+                    attempts: 0,
+                    transport_losses: 0,
+                    queued_at: Instant::now(),
+                    loss: None,
+                    deferred: None,
+                };
+                log_queued(&job, client_id);
+                Metrics::inc(&state.metrics.submitted);
+                enqueue(&mut *state.queue.lock().await, job);
+                unqueued.queued();
+                state.notify.notify_waiters();
+                // Close the check-then-queue race: the last capable worker
+                // may have disconnected (and swept the queue) between the
+                // capability check above and this push.
+                state.fail_unservable().await;
+            });
             break (rx, client, joined);
         };
         if let Some(inbound) = relayed {
             tokio::spawn(producer::relay_reader(inbound, replay, key_for_reader));
         }
-        // Close the check-then-queue race: the last capable worker may
-        // have disconnected (and swept the queue) between the capability
-        // check above and the push.
-        self.state.fail_unservable().await;
         Ok(marked(Attached::new(rx, client)))
+    }
+}
+
+/// A listed build's replay, until its build is queued: should the task
+/// that queues it end first (a panic), the build ends, unlisted as its
+/// listing drops, so that no client waits on it forever.
+struct Unqueued(Option<(String, Arc<Replay>)>);
+
+impl Unqueued {
+    fn queued(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unqueued {
+    fn drop(&mut self) {
+        let Some((id, replay)) = self.0.take() else {
+            return;
+        };
+        tracing::error!(id, "a listed build was never queued; ending it");
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { replay.finish().await });
+        }
     }
 }
 

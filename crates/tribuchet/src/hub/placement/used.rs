@@ -10,6 +10,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::iter;
+#[cfg(test)]
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -258,6 +260,16 @@ impl Used {
         let mut follows = self.follows.lock().unwrap();
         let inputs = &req.input_paths;
         follows.learn(&key, sources, ms.unwrap_or(u64::MAX), outputs, inputs);
+    }
+
+    /// Poisons the lock `path` takes, as a panic while holding it would.
+    #[cfg(test)]
+    pub(in crate::hub) fn poison(&self) {
+        let held = AssertUnwindSafe(|| {
+            let _held = self.follows.lock().unwrap();
+            panic!("poisoning the follows lock");
+        });
+        assert!(catch_unwind(held).is_err());
     }
 
     /// The running time learned to follow a build of `req`'s name.

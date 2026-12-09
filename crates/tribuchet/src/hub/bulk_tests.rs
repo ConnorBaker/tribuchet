@@ -50,6 +50,7 @@ fn job(n: usize, chunks: usize) -> Job {
         loss: None,
         queued_at: Instant::now(),
         deferred: None,
+        sources: None,
     }
 }
 

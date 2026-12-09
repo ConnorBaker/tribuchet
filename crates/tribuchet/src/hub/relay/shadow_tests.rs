@@ -56,6 +56,7 @@ fn hub(held: Vec<HeldRun>) -> (HubState, Job, Client) {
         queued_at: Instant::now(),
         loss: None,
         deferred: None,
+        sources: None,
     };
     (state, job, client)
 }

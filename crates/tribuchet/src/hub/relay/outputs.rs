@@ -230,6 +230,7 @@ mod tests {
             queued_at: Instant::now(),
             loss: None,
             deferred: None,
+            sources: None,
         };
         let data = b"an output chunk".to_vec();
         let hash: Hash = *blake3::hash(&data).as_bytes();

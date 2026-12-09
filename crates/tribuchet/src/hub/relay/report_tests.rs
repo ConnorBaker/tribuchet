@@ -48,6 +48,7 @@ async fn run_job_sums_a_started_builds_needs_once() {
             queued_at: Instant::now(),
             loss: None,
             deferred: None,
+            sources: None,
         };
         let (out_tx, _out_rx) = mpsc::channel(8);
         let (in_tx, ctl) = mpsc::unbounded_channel();

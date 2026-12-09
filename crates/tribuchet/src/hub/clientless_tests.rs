@@ -72,6 +72,7 @@ async fn queue(state: &HubState, id: &str, key: &str) -> (Client, Arc<Replay>) {
         queued_at: Instant::now(),
         loss: None,
         deferred: None,
+        sources: None,
     });
     state.notify.notify_waiters();
     (client, replay)

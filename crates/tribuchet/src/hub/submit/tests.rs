@@ -161,7 +161,7 @@ async fn a_limit_is_declined_where_no_worker_applies_it() {
         "{note:?}"
     );
     assert_eq!(events.try_recv().unwrap().unwrap().event, Some(code));
-    let _client = svc.admit(base_request(), Vec::new()).await.unwrap();
+    let _client = svc.queued(base_request()).await;
     assert!(svc.state.queue.lock().await[0].features.is_empty());
 }
 
@@ -181,6 +181,14 @@ async fn each_client_of_a_build_says_whether_its_nix_builds_it() {
         let admitted = tokio::time::timeout(Duration::from_secs(10), svc.admit(req, Vec::new()));
         clients.push(admitted.await.expect("joined no build").unwrap());
     }
+    // The first client's build is pushed by its own task (admit_from).
+    let pushed = async {
+        while svc.state.queue.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    };
+    let pushed = tokio::time::timeout(Duration::from_secs(10), pushed).await;
+    assert!(pushed.is_ok(), "never queued");
     assert_eq!(svc.state.queue.lock().await.len(), 1, "not one build");
     let replay = svc.state.queue.lock().await[0].replay.clone();
     let decline = vec![attach_event::Event::ExitCode(DECLINE_EXIT_CODE)];
@@ -204,7 +212,7 @@ fn client_in(line: &str) -> u32 {
 async fn each_client_is_logged_with_its_number_as_it_comes_and_leaves() {
     testlog::capture();
     let svc = hub(&[&worker(&[])]);
-    let first = svc.admit(base_request(), Vec::new()).await.unwrap();
+    let first = svc.queued(base_request()).await;
     let queued = testlog::line("queueing build");
     let key = dedupe_key(&base_request(), b"");
     assert!(queued.contains(&key), "{queued}");
@@ -246,7 +254,7 @@ async fn a_decline_for_want_of_a_worker_is_a_defer_in_the_core() {
 #[tokio::test]
 async fn a_limit_is_admitted_for_a_worker_that_applies_it() {
     let svc = hub(&[&worker(&[CLIENT_LIMITS])]);
-    let admitted = svc.admit(limited(), Vec::new()).await.unwrap();
+    let admitted = svc.queued(limited()).await;
     assert_eq!(svc.state.queue.lock().await[0].features, [CLIENT_LIMITS]);
     assert!(admitted.metadata().contains_key(CLIENT_LIMITS));
 }
@@ -263,7 +271,7 @@ async fn a_held_key_hands_no_limit_to_a_worker_predating_limits() {
         required_features: vec!["kvm".into()],
         ..limited()
     };
-    let _client = svc.admit(req.clone(), Vec::new()).await.unwrap();
+    let _client = svc.queued(req.clone()).await;
     let key = dedupe_key(&req, b"");
     state.held.lock().unwrap().insert(1, [key].into());
     assert!(
@@ -288,7 +296,7 @@ async fn a_held_key_without_a_limit_stays_with_its_holder() {
         required_features: vec!["kvm".into()],
         ..base_request()
     };
-    let _client = svc.admit(req.clone(), Vec::new()).await.unwrap();
+    let _client = svc.queued(req.clone()).await;
     let key = dedupe_key(&req, b"");
     state.held.lock().unwrap().insert(1, [key].into());
     assert!(
@@ -313,7 +321,7 @@ async fn a_held_key_with_a_limit_stays_with_a_holder_that_applies_it() {
         required_features: vec!["kvm".into()],
         ..limited()
     };
-    let _client = svc.admit(req.clone(), Vec::new()).await.unwrap();
+    let _client = svc.queued(req.clone()).await;
     let key = dedupe_key(&req, b"");
     state.held.lock().unwrap().insert(1, [key].into());
     assert!(

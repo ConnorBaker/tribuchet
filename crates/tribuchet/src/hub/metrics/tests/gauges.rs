@@ -22,6 +22,7 @@ async fn system_gauges_show_queued_running_and_slots() {
         queued_at: Instant::now(),
         loss: None,
         deferred: None,
+        sources: None,
     };
     state.queue.lock().await.push_back(job("x86_64-linux"));
     state.queue.lock().await.push_back(job("x86_64-linux"));

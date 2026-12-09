@@ -47,6 +47,7 @@ async fn joins_late() {
         queued_at: Instant::now(),
         loss: None,
         deferred: None,
+        sources: None,
     };
     let (out_tx, _out_rx) = mpsc::channel(8);
     let (in_tx, bulk) = mpsc::channel(8);

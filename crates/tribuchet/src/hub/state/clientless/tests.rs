@@ -30,6 +30,7 @@ fn job(n: usize, replay: Arc<Replay>) -> Job {
         queued_at: Now::now(),
         loss: None,
         deferred: None,
+        sources: None,
     }
 }
 

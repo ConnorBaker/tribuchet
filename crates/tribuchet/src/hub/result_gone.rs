@@ -25,6 +25,7 @@ fn job(n: usize, replay: Arc<Replay>) -> Job {
         queued_at: Instant::now(),
         loss: None,
         deferred: None,
+        sources: None,
     }
 }
 

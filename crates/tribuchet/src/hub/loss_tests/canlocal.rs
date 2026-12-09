@@ -89,7 +89,7 @@ async fn a_client_after_the_decision_starts_a_build_of_its_own() {
         can_local: Some(can_local),
         ..Default::default()
     };
-    let _other = svc.admit(req(false), Vec::new()).await.unwrap();
+    let _other = svc.queued(req(false)).await;
     let job = state.queue.lock().await.pop_front().expect("queued");
     job.replay.decide(Vec::new(), true, false, |_, _| {}).await;
     let late = svc.admit(req(true), Vec::new());
@@ -99,6 +99,14 @@ async fn a_client_after_the_decision_starts_a_build_of_its_own() {
     state.finish(&job).await;
     let late = tokio::time::timeout(Duration::from_secs(10), late).await;
     assert!(late.expect("no build of its own").is_ok(), "refused");
+    // Its build is pushed by its own task (submit.rs admit_from).
+    let pushed = async {
+        while state.queue.lock().await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    };
+    let pushed = tokio::time::timeout(Duration::from_secs(10), pushed).await;
+    assert!(pushed.is_ok(), "no build of its own");
     assert_eq!(state.queue.lock().await.len(), 1, "no build of its own");
 }
 
@@ -225,7 +233,7 @@ async fn a_given_up_build_answers_its_clients_in_the_core_as_in_the_hub() {
             fixed_output,
             ..Default::default()
         };
-        let _local = svc.admit(req(!fixed_output), Vec::new()).await.unwrap();
+        let _local = svc.queued(req(!fixed_output)).await;
         let _other = svc.admit(req(false), Vec::new()).await.unwrap();
         let mut job = state.queue.lock().await.pop_front().expect("queued");
         job.transport_losses = MAX_TRANSPORT_LOSSES + 1;
