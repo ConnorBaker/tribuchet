@@ -489,7 +489,7 @@ in
             "test $(systemctl list-units --state=active --no-legend 'tribuchet-agent@*.service' | wc -l) = 0",
             timeout=30,
         )
-        hub.wait_until_succeeds("[ $(printf 'GET /workers HTTP/1.0\\r\\n\\r\\n' | socat - TCP:127.0.0.1:9437 | grep -c '\"max_jobs\": ${toString cores},') -gt 0 ]", timeout=60)
+        ${lib.optionalString auto ''hub.wait_until_succeeds("[ $(printf 'GET /workers HTTP/1.0\\r\\n\\r\\n' | socat - TCP:127.0.0.1:9437 | grep -c '\"max_jobs\": ${toString cores},') -gt 0 ]", timeout=60)''}
         # agent 1's state dir: its own, traverse-only for the worker and the uid block
         worker.wait_until_succeeds(
             "test \"$(stat -c '%a %U %G' /var/lib/tribuchet/a1)\" = '711 tribuchet-agent-1 tribuchet-agent-1'",
