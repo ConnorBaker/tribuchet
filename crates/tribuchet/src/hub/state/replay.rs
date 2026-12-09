@@ -529,5 +529,8 @@ impl Drop for Replay {
 }
 
 #[cfg(test)]
+#[path = "replay/hold.rs"]
+mod hold;
+#[cfg(test)]
 #[path = "replay/tests.rs"]
 mod tests;
