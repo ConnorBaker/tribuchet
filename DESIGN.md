@@ -869,6 +869,10 @@ objects and submits its outputs while it runs.
 * Detection: a build is a producer iff its requiredSystemFeatures has
   `builder-rpc-v0` (`proto::producer`, which attach and the hub ask).
   `NIX_REMOTE` never decides: a recursive-nix build has one too.
+* Late join: the hub replays to a client that joins a producer's
+  build in flight the latest fresh RelayReady and each resume's after
+  it, none of a run a fresh start replaced; every other event goes as
+  published.
 * A client joining a producer in flight skips a replaced run's
   RelayReady only if it was published before the client joined: one
   published after it joined goes to it as published, even one a fresh
@@ -935,3 +939,9 @@ objects and submits its outputs while it runs.
   which the hub sends the worker in the assignment and the build's
   attach in RelayReady, and never logs. A resume retokens the run. An
   empty token names no run.
+* Handoff expiry: a worker reports `handoff_expired` for a producer's
+  run whose listener no attach fetched in time. The hub acknowledges
+  that result and settles it as a loss before the first byte, in
+  transport (how the farm moved it, never counted against the build's
+  attempts), and requeues the build, or gives it up past the transport
+  cap.
