@@ -183,6 +183,10 @@ pub(super) async fn run_job(
                 state.shadow.started(s.run.as_ref());
                 producer::relay_ready(job, &token, true).await;
             }
+            worker_message::Msg::ResultGone(g) => {
+                state.shadow.gone("result gone", g.run.as_ref());
+                return Err(Error::ResultGone);
+            }
             worker_message::Msg::Log(l) => {
                 job.replay.publish(attach_event::Event::Log(l.data)).await;
             }

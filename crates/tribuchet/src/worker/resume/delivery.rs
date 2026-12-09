@@ -525,7 +525,7 @@ pub(in crate::worker) fn serve_chunks(
         .unwrap()
         .iter()
         .find(|(_, e)| e.build_id == build_id)
-        .and_then(|(key, e)| Some((key.clone(), e.finished.clone()?)));
+        .and_then(|(key, e)| Some((key.clone(), e.finished.clone()?, e.run)));
     let (ctx, hashes) = (ctx.clone(), hashes.to_vec());
     tokio::task::spawn_blocking(move || {
         answer_need(&ctx, held, build_id, &hashes, (&out_tx, &bulk));
@@ -536,15 +536,17 @@ pub(in crate::worker) fn serve_chunks(
 /// there is no result or it cannot be served (its frames unreadable, a
 /// hash outside its recipes). A result that cannot be served is
 /// forgotten first, so no later assignment of its key adopts it again.
-/// One whose session closed meanwhile stays, for the next.
+/// One whose session closed meanwhile stays, for the next. ResultGone
+/// names the run held.
 fn answer_need(
     ctx: &WorkerCtx,
-    held: Option<(String, Arc<FinishedBuild>)>,
+    held: Option<(String, Arc<FinishedBuild>, Option<RunId>)>,
     build_id: String,
     hashes: &[u8],
     (out_tx, bulk): (&mpsc::Sender<WorkerMessage>, &mpsc::Sender<WorkerMessage>),
 ) {
-    if let Some((key, fin)) = held {
+    let run = held.as_ref().and_then(|h| h.2);
+    if let Some((key, fin, _)) = held {
         let res = parse_hashes(hashes)
             .and_then(|needed| send_chunks(&fin, &build_id, needed.into_iter().collect(), bulk));
         match res {
@@ -559,7 +561,7 @@ fn answer_need(
     } else {
         tracing::warn!(id = build_id, "chunk request for an unknown build");
     }
-    let gone = worker_message::Msg::ResultGone(ResultGone { build_id });
+    let gone = worker_message::Msg::ResultGone(ResultGone { build_id, run });
     let _ = out_tx.blocking_send(msg(gone));
 }
 

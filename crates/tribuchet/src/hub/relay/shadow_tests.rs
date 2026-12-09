@@ -16,8 +16,8 @@ use crate::hub::state::{HubState, Job, Replay};
 use crate::hub::testlog;
 use crate::proto::worker_message::Msg;
 use crate::proto::{
-    BuildRequest, BuildResult, ChunkFrame, HeldRun, HubMessage, Need, Register, Resumed, RunId,
-    Started, SystemCaps, hub_message,
+    BuildRequest, BuildResult, ChunkFrame, HeldRun, HubMessage, Need, Register, ResultGone,
+    Resumed, RunId, Started, SystemCaps, hub_message,
 };
 
 const SYS: Sys = ("x86_64-linux", &[]);
@@ -170,6 +170,21 @@ async fn a_run_cancelled_clientless_is_aborted_in_the_core() {
     };
     run(&state, &job, |run| vec![started(&run)], given_up).await;
     assert_eq!(state.shadow.live(&key()), Some(false));
+}
+
+/// A run whose worker says its result is gone ended with no known cause
+/// after it started: the core runs its key alone.
+#[tokio::test]
+async fn a_run_whose_result_is_gone_isolates_its_key() {
+    let (state, job, _client) = hub(vec![]);
+    let _reads = job.replay.subscribe_as(false).await;
+    let gone = |run: RunId| {
+        let first = started(&run);
+        let (build_id, run) = ("j".into(), Some(run));
+        vec![first, Msg::ResultGone(ResultGone { build_id, run })]
+    };
+    run(&state, &job, gone, async {}).await;
+    assert_eq!(state.shadow.isolated(&key()), Some(true));
 }
 
 /// The hub's verdict on a build is in the warning a divergence there logs:
