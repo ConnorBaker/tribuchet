@@ -132,3 +132,31 @@ async fn a_resumed_build_its_worker_stops_listing_is_requeued() {
         "taken by w2"
     );
 }
+
+/// A key a worker session lists as held is honoured once: no second
+/// build of it goes to the session until a heartbeat lists the key
+/// again. A listed key is never read as unlisted, taken or not.
+#[tokio::test]
+async fn a_held_key_is_honoured_once_per_listing() {
+    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+    let w1 = register(&state, "w1", &["k1"]);
+    for _ in 0..3 {
+        state.queue.lock().await.push_back(job(Arc::default()));
+    }
+    assert!(state.take_job_by_key(&w1.caps, w1.id).await.is_some());
+    let twice = state.take_job_by_key(&w1.caps, w1.id).await;
+    assert!(twice.is_none(), "one held build handed out twice");
+    let (to_hub, rx) = mpsc::channel(1);
+    to_hub.try_send(heartbeat(&["k1"])).unwrap();
+    drop(to_hub);
+    // No stray is cancelled on this channel: nothing reads it.
+    let strays = mpsc::channel(1).0;
+    let w = (w1.id, "w1".to_owned());
+    route_loop(rx, Router::default(), Arc::default(), state.clone(), w.0, w.1, strays).await;
+    let again = state.take_job_by_key(&w1.caps, w1.id).await;
+    assert!(again.is_some(), "listed again by a heartbeat, not honoured");
+    assert!(
+        !state.unlisted(w1.id, "k1", 0),
+        "a listed key read as unlisted"
+    );
+}
