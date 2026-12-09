@@ -336,8 +336,9 @@ in
         ];
         services.tribuchet-worker = {
           enable = true;
-          # the generator's fixed count in one phase, as many as "auto"
-          agents = if phase == "lifecycle" then 2 else "auto";
+          # the generator's fixed count in one phase, as many as "auto";
+          # a default, so a phase may set its own count (history: 3)
+          agents = lib.mkDefault (if phase == "lifecycle" then 2 else "auto");
           package = tribuchet;
           keyFile = "/etc/tribuchet/tls/worker.key";
           settings = {
@@ -345,8 +346,9 @@ in
             cert = "/etc/tribuchet/tls/worker.crt";
             ca-cert = "/etc/tribuchet/tls/ca.crt";
             # a declared limit (a lost key runs alone here): the driver's
-            # bound on the whole test, which no build outlives
-            build-timeout-secs = config.globalTimeout;
+            # bound on the whole test, which no build outlives; a default,
+            # so a phase may set a shorter one (held: 600)
+            build-timeout-secs = lib.mkDefault config.globalTimeout;
             max-log-size = 1048576;
             # 2 GiB, exceeded only by the memhog subtest
             build-memory-max-bytes = 2147483648;
