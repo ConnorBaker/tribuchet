@@ -45,7 +45,7 @@ impl ActiveBuild {
         timeout: Option<Duration>,
     ) -> Result<FinishedBuild> {
         // Whoever handed it out, and before an output there is reused.
-        caps::refuse_rootless(&self.assignment)?;
+        caps::refuse_rootless(&self.assignment).map_err(err_msg)?;
         // Network only in a network of its own, which a macOS worker has
         // none of, reused outputs or not; Linux refuses in sandbox::prepare
         // and reuses no outputs.

@@ -8,7 +8,7 @@ use std::thread;
 
 use super::{WorkerCtx, sandbox};
 use crate::config::WorkerConfig;
-use crate::errors::{Result, err_msg};
+use crate::errors::Result;
 use crate::proto::{BUILDER_RPC, BuildAssignment, CLIENT_LIMITS, NETWORK, ROOT, SystemCaps};
 
 /// Nix's `uid-range` system feature: a full 65536-uid range with the
@@ -27,12 +27,12 @@ pub(super) fn lacks_root(own_root: bool, a: &BuildAssignment) -> bool {
 /// Refuse `a` where it requires a root of its own and builds here have
 /// none (sandbox::OWN_ROOT): at a path other derivations are told too,
 /// its outputs would not be this build's.
-pub(super) fn refuse_rootless(a: &BuildAssignment) -> Result<()> {
+pub(super) fn refuse_rootless(a: &BuildAssignment) -> Result<(), &'static str> {
     if lacks_root(sandbox::OWN_ROOT, a) {
-        return Err(err_msg(
+        return Err(
             "refusing a build whose outputs land elsewhere than its scratch paths \
              (tribuchet-root): this worker's builds have no root of their own",
-        ));
+        );
     }
     Ok(())
 }
