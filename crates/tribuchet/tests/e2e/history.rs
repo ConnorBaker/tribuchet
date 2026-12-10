@@ -91,7 +91,8 @@ fn a_learned_hot_one_goes_where_the_naps_are() {
     // times, which leave frozen time out, to about its wall time.
     let of = |name: &str, value: &str, list: &str| {
         let sql = format!(
-            "SELECT {value} FROM profile p JOIN result r ON r.id = p.result, \
+            "SELECT {value} FROM profile p \
+             JOIN result r ON r.build = p.id AND r.at_ms = p.at_ms, \
              json_each(p.{list}) j, json_each(p.running_usec) t \
              WHERE j.key = t.key AND r.name = '{name}'"
         );
@@ -102,8 +103,8 @@ fn a_learned_hot_one_goes_where_the_naps_are() {
     };
     let threads = "sum(j.value * t.value) / sum(t.value)";
     let (hot, nap) = (
-        of("hot-0", threads, "runnable_milli"),
-        of("nap-0", threads, "runnable_milli"),
+        of("hot-0", threads, "runnable"),
+        of("nap-0", threads, "runnable"),
     );
     assert!(hot >= 1500 && nap <= 500, "profiles: hot {hot}, nap {nap}");
     let unsummed = of("hot-0", "max(r.cpu_usec) - sum(j.value)", "cpu_usec");
