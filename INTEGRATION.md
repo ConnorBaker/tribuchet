@@ -14,9 +14,9 @@ Landing merge first parent: `cef31c92ae0c87406f8136c31e1729642f433408`
 
 Landing merge upstream `main`: `58306321d5f995090fd408934c889f660b36dfd9`
 
-The second parent's first-parent line starts at upstream `main` `1a100209`, the base below, and has 183 merges: 182, one per head taken (a stacked draft after its bases, and a draft on two or more drafts in place of the last of them), then one of upstream `main` `58306321` (#410, #411). The heads are those fetched at 2026-12-02T11:42Z, and #395 fetched later. Where inputs overlap, the merge resolves toward the behaviour this branch had at `cef31c92`. The line's other commits adapt the inputs to each other (test call shapes, clippy, rustfmt, tests moved into files of their own), carry this file and the two scripts from `cef31c92`, and carry the pin.
+The second parent's first-parent line starts at upstream `main` `1a100209`, the base below, and has 316 merges: 182, one per head taken (a stacked draft after its bases, and a draft on two or more drafts in place of the last of them), then one of upstream `main` `58306321` (#410, #411), then 133 more: 57 merge a draft for the first time and 76 take a later head of a draft merged before. The first 182 took the heads fetched at 2026-12-02T11:42Z, and #395 fetched later. Where inputs overlap, the merge resolves toward the behaviour this branch had at `cef31c92`. The line's other commits adapt the inputs to each other (test call shapes, clippy, rustfmt, tests moved into files of their own), carry this file and the two scripts from `cef31c92`, and carry the pin.
 
-Pin: `65a98396` (`hub: carry a record of user_version 1 over to 4 (farm only)`), a cherry-pick of this branch's farm-only `72f2b861`, which is in no draft.
+Pin: `65a98396` (`hub: carry a record of user_version 1 over to 4 (farm only)`), a cherry-pick of the farm-only `72f2b861`, which is in no draft.
 
 Not merged: #356 and #403 move Nix to 2.36.0, and so does #415, cut on #403; #418 and #444 test the dynamic-derivation phase on #403's Nix 2.36. This branch stays on its Nix 2.35. The one line of #415 that holds on both versions (the e2e match for nix-daemon's fork failure) is carried on its own (`544da2cf`). Their heads when listed: #356 `bbe0187b`, #403 `dc197cc3`, #415 `bc2c3233`, #418 `debff182`, #444 `8cdf880b`. #418's head carries its dyndrv attach wrapper's fix, naming `cp` and `mktemp` by store path.
 
@@ -63,7 +63,7 @@ Follow-ups owed:
 - Once #442 and #394 land: the guard that marks no key lost for a producer's expired handoff, with its test, as a small draft (here a union commit, `1365c489`).
 - Upstream, once a released Nix writes `drvPath` and build.json version 2: the carried commits above.
 - The per-build IPv6 decision and presto-pasta pin: waiting on the user's decision on the fork crate (W-FOD-CRATE).
-- Drafts stacked on #230, #233 and #420 take their base's fix when they land after it.
+- Drafts stacked on #230 and #420 take their base's fix when they land after it.
 - STACKED-COMPILE: a clean merge with the fixed base that fails to compile; textual conflicts are named in the fix's text.
 
 Coverage: the landing merge is gated before it is made (lint, package with all tests, e2e, darwin-module, worker-image, every VM driver, the VM checks on their own go), with the results in the close records. This file claims no result.
