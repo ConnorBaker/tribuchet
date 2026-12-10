@@ -101,9 +101,9 @@ in
         deriving external-builders from the workers the hub knows, and
         max-jobs from those connected, instead of the static `systems`
         list. The hub writes a nix.conf fragment as it starts and on every
-        worker register, deregister, capacity change or decommission; a
-        path unit restarts nix-daemon to apply a changed one (in-flight
-        build children survive the restart)
+        worker register, deregister or decommission; a path unit restarts
+        nix-daemon to apply a changed one (in-flight build children survive
+        the restart)
       '';
       systems = lib.mkOption {
         type = lib.types.listOf lib.types.str;
@@ -111,23 +111,22 @@ in
         defaultText = lib.literalExpression "[ pkgs.stdenv.hostPlatform.system ]";
         description = "Systems handed to tribuchet instead of being built locally (static mode; ignored when `dynamic` is set).";
       };
+      nixConfigPath = lib.mkOption {
+        type = lib.types.path;
+        default = "/run/tribuchet/nix.conf";
+        description = "Path of the hub-generated nix.conf fragment (dynamic mode).";
+      };
       farmPath = lib.mkOption {
         type = lib.types.nullOr lib.types.path;
         default = null;
         example = "/run/tribuchet/farm.json";
         description = ''
-          Where the hub also writes its known workers as a farm (dynamic
-          mode), for a nix-grpc-daemon that hands it builds (its
-          `farmFile`): per worker, the features it honors for each system
-          and its max-jobs scaled by `oversubscribePercent` (at least 1), 0 while it is
-          away. The daemon admits a build only while the workers that could
-          build it have room, so the bound follows both.
+          Where the hub also writes its known workers as machines (dynamic
+          mode), for a scheduler that places builds by their free slots:
+          per worker, the features it honors for each system and its
+          max-jobs scaled by `oversubscribePercent` (at least 1), 0 while
+          it is away.
         '';
-      };
-      nixConfigPath = lib.mkOption {
-        type = lib.types.path;
-        default = "/run/tribuchet/nix.conf";
-        description = "Path of the hub-generated nix.conf fragment (dynamic mode).";
       };
       oversubscribePercent = lib.mkOption {
         type = lib.types.ints.positive;
@@ -166,13 +165,13 @@ in
           Patch Nix so uid-range derivations reach the external builder,
           so a declined build (no worker for the system) falls back to a
           local build instead of failing, and so a build's `timeout` and
-          `max-silent-time` reach the worker, which counts only running
-          time toward them, and so build.json says whether Nix would
-          build a declined build itself (`canBuildLocally`). Set false,
-          `nixPackage` must carry all four patches (nix/patches) itself:
-          without the timeouts one, Nix counts a build's timeouts by the
-          wall clock from its start, and so kills builds the CPU arbiter
-          froze for time they did not run.
+          `max-silent-time` reach the worker, which counts them from the
+          start of the builder. Without that last patch Nix counts both
+          itself from the moment it hands the build over, so the time a
+          build waits for a worker counts against them. And so build.json
+          says whether Nix would build a declined build itself
+          (`canBuildLocally`): the hub declines a lost build only to the
+          clients whose Nix says so.
         '';
       };
     };
@@ -232,12 +231,13 @@ in
           max-log-size = 67108864;
           emulate.aarch64-linux = "''${pkgs.pkgsStatic.qemu-user}/bin/qemu-aarch64";
           # flow policy for the fixed-output build network:
-          # ordered rules, first match wins, then `default`
+          # ordered rules, first match wins, then `default` for a
+          # public destination; a private one needs a rule
           fod-network = {
             default = "allow";
             rules = [
               {
-                action = "deny";
+                action = "allow";
                 dst = "10.0.0.0/8";
               }
               {
@@ -333,9 +333,10 @@ in
       environment.etc."tribuchet/hub.toml".source = hubToml;
       systemd.services.tribuchet-hub = {
         wantedBy = [ "multi-user.target" ];
-        # Stopped before its socket, which then listens while the hub
-        # commits the last of its build record. Requires= makes it;
-        # After= is systemd's own for a socket's service, written out.
+        # Requires= ties the hub to its socket, as the flakelet unit does:
+        # stopping or restarting the socket stops or restarts the hub,
+        # and starting the hub starts the socket. After= is the order
+        # systemd gives a socket's service anyway, written out.
         requires = [ "tribuchet-hub.socket" ];
         after = [ "tribuchet-hub.socket" ];
         restartTriggers = [ hubToml ];
@@ -358,9 +359,9 @@ in
           WatchdogSec = "30";
           Restart = "on-failure";
           # Each attach client holds a connection for as long as its build
-          # is queued or running, so the hub's descriptors grow with the
-          # farm's queue. Under the systemd default soft limit of 1024 the
-          # hub could not open the files of the inputs it serves ("Too many
+          # is queued or running, so the hub's descriptors grow with its
+          # clients. Under the systemd default soft limit of 1024 the hub
+          # could not open the files of the inputs it serves ("Too many
           # open files"). Match the agents' and nix-daemon's limit.
           LimitNOFILE = 1048576;
         };
@@ -398,6 +399,27 @@ in
           assertion = config.users.groups.${hub.socketGroup}.gid or null != null;
           message = "the hub's socketGroup ${hub.socketGroup} needs a fixed gid for the handoff socket.";
         }
+        (
+          let
+            socket = toString worker.handoffSocket;
+          in
+          {
+            # systemd normalises the directory; the check below compares strings
+            assertion = builtins.match ".*(//.*|/\\.\\.?(/.*)?|/)" socket == null;
+            message = "services.tribuchet-worker.handoffSocket ${socket} must be in normal form: no //, no . or .. component, no trailing /.";
+          }
+        )
+        (
+          let
+            own = dirOf (toString worker.handoffSocket);
+            hubs = "/run/${config.systemd.services.tribuchet-hub.serviceConfig.RuntimeDirectory or ""}";
+          in
+          {
+            # the worker's RuntimeDirectory is removed when it stops
+            assertion = own != hubs;
+            message = "services.tribuchet-worker.handoffSocket's directory ${own} is the hub's RuntimeDirectory ${hubs}, which would be removed with the worker.";
+          }
+        )
       ];
       # The handoff socket's directory, and the group it is given to.
       systemd.services.tribuchet-worker.serviceConfig = {

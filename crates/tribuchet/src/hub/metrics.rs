@@ -11,15 +11,17 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::record::Tally;
 use super::state::HubState;
 use crate::errors::{Result, err_ctx};
 use crate::proto::BuildUsage;
 
 mod dependants;
 mod histogram;
+#[cfg(test)]
+mod without_slots_tests;
 mod workers;
-use histogram::{BYTES, SECONDS, Series, bytes_f64, observe, render_histogram};
+pub(super) use histogram::bytes_f64;
+use histogram::{BYTES, SECONDS, Series, observe, render_histogram};
 use workers::{render_workers_json, wants_workers};
 
 /// Monotonic build lifecycle counters. Gauges (queue depth, connected
@@ -61,7 +63,7 @@ impl Drop for Running {
 }
 
 /// Names returned by `relay::msg_name`.
-const MSG_KINDS: [&str; 8] = [
+const MSG_KINDS: [&str; 10] = [
     "Register",
     "Heartbeat",
     "Log",
@@ -70,6 +72,8 @@ const MSG_KINDS: [&str; 8] = [
     "ChunkFrame",
     "RequestJob",
     "Resumed",
+    "Started",
+    "ResultGone",
 ];
 
 impl Metrics {
@@ -187,7 +191,7 @@ fn render_histograms(out: &mut String, m: &Metrics) {
 }
 
 /// Render the current metrics in Prometheus text exposition format.
-pub(super) async fn render(state: &HubState) -> String {
+async fn render(state: &HubState) -> String {
     let m = &state.metrics;
     let mut out = String::new();
     let counters = [
@@ -198,7 +202,7 @@ pub(super) async fn render(state: &HubState) -> String {
         ),
         (
             "tribuchet_builds_declined_total",
-            "Builds declined: no capable worker registered in time, or lost in transport too often.",
+            "Builds declined: no capable worker in time, lost too often, or not carried by the hub.",
             &m.declined,
         ),
         (
@@ -231,7 +235,6 @@ pub(super) async fn render(state: &HubState) -> String {
             value.load(Ordering::Relaxed),
         );
     }
-    dependants::render(&mut out, state);
 
     for (name, help, counts) in [
         (
@@ -256,36 +259,30 @@ pub(super) async fn render(state: &HubState) -> String {
         }
     }
     render_histograms(&mut out, m);
-    let tally = (state.placement.lock().unwrap().record.as_ref()).map(|r| r.tally.clone());
-    let load = |t: &Tally| {
-        (
-            t.uncommitted.load(Ordering::Relaxed),
-            t.failed.load(Ordering::Relaxed),
-        )
-    };
-    let (uncommitted, failed) = tally.as_deref().map_or((0, 0), load);
+    let tally = &state.record.tally;
     for (name, kind, help, value) in [
         (
             "tribuchet_hub_record_writing",
             "gauge",
             "1 while the hub writes its build record; 0 where it could not take it.",
-            u64::from(tally.is_some()),
+            u64::from(state.record.writing()),
         ),
         (
             "tribuchet_hub_record_uncommitted_rows",
             "gauge",
             "Rows handed to the build record's writer and not yet committed.",
-            uncommitted,
+            tally.uncommitted.load(Ordering::Relaxed),
         ),
         (
             "tribuchet_hub_record_failed_commits_total",
             "counter",
             "Commits of the build record that failed; their rows are kept for the next.",
-            failed,
+            tally.failed.load(Ordering::Relaxed),
         ),
     ] {
         metric(&mut out, name, kind, help, value);
     }
+    dependants::render(&mut out, state);
 
     let mut queued: BTreeMap<String, u64> = BTreeMap::new();
     for j in state.queue.lock().await.iter() {
@@ -347,7 +344,7 @@ fn render_workers(out: &mut String, state: &HubState) {
         }
     }
     let connected = caps.len() as u64;
-    let agentless = caps.values().filter(|c| c.max_jobs == 0).count() as u64;
+    let without_slots = caps.values().filter(|c| c.max_jobs == 0).count() as u64;
     drop(caps);
 
     metric(
@@ -361,8 +358,8 @@ fn render_workers(out: &mut String, state: &HubState) {
         out,
         "tribuchet_workers_without_agents",
         "gauge",
-        "Connected workers that reach no build agent, so are placed no new build.",
-        agentless,
+        "Connected workers with no build slot: they reach none of their build agents.",
+        without_slots,
     );
     let _ = writeln!(
         out,
@@ -424,9 +421,14 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    use crate::hub::placement::Expected;
+    use crate::hub::link::one_stream;
+    use crate::hub::relay::msg_name;
     use crate::hub::state::{Job, Replay, WorkerCaps};
-    use crate::proto::BuildRequest;
+    use crate::hub::worker_loop;
+    use crate::proto::worker_message::Msg;
+    use crate::proto::{BuildRequest, Register, ResultGone, worker_message};
+
+    mod gauges;
 
     #[test]
     fn worker_messages_are_counted_by_variant() {
@@ -447,6 +449,23 @@ mod tests {
             (get("Result"), get("Log"), get("Need")),
             ((2, 30), (1, 5), (0, 0))
         );
+    }
+
+    #[test]
+    fn a_result_gone_is_counted_as_its_own_kind() {
+        let m = Metrics::default();
+        let gone = worker_message::Msg::ResultGone(ResultGone::default());
+        m.count_msg(msg_name(&gone), 3);
+        let i = MSG_KINDS.iter().position(|n| *n == "ResultGone");
+        assert_eq!(i.map(|i| m.msgs[i].load(Ordering::Relaxed)), Some(1));
+    }
+
+    #[test]
+    fn a_started_is_counted_as_its_own_kind() {
+        let m = Metrics::default();
+        m.count_msg("Started", 3);
+        let i = MSG_KINDS.iter().position(|n| *n == "Started");
+        assert_eq!(i.map(|i| m.msgs[i].load(Ordering::Relaxed)), Some(1));
     }
 
     #[test]
@@ -497,93 +516,51 @@ mod tests {
         assert_eq!(get(), Some(0));
     }
 
+    /// The Register that opens a session is a message from a worker,
+    /// counted with its encoded size like every later one.
     #[tokio::test]
-    async fn system_gauges_show_queued_running_and_slots() {
-        let state = HubState::for_test(Duration::ZERO);
-        let job = |system: &str| Job {
-            id: "j".into(),
-            key: "k".into(),
-            req: BuildRequest {
-                system: system.into(),
-                ..Default::default()
-            },
-            tmp_dir_pack: Arc::new(Vec::new()),
-            features: vec![],
-            replay: Arc::new(Replay::default()),
-            listing: Arc::default(),
-            attempts: 0,
-            transport_losses: 0,
-            queued_at: Instant::now(),
-            loss: None,
-            deferred: None,
-            expected: Expected::prior(false),
-            expected_at: None,
-            sources: None,
-            placed: Default::default(),
-        };
-        state.queue.lock().await.push_back(job("x86_64-linux"));
-        state.queue.lock().await.push_back(job("x86_64-linux"));
-        state.queue.lock().await.push_back(job("aarch64-linux"));
-        let _r = state.metrics.running("x86_64-linux");
-        for (id, max_jobs) in [(1, 4), (2, 8)] {
-            state.worker_caps.lock().unwrap().insert(
-                id,
-                WorkerCaps {
-                    name: format!("w{id}"),
-                    connected_at: Instant::now(),
-                    systems: [("x86_64-linux".to_owned(), HashSet::default())].into(),
-                    max_jobs,
-                },
-            );
-        }
+    async fn the_register_of_a_session_is_counted() {
+        let state = Arc::new(HubState::for_test(Duration::ZERO));
+        let (out_tx, _from_hub) = tokio::sync::mpsc::channel(1);
+        let (to_hub, in_rx) = tokio::sync::mpsc::channel(1);
+        // The worker's stream has ended: the session ends at once.
+        drop(to_hub);
+        let register = Register::default();
+        let first = Msg::Register(register.clone());
+        let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+        worker_loop(state.clone(), register, ctl, bulk).await;
         let out = render(&state).await;
-        let has = |l: &str| out.lines().any(|x| x == l);
-        assert!(
-            has("tribuchet_system_builds{system=\"x86_64-linux\",state=\"queued\"} 2"),
-            "{out}"
-        );
-        assert!(
-            has("tribuchet_system_builds{system=\"aarch64-linux\",state=\"queued\"} 1"),
-            "{out}"
-        );
-        assert!(
-            has("tribuchet_system_builds{system=\"x86_64-linux\",state=\"running\"} 1"),
-            "{out}"
-        );
-        assert!(
-            has("tribuchet_system_slots{system=\"x86_64-linux\"} 12"),
-            "{out}"
-        );
-        assert!(has("tribuchet_hub_record_writing 0"), "{out}");
-        assert!(has("tribuchet_hub_record_uncommitted_rows 0"), "{out}");
-        assert!(has("tribuchet_hub_record_failed_commits_total 0"), "{out}");
+        let line = "tribuchet_worker_messages_total{type=\"Register\"} 1";
+        assert!(out.lines().any(|x| x == line), "{out}");
+        let bytes = first.encoded_len();
+        let line = format!("tribuchet_worker_message_bytes_total{{type=\"Register\"}} {bytes}");
+        assert!(bytes > 0 && out.lines().any(|x| x == line), "{out}");
     }
 
-    #[test]
-    fn unknown_cpu_and_memory_are_not_observed() {
-        let m = Metrics::default();
-        m.observe_usage(
-            "x86_64-linux",
-            &BuildUsage {
-                wall_ms: 1500,
-                ..Default::default()
-            },
-        );
-        assert_eq!(m.build_seconds.lock().unwrap().len(), 1);
-        assert!(m.build_cpu_seconds.lock().unwrap().is_empty());
-        assert!(m.build_peak_memory_bytes.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn label_escapes_and_truncates() {
-        assert_eq!(label("x86_64-linux"), "x86_64-linux");
-        assert_eq!(label("a\"\n\\b"), "a\\\"\\n\\\\b");
-        // Peer-supplied values are capped so one worker cannot bloat
-        // every scrape; truncation stays on a char boundary.
-        assert_eq!(label(&"x".repeat(300)).len(), 128);
-        let long = "é".repeat(300);
-        let out = label(&long);
-        assert!(out.len() <= 128);
-        assert!(long.starts_with(&out));
+    /// A worker session is counted once, as it ends, not while it is open.
+    #[tokio::test]
+    async fn a_session_end_is_counted_once() {
+        let state = Arc::new(HubState::for_test(Duration::ZERO));
+        let (out_tx, _from_hub) = tokio::sync::mpsc::channel(1);
+        let (to_hub, in_rx) = tokio::sync::mpsc::channel(1);
+        let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+        let session = worker_loop(state.clone(), Register::default(), ctl, bulk);
+        let session = tokio::spawn(session);
+        let has = |out: &str, line: &str| out.lines().any(|x| x == line);
+        let mut out = render(&state).await;
+        for _ in 0..1000 {
+            if has(&out, "tribuchet_workers_connected 1") {
+                break;
+            }
+            tokio::task::yield_now().await;
+            out = render(&state).await;
+        }
+        assert!(has(&out, "tribuchet_workers_connected 1"), "{out}");
+        assert!(has(&out, "tribuchet_worker_disconnects_total 0"), "{out}");
+        // The worker's stream ends: so does the session.
+        drop(to_hub);
+        session.await.unwrap();
+        let out = render(&state).await;
+        assert!(has(&out, "tribuchet_worker_disconnects_total 1"), "{out}");
     }
 }

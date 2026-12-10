@@ -1,7 +1,6 @@
-//! Known workers (SEMANTICS-7, L11): those that registered and were not
-//! decommissioned since (U4, `tribuchet decommission`). Kept across hub
-//! restarts beside the run epoch, so that the hub refuses a build only if
-//! none of them serves it.
+//! Known workers: those that registered and were not decommissioned
+//! since (`tribuchet decommission`). Kept across hub restarts in a file
+//! of the hub's state, so a restarted hub still knows them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -9,20 +8,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use super::state::{WorkerCaps, unserved};
-use crate::fsutil::write_atomic;
+use super::state::{WorkerCaps, write_atomic};
 
 /// System -> the features a worker honors for it.
 pub(super) type Systems = BTreeMap<String, BTreeSet<String>>;
-
-/// What a client whose Nix cannot build the request is told when no known
-/// worker builds `system` with `features` (L11).
-pub(super) fn refusal(system: &str, features: &[String]) -> String {
-    format!(
-        "no worker this hub knows builds {system} [{}], and the client's Nix cannot",
-        features.join(",")
-    )
-}
 
 /// Why a worker was not decommissioned.
 #[derive(Debug, PartialEq, Eq)]
@@ -60,15 +49,9 @@ impl Known {
         }
     }
 
-    /// `caps`'s worker registered: it is known, serving what it said.
-    #[cfg(test)]
-    pub(super) fn learn(&self, caps: &WorkerCaps) {
-        self.join(caps, || {});
-    }
-
     /// `caps`'s worker registers: it is known, serving what it said, before
     /// `connect` makes it connected, both under this set's lock, so that a
-    /// connected worker is always known (SEMANTICS-7 cut-over 7).
+    /// connected worker is always known.
     pub(super) fn join(&self, caps: &WorkerCaps, connect: impl FnOnce()) {
         let systems: Systems = (caps.systems.iter())
             .map(|(s, f)| (s.clone(), f.iter().cloned().collect()))
@@ -104,9 +87,15 @@ impl Known {
         let (Some(path), Ok(json)) = (&self.path, serde_json::to_string_pretty(workers)) else {
             return;
         };
-        if let Err(e) = write_atomic(path, &json) {
+        let dir = path.parent().unwrap_or(Path::new("."));
+        if let Err(e) = fs::create_dir_all(dir).and_then(|()| write_atomic(path, &json)) {
             tracing::error!(path = %path.display(), "storing the known workers: {e}");
         }
+    }
+
+    /// `f` of the known workers, by name, under this set's lock.
+    pub(super) fn with_workers<T>(&self, f: impl FnOnce(&BTreeMap<String, Systems>) -> T) -> T {
+        f(&self.workers.lock().unwrap())
     }
 
     /// `f` of the systems the known workers serve, under this set's lock,
@@ -119,61 +108,40 @@ impl Known {
             .map(String::as_str)
             .collect())
     }
-
-    /// `f` of the known workers, by name, under this set's lock.
-    pub(super) fn with_workers<T>(&self, f: impl FnOnce(&BTreeMap<String, Systems>) -> T) -> T {
-        f(&self.workers.lock().unwrap())
-    }
-
-    /// Whether a known worker serves `system` with `features` (WorkerCaps::serves).
-    pub(super) fn serves(&self, system: &str, features: &[String]) -> bool {
-        let has = |have: &BTreeSet<String>| features.iter().all(|f| have.contains(f));
-        !unserved(features)
-            && (self.workers.lock().unwrap().values()).any(|w| w.get(system).is_some_and(has))
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
     use std::time::Instant;
 
     use super::*;
-    use crate::hub::tests::caps;
-
-    /// The known workers' systems are those of every one of them.
-    #[test]
-    fn the_known_systems_are_every_known_workers() {
-        let known = Known::default();
-        let mut arm = caps("a");
-        arm.systems = [("aarch64-linux".to_owned(), HashSet::new())].into();
-        known.learn(&caps("x"));
-        known.learn(&arm);
-        let both = BTreeSet::from(["aarch64-linux", "x86_64-linux"]);
-        assert!(known.with_systems(|s| *s == both));
-    }
 
     /// A worker that registered is known to a hub started after, with
-    /// what it served then, and only that; once decommissioned, to none.
+    /// what it served then and its features, stored as JSON; a registration
+    /// connects it, and a decommission asks whether it is connected, under the
+    /// known set's lock.
     #[test]
     fn a_registered_worker_is_known_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("known-workers");
+        let path = dir.path().join("state/known-workers");
         let caps = WorkerCaps {
             name: "w".into(),
             connected_at: Instant::now(),
             systems: [("x86_64-linux".to_owned(), ["kvm".to_owned()].into())].into(),
             max_jobs: 1,
         };
-        Known::open(&path).learn(&caps);
+        let mut connected = false;
+        Known::open(&path).join(&caps, || connected = true);
+        assert!(connected, "join did not connect");
         let known = Known::open(&path);
-        assert!(known.serves("x86_64-linux", &["kvm".to_owned()]));
-        assert!(!known.serves("x86_64-linux", &["big-parallel".to_owned()]));
-        assert!(!known.serves("aarch64-linux", &[]));
-        assert_eq!(known.forget("w", || true), Err(Forget::Connected));
-        assert_eq!(known.forget("w", || false), Ok(()));
-        assert_eq!(known.forget("w", || false), Err(Forget::Unknown));
-        let known = Known::open(&path);
-        assert!(!known.serves("x86_64-linux", &["kvm".to_owned()]));
+        assert!(known.with_systems(|s| *s == BTreeSet::from(["x86_64-linux"])));
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored, serde_json::json!({"w": {"x86_64-linux": ["kvm"]}}));
+        let mut locked = false;
+        known.join(&caps, || locked = known.workers.try_lock().is_err());
+        assert!(locked, "connected outside the known set's lock");
+        let asked = known.forget("w", || known.workers.try_lock().is_err());
+        assert_eq!(asked, Err(Forget::Connected), "asked outside the lock");
     }
 }

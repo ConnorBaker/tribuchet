@@ -1,5 +1,5 @@
-//! A producer's relay in attach: DT1-DT4, DT11, DT16, DD8a's resubmission,
-//! DD9 and OQ1 (c).
+//! A producer's relay in attach: splices, the gate, the client's socket,
+//! the listener held, the attach id, and who is relayed at all.
 
 use std::os::fd::AsRawFd;
 use std::result::Result as StdResult;
@@ -16,9 +16,10 @@ use tokio_stream::wrappers::{ReceiverStream, UnixListenerStream};
 use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::super::{request, run_async};
+use super::super::run_async;
 use super::*;
 use crate::build_json::tests::doc;
+use crate::errors::Result;
 use crate::proto::attach_hub_server::{AttachHub, AttachHubServer};
 use crate::proto::{AttachEvent, BuildMessage, DECLINE_EXIT_CODE, attach_event, build_message};
 
@@ -60,11 +61,11 @@ async fn read_all(s: &mut UnixStream) -> Vec<u8> {
 
 fn bytes(seed: u8, n: usize) -> Vec<u8> {
     (0..n)
-        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .map(|i| i.to_le_bytes()[0].wrapping_mul(31).wrapping_add(seed))
         .collect()
 }
 
-/// DT1 (DD2, DD4): each direction arrives byte for byte, in order, and a
+/// Each direction arrives byte for byte, in order, and a
 /// half-close of either end reaches the other as a half-close: the other
 /// direction goes on.
 #[tokio::test]
@@ -93,7 +94,7 @@ async fn splice_is_byte_exact_both_ways() {
     assert_eq!(reader.await.unwrap(), down, "client to producer");
 }
 
-/// DT2 (DD4): 64 connections whose client end never reads delay no other,
+/// 64 connections whose client end never reads delay no other,
 /// each accepted on the run's listener as the relay does.
 #[tokio::test]
 async fn n_stalled_connections_delay_no_other() {
@@ -125,7 +126,7 @@ async fn n_stalled_connections_delay_no_other() {
     assert_eq!(read_all(&mut at_client).await, b"through");
 }
 
-/// DT4 (DD8): the first byte for the client waits for the hub's
+/// The first byte for the client waits for the hub's
 /// acknowledgement of RelayStarted, which the splice asks for.
 #[tokio::test]
 async fn the_first_write_waits_for_the_relay_started_ack() {
@@ -155,7 +156,7 @@ fn run_listener(dir: &Path, name: &str) -> (PathBuf, UnixListener) {
     (path.clone(), UnixListener::bind(&path).unwrap())
 }
 
-/// DT3 (DD7): at the exit code, a connection queued on the listener and
+/// At the exit code, a connection queued on the listener and
 /// not yet accepted is spliced, and drain returns only once each splice
 /// carried all it had to the client.
 #[tokio::test]
@@ -205,7 +206,7 @@ async fn exit_drains_the_backlog_and_waits_for_every_splice() {
     assert_eq!(lens.unwrap(), [1 << 20; 3], "the backlog's bytes");
 }
 
-/// DT11 (DD5): the client's socket is Nix's tmpDir and NIX_REMOTE's
+/// The client's socket is Nix's tmpDir and NIX_REMOTE's
 /// basename, whatever that is.
 #[test]
 fn client_socket_from_tmp_dir_and_nix_remote() {
@@ -227,7 +228,7 @@ fn producer_build(can_local: Option<bool>) -> BuildJson {
     build
 }
 
-/// OQ1, decided (c): a producer whose Nix cannot build it itself is
+/// A producer whose Nix cannot build it itself is
 /// refused before anything is submitted; one whose Nix can, or does not
 /// say (the hub then answers a loss by the fallback (a)), is relayed. Any
 /// other build has no relay.
@@ -250,7 +251,7 @@ fn a_producer_its_nix_cannot_build_is_refused_before_submission() {
     assert_eq!(relayed(plain(), None), Ok(false), "no handoff");
 }
 
-/// DD12, where no worker on this host serves the handoff socket (the
+/// Where no worker on this host serves the handoff socket (the
 /// module's default): a producer whose Nix can build it, or does not say,
 /// is declined (222) before attach connects to a hub, and Nix builds it
 /// itself, as a hub with no worker serving producers would decline it.
@@ -265,16 +266,13 @@ async fn a_producer_without_a_handoff_socket_is_declined() {
     }
 }
 
-/// DD9: a producer's request carries 16 random bytes of its attach's own;
-/// any other build's none.
+/// A producer's attach has 16 random bytes of its own (its request
+/// carries them: attach_sends_relay_started_and_resubmits_it_acknowledged).
 #[test]
 fn each_producers_attach_has_an_id_of_its_own() {
-    let (a, _) = request(producer_build(Some(true)));
-    let (b, _) = request(producer_build(Some(true)));
-    assert_eq!(a.attach_id.len(), 16);
-    assert_ne!(a.attach_id, b.attach_id, "two attaches share an id");
-    let (plain, _) = request(doc(&serde_json::json!({})));
-    assert!(plain.attach_id.is_empty());
+    let (a, b) = (attach_id(), attach_id());
+    assert_eq!(a.len(), 16);
+    assert_ne!(a, b, "two attaches share an id");
 }
 
 /// A handoff socket in `dir` that hands the listener at each of `runs`
@@ -284,6 +282,8 @@ fn handoff_server(dir: &Path, runs: Vec<(Vec<u8>, PathBuf)>) -> PathBuf {
     let server = StdListener::bind(&path).unwrap();
     thread::spawn(move || {
         for conn in server.incoming().flatten() {
+            // A request that never comes ends its fetch: the connection closes.
+            let _ = conn.set_read_timeout(Some(WAIT));
             let Ok((call::Call::Handoff(req), _)) = framing::recv_call(&conn) else {
                 continue;
             };
@@ -301,7 +301,7 @@ fn handoff_server(dir: &Path, runs: Vec<(Vec<u8>, PathBuf)>) -> PathBuf {
     path
 }
 
-/// DT16 (DD10): RelayReady{fresh} closes the listener held, so its run's
+/// RelayReady{fresh} closes the listener held, so its run's
 /// producer is refused, and aborts its splices, before the new run's is
 /// fetched; a resumed run's RelayReady keeps the listener.
 #[tokio::test]
@@ -343,7 +343,7 @@ async fn relay_ready_fresh_closes_the_old_listener_and_aborts_its_splices() {
     );
 }
 
-/// DT3, DD7's wait: the relay's drain returns only once every splice of the
+/// The run's end: the relay's drain returns only once every splice of the
 /// run ended, each having carried all it had to the client.
 #[tokio::test]
 async fn drain_returns_once_every_splice_ended() {
@@ -364,18 +364,17 @@ async fn drain_returns_once_every_splice_ended() {
         .await
         .unwrap()
         .unwrap();
-    let got = Arc::new(tokio::sync::Mutex::new(Vec::new()));
-    let into = got.clone();
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; 1 << 16];
+    let reader = tokio::spawn(async move {
+        let (mut buf, mut got) = (vec![0u8; 1 << 16], 0);
         while let Ok(n) = at_client.read(&mut buf).await {
             if n == 0 {
                 break;
             }
-            into.lock().await.extend_from_slice(&buf[..n]);
+            got += n;
             // A slow client: the splice outlasts the run's end.
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        got
     });
     let sent = payload.clone();
     tokio::spawn(async move {
@@ -387,16 +386,18 @@ async fn drain_returns_once_every_splice_ended() {
     tokio::time::timeout(WAIT, relay.drain())
         .await
         .expect("drain hung");
-    // What the splice wrote before it ended reaches the reader at once.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        got.lock().await.len(),
-        payload.len(),
+    // A splice not yet joined stays in the set, ended or not: no clock.
+    assert!(
+        relay.splices.lock().await.is_empty(),
         "drain returned early"
     );
+    let got = tokio::time::timeout(WAIT, reader)
+        .await
+        .expect("reader hung");
+    assert_eq!(got.unwrap(), payload.len(), "the client's bytes");
 }
 
-/// DD10 on a reconnect: a hub replays the run's RelayReady, fresh or not,
+/// On a reconnect, a hub replays the run's RelayReady, fresh or not,
 /// to the attach holding that run's listener (here against a handoff
 /// socket that, as the worker's, hands a run's listener once): the
 /// listener is kept, and the replay is no error.
@@ -411,6 +412,7 @@ async fn a_relay_ready_replayed_with_the_held_token_keeps_the_listener() {
     thread::spawn(move || {
         let mut kept = Some(StdListener::bind(&run2).unwrap());
         for conn in server.incoming().flatten() {
+            let _ = conn.set_read_timeout(Some(WAIT));
             let Ok((call::Call::Handoff(_), _)) = framing::recv_call(&conn) else {
                 continue;
             };
@@ -438,7 +440,7 @@ async fn a_relay_ready_replayed_with_the_held_token_keeps_the_listener() {
     }
 }
 
-/// DD8: the gate opens only at an acknowledgement naming a token of the
+/// The gate opens only at an acknowledgement naming a token of the
 /// run held, its fresh start's or a resume's; what RelayStarted names is
 /// the latest; and a run closed takes back what its splices wanted told.
 #[tokio::test]
@@ -470,7 +472,7 @@ async fn the_gate_opens_only_for_the_run_held() {
     assert!(relay.gate.acked(), "the run's fresh start's token");
 }
 
-/// DD8, DD10: a fresh run closes the gate opened for the run before, so
+/// A fresh run closes the gate opened for the run before, so
 /// its splices write nothing until the hub acknowledged RelayStarted
 /// naming it.
 #[tokio::test]

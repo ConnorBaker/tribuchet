@@ -10,17 +10,24 @@
 use std::collections::HashMap;
 use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::pin::Pin;
 use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
+
+use tokio::sync::mpsc;
+use tokio_stream::Stream;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::Status;
 
 use super::semantics::{self as sem, Answer, Command, Event, Hub, Outcome, Phase};
 use super::state::{Job, unserved};
-use crate::proto::{HeldRun, RunId, SystemCaps};
+use crate::proto::{AttachEvent, HeldRun, RunId, SystemCaps};
 
 mod hooks;
-mod keyed;
+#[cfg(test)]
+mod tests;
 mod warn;
-use keyed::Keyed;
 use warn::{Warning, brief};
 
 /// A request's system and the features it requires.
@@ -45,20 +52,20 @@ pub(super) struct Mirror {
     /// Each worker's capabilities, as it registered them.
     caps: HashMap<sem::Worker, Vec<SystemCaps>>,
     /// The hub's run -> the core's run it is, or stands for (Resumed).
-    runs: Keyed<(u64, u64), sem::Run>,
+    runs: HashMap<(u64, u64), sem::Run>,
     /// The other way: each core run's hub runs, freed as the core's goes.
-    hub_runs: Keyed<sem::Run, Vec<(u64, u64)>>,
+    hub_runs: HashMap<sem::Run, Vec<(u64, u64)>>,
     /// Runs assigned that no worker answered yet: the answer says whether
     /// the hub placed a new run or adopted one held.
-    pending: Keyed<(u64, u64), (sem::Key, sem::Worker)>,
+    pending: HashMap<(u64, u64), (sem::Key, sem::Worker)>,
     /// The other way: each waiting build's one run in `pending`, freed with
     /// the build, which no Place can follow.
-    pending_of: Keyed<sem::Key, (u64, u64)>,
+    pending_of: HashMap<sem::Key, (u64, u64)>,
     /// The last number given a run first heard of from a worker: down from
     /// the top, the core's own count up.
     held: sem::Run,
     /// Each waiting build's events, for the warnings; freed as it ends.
-    seen: Keyed<sem::Key, Vec<String>>,
+    seen: HashMap<sem::Key, Vec<String>>,
     /// Divergences, logged once the lock is let go (Shadow::with).
     warnings: Vec<Warning>,
 }
@@ -71,13 +78,9 @@ pub(super) struct Client {
     shadow: Option<Arc<Shadow>>,
     key: sem::Key,
     pub(super) id: sem::Client,
-    /// Whether its own Nix can build the key (canLocal).
-    pub(super) can_local: bool,
-    /// Whether it can once a run of the key reached it (producer::can_local).
+    /// Whether its Nix can build the key once a run of it reached it
+    /// (producer::can_local).
     pub(super) relayed: bool,
-    /// Who it is, as its request names it (BuildRequest.client): what a
-    /// fair share is kept for (placement/objective.rs).
-    pub(super) owner: Option<Arc<str>>,
 }
 
 /// What tells the core a client's Nix no longer builds its key (Bound).
@@ -109,15 +112,20 @@ impl Drop for Client {
 }
 
 impl Client {
-    /// It, named `owner` (BuildRequest.client).
-    pub(super) fn owned(mut self, owner: Option<&Arc<str>>) -> Self {
-        self.owner = owner.cloned();
-        self
+    pub(super) fn untracked() -> Self {
+        let (shadow, key, id) = (None, 0, 0);
+        let relayed = true;
+        Self {
+            shadow,
+            key,
+            id,
+            relayed,
+        }
     }
 
     /// It, whose Nix builds the key once a run reached it only if `relayed`.
     pub(super) fn relayed(mut self, relayed: bool) -> Self {
-        self.relayed = self.can_local && relayed;
+        self.relayed = relayed;
         self
     }
 
@@ -130,17 +138,35 @@ impl Client {
             client: self.id,
         }
     }
+}
 
-    pub(super) fn untracked(can_local: bool) -> Self {
-        let (shadow, key, id) = (None, 0, 0);
+/// A client's events, as the hub sends them: the client leaves as they
+/// end or it hangs up, when the stream is dropped.
+pub(super) struct Attached {
+    events: ReceiverStream<Result<AttachEvent, Status>>,
+    _client: Client,
+}
+
+impl Attached {
+    pub(super) fn new(events: mpsc::Receiver<Result<AttachEvent, Status>>, client: Client) -> Self {
+        let events = ReceiverStream::new(events);
         Self {
-            shadow,
-            key,
-            id,
-            can_local,
-            relayed: can_local,
-            owner: None,
+            events,
+            _client: client,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_inner(self) -> mpsc::Receiver<Result<AttachEvent, Status>> {
+        self.events.into_inner()
+    }
+}
+
+impl Stream for Attached {
+    type Item = Result<AttachEvent, Status>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.events).poll_next(cx)
     }
 }
 
@@ -160,11 +186,6 @@ fn id(point: &str, run: Option<&RunId>) -> Option<(u64, u64)> {
         tracing::warn!(target: "tribuchet::shadow", point, "shadow unmappable: no run id");
     }
     run.map(|r| (r.epoch, r.seq))
-}
-
-/// What the hub answers `job`'s clients still reading at a point.
-fn today(job: &Job, a: Answer) -> Vec<(sem::Key, Answer)> {
-    answers(job, a, job.replay.can_local().len())
 }
 
 /// What the hub answers `n` of `job`'s clients.
@@ -209,9 +230,11 @@ impl Mirror {
     /// The runs `ev` is about, and the keys: its own and those of its runs.
     fn touches(&self, ev: &Event) -> (Vec<sem::Key>, Vec<sem::Run>) {
         let runs: Vec<sem::Run> = match *ev {
-            Event::Ran { run, .. } | Event::Fetched { run } | Event::Abort { run } => vec![run],
-            Event::Adopt { run, .. } => vec![run],
-            Event::Register { worker, .. } | Event::Suspect { worker } => (self.hub.runs.iter())
+            Event::Ran { run, .. }
+            | Event::Fetched { run }
+            | Event::Abort { run }
+            | Event::Adopt { run, .. } => vec![run],
+            Event::Register { worker, .. } => (self.hub.runs.iter())
                 .filter(|r| r.1.worker == worker)
                 .map(|r| *r.0)
                 .collect(),
@@ -224,20 +247,22 @@ impl Mirror {
             Event::Submit { key, .. }
             | Event::Leave { key, .. }
             | Event::Bound { key, .. }
-            | Event::Place { key, .. } => {
-                keys.push(key);
-            }
-            Event::Adopt { key, .. } | Event::Defer { key, .. } | Event::Refuse { key } => {
-                keys.push(key);
-            }
-            Event::Cannot { key } => keys.push(key),
+            | Event::Place { key, .. }
+            | Event::Adopt { key, .. }
+            | Event::Defer { key, .. }
+            | Event::Cannot { key } => keys.push(key),
             _ => {}
         }
         (keys, runs)
     }
 
     /// Step the core by `evs` at the hub's `point`, where it answers `today`.
-    fn feed(&mut self, point: &str, today: &[(sem::Key, Answer)], evs: Vec<Event>) -> Vec<Command> {
+    fn feed(
+        &mut self,
+        point: &str,
+        today: &[(sem::Key, sem::Answer)],
+        evs: Vec<Event>,
+    ) -> Vec<Command> {
         let mut out = Vec::new();
         let mut keys: Vec<_> = today.iter().map(|t| t.0).collect();
         let mut runs = Vec::new();
@@ -245,7 +270,7 @@ impl Mirror {
             let (k, r) = self.touches(&ev);
             let line = format!("{point}: {}", brief(&ev));
             for k in &k {
-                self.seen.slot(*k).push(line.clone());
+                self.seen.entry(*k).or_default().push(line.clone());
             }
             runs.extend(r);
             let choice = matches!(ev, Event::Place { .. } | Event::Abort { .. });
@@ -257,7 +282,7 @@ impl Mirror {
             keys.extend(k);
             out.extend(did);
         }
-        let said = |a: &[(sem::Key, Answer)]| {
+        let said = |a: &[(sem::Key, sem::Answer)]| {
             let mut s: Vec<_> = a.iter().map(|(k, a)| format!("{k:08x} {a:?}")).collect();
             s.sort();
             s
@@ -297,14 +322,14 @@ impl Mirror {
     /// The hub's run `hub` is, or stands for, the core's `core`.
     fn link(&mut self, hub: (u64, u64), core: sem::Run) {
         self.runs.insert(hub, core);
-        self.hub_runs.slot(core).push(hub);
+        self.hub_runs.entry(core).or_default().push(hub);
     }
 
     /// The core's run for the hub's `run`; at the worker's first word of a
     /// run assigned and not yet answered, the hub placed it (Place).
     fn bind(&mut self, point: &str, run: (u64, u64)) -> Option<sem::Run> {
         if let Some((key, worker)) = self.answered(run)
-            && self.runs.get(&run).is_none()
+            && !self.runs.contains_key(&run)
             && let Some(Command::Assign { run: r, .. }) = self
                 .feed(point, &[], vec![Event::Place { key, worker }])
                 .first()
@@ -327,8 +352,8 @@ impl Mirror {
     }
 
     /// Runs a worker lost: past staging, so it had started them, though the
-    /// hub may never have heard it (D4 under-detection), and they ended with
-    /// no known cause. One assigned and never answered is placed first.
+    /// hub may never have heard it, and they ended with no known cause. One
+    /// assigned and never answered is placed first.
     fn lost(&mut self, lost: &[RunId]) -> Vec<Event> {
         let runs = lost
             .iter()
@@ -380,6 +405,8 @@ impl Shadow {
             }
             mem::take(&mut m.warnings)
         };
-        warnings.into_iter().for_each(|w| w());
+        for w in warnings {
+            w();
+        }
     }
 }

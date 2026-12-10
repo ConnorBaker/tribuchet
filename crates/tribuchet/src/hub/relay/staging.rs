@@ -1,86 +1,102 @@
 //! Input staging: manifests inline in the assignment where cheap, late
 //! manifests as recipes complete, chunks on every Need.
 
+#[cfg(test)]
+mod bulk_tests;
+
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::pending;
+use std::mem;
 use std::pin::Pin;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use harmonia_store_path::{StoreDir, StorePath};
-use harmonia_store_remote::{DaemonStore as _, UnkeyedValidPathInfo};
+use harmonia_store_remote::DaemonStore as _;
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tonic::Status;
 
 use super::daemon::DaemonWait;
 use super::send;
-use super::serve::{Served, compute_recipe, serve_need};
+use super::serve::{Served, Waits, compute_recipe, serve_need};
 use crate::chunker::parse_hashes;
 use crate::chunkio;
 use crate::chunkstore::Hash;
-use crate::errors::{Error, Result, err_msg};
+use crate::errors::{Result, err_msg};
+use crate::hub::Admission;
 use crate::hub::chunkcache::Recipe;
 use crate::hub::state::{HubState, Job};
 use crate::proto::{
-    ChunkFrame, HubMessage, Manifest, Need, PathInfoMsg, TmpDirArchive, hub_message,
+    ChunkFrame, HubMessage, Manifest, Need, PathInfoMsg, RunId, TmpDirArchive, hub_message,
 };
-use crate::report::Ticker;
+
+#[cfg(test)]
+mod daemon_tests;
 
 /// Forget everything rather than track LRU. A miss costs one round trip.
 const KNOWN_CAP: usize = 1 << 18;
 
+mod report;
+#[cfg(test)]
+mod report_tests;
+
 /// Per worker session, shared by its jobs.
 pub(in crate::hub) struct WorkerSession {
-    /// The worker's name, as it registered: for the log lines.
-    pub(super) worker: String,
-    /// Its Session, for the session's bulk: manifests, chunks, tmp dirs.
-    pub(in crate::hub) bulk: mpsc::Sender<Result<HubMessage, Status>>,
     /// One permit: the Need that sends the next chunk frame. A path is
     /// asked for by one build only; the others wait on its claim
     /// (spec/staging.qnt).
     sends: Semaphore,
-    /// Times a Need asked for that permit.
-    #[cfg(test)]
-    asked: AtomicUsize,
     /// Store paths the worker reported having.
     pub(super) known: Mutex<HashSet<String>>,
+    /// The session's id in `worker_caps`: its slots go into a report.
+    session: u64,
+    /// What the hub may still send it: its idle slots go into a report.
+    admission: Arc<Mutex<Admission>>,
+    /// The name the hub knows the worker by, for log lines.
+    pub(in crate::hub) worker: String,
+    /// The session's channel for chunk frames and tmp dirs.
+    pub(in crate::hub) bulk: chunkio::Bulk<Result<HubMessage, Status>>,
 }
 
 impl WorkerSession {
-    pub(in crate::hub) fn new(
-        worker: String,
-        bulk: mpsc::Sender<Result<HubMessage, Status>>,
+    /// A session of an id no worker gets: they count up from 0.
+    #[cfg(test)]
+    pub(in crate::hub) fn new(bulk: chunkio::Bulk<Result<HubMessage, Status>>) -> Self {
+        Self::of(u64::MAX, Arc::default(), bulk)
+    }
+
+    pub(in crate::hub) fn of(
+        session: u64,
+        admission: Arc<Mutex<Admission>>,
+        bulk: chunkio::Bulk<Result<HubMessage, Status>>,
     ) -> Self {
         Self {
-            worker,
-            bulk,
             sends: Semaphore::new(1),
-            #[cfg(test)]
-            asked: AtomicUsize::default(),
             known: Mutex::new(HashSet::new()),
+            session,
+            admission,
+            worker: String::new(),
+            bulk,
         }
     }
 
     /// The right to send one chunk frame. tokio's Semaphore hands permits
     /// out in the order asked, so a session's Needs send a frame each in
-    /// turn, and a small Need waits one frame per Need ahead of it.
+    /// turn, and a small Need waits one frame per Need ahead of it. One
+    /// chunk sender at a time then waits for room on the session's
+    /// channel: a late manifest, which loses its place there whenever
+    /// run_job drops `progress`, stands behind that one sender and not
+    /// behind one for every Need in service.
     pub(super) async fn send_permit(&self) -> SemaphorePermit<'_> {
-        #[cfg(test)]
-        self.asked.fetch_add(1, Ordering::Relaxed);
         self.sends.acquire().await.expect("never closed")
-    }
-
-    #[cfg(test)]
-    pub(super) fn asked(&self) -> usize {
-        self.asked.load(Ordering::Relaxed)
     }
 }
 
 type Computing<'a> = Pin<Box<dyn Future<Output = Result<(Info, Recipe)>> + Send + 'a>>;
-type Serving<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+type Serving<'a> = Pin<Box<dyn Future<Output = Result<usize>> + Send + 'a>>;
 
 pub(super) struct Staging<'a> {
     state: &'a HubState,
@@ -97,18 +113,24 @@ pub(super) struct Staging<'a> {
     /// reading the worker, so neither side blocks on a full peer.
     queued: VecDeque<HashSet<Hash>>,
     serving: Option<Serving<'a>>,
-    /// What its Needs were served (serve::Served), logged once (report.rs)
-    /// when the worker starts or resumes the build, else as the staging
-    /// ends: a line per Need (per late manifest) flooded journald. A hub
-    /// killed outright (SIGKILL, the watchdog's SIGABRT, the OOM killer)
-    /// loses the line of every staging in flight.
+    /// Needs that named chunks and were served whole, the chunks sent
+    /// for them and what those chunks' frames waited for, logged once,
+    /// when the worker says the build starts or resumes it, else as the
+    /// staging ends: a worker sends a Need for each late manifest. The
+    /// waits count the frames of a Need still served too (serve.rs
+    /// send_frame, report.rs).
+    needs: usize,
+    chunks: usize,
+    /// How its chunks were served, logged with those.
     served: Arc<Served>,
-    /// Whether its "needs served" line was logged (report.rs summarize).
-    summarized: bool,
-    /// Needs the worker sent, the first included.
-    needs: u64,
-    /// When it says where it stands (report.rs).
-    report: Ticker,
+    waits: Arc<Mutex<Waits>>,
+    /// Needs the worker sent, the first included (report.rs).
+    received: usize,
+    summed: bool,
+    first_need: bool,
+    /// Whether the build's tmp dir goes with its first Need.
+    tmp_dir: bool,
+    report: report::Ticker,
 }
 
 impl Drop for Staging<'_> {
@@ -130,11 +152,58 @@ impl<'a> Staging<'a> {
             tasks: FuturesUnordered::new(),
             queued: VecDeque::new(),
             serving: None,
-            served: Arc::default(),
-            summarized: false,
             needs: 0,
-            report: Ticker::default(),
+            chunks: 0,
+            served: Arc::default(),
+            waits: Arc::default(),
+            received: 0,
+            summed: false,
+            first_need: true,
+            tmp_dir: false,
+            report: report::Ticker::new(),
         }
+    }
+
+    /// The staging of a build whose tmp dir goes with its first Need.
+    pub(super) fn with_tmp_dir(mut self) -> Self {
+        self.tmp_dir = true;
+        self
+    }
+
+    /// Log what the Needs were served so far, the first time it is asked:
+    /// when the worker starts or resumes the build, with the run it names,
+    /// or as the staging ends.
+    pub(super) fn summarize(&mut self, run: Option<&RunId>) {
+        if mem::replace(&mut self.summed, true) {
+            return;
+        }
+        let (id, needs, chunks) = (&self.job.id, self.needs, self.chunks);
+        let s = &*self.served;
+        let (permit_us, send_us) = self.waits_us();
+        let run = run.map(ToString::to_string);
+        tracing::info!(
+            id,
+            run,
+            worker = self.sess.worker.as_str(),
+            needs,
+            chunks,
+            cached = s.cached.load(Relaxed),
+            repacked = s.repacked.load(Relaxed),
+            plain_bytes = s.plain_bytes.load(Relaxed),
+            wire_bytes = s.wire_bytes.load(Relaxed),
+            serve_us = s.serve_us.load(Relaxed),
+            permit_us,
+            send_us,
+            "needs served"
+        );
+    }
+
+    /// The frames' permit and send waits so far, in µs: waits shorter
+    /// than a millisecond show.
+    fn waits_us(&self) -> (u64, u64) {
+        let us = |d: Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        let waits = self.waits.lock().unwrap();
+        (us(waits.permit), us(waits.stream))
     }
 
     /// Inputs for the assignment: a manifest where the recipe is
@@ -170,7 +239,7 @@ impl<'a> Staging<'a> {
             .iter()
             .map(|p| {
                 manifests.remove(p).unwrap_or_else(|| Manifest {
-                    store_path: p.to_owned(),
+                    store_path: p.clone(),
                     ..Default::default()
                 })
             })
@@ -205,7 +274,8 @@ impl<'a> Staging<'a> {
             }
             r = poll_opt(&mut self.serving), if self.serving.is_some() => {
                 self.serving = None;
-                r?;
+                self.chunks += r?;
+                self.needs += 1;
                 self.serve_next(out_tx);
                 Ok(())
             }
@@ -223,9 +293,10 @@ impl<'a> Staging<'a> {
         // sent before it.
         let sent = self.sent.clone();
         let out_tx = out_tx.clone();
-        let served = self.served.clone();
+        let (served, waits) = (self.served.clone(), self.waits.clone());
         self.serving = Some(Box::pin(async move {
-            serve_need(cache, job, &sent, needed, &out_tx, sess, &served).await?;
+            let to = (sess, &*served);
+            let out = serve_need(cache, job, &sent, needed, &out_tx, to, &waits).await?;
             send(
                 &out_tx,
                 hub_message::Msg::Chunk(ChunkFrame {
@@ -235,6 +306,7 @@ impl<'a> Staging<'a> {
                 }),
             )
             .await
+            .map(|()| out)
         }));
     }
 
@@ -248,9 +320,10 @@ impl<'a> Staging<'a> {
                 return Err(err_msg(format!("worker requested unoffered path {p}")));
             }
         }
-        let first = self.needs == 0;
-        self.needs += 1;
-        self.update_known(first, &n.paths);
+        self.received += 1;
+        let first = self.first_need;
+        self.update_known(&n.paths);
+        self.first_need = false;
         if first {
             tracing::info!(
                 id = self.job.id,
@@ -258,6 +331,14 @@ impl<'a> Staging<'a> {
                 missing = n.paths.len(),
                 "input path negotiation done"
             );
+        }
+        // The build's bulk goes on the channel run_job hands it, the
+        // session's other connection, once the worker has answered its
+        // assignment, its tmp dir first: none of it can overtake the
+        // assignment then.
+        if first && self.tmp_dir {
+            let job = self.job;
+            stream_tmp_dir(&job.id, &job.tmp_dir_pack, out_tx).await?;
         }
         // A path asked for again (deferred to another build's import
         // that failed) gets its manifest re-sent.
@@ -290,9 +371,9 @@ impl<'a> Staging<'a> {
         Ok(())
     }
 
-    fn update_known(&self, first: bool, missing: &[String]) {
+    fn update_known(&self, missing: &[String]) {
         let mut known = self.sess.known.lock().unwrap();
-        if first {
+        if self.first_need {
             if known.len() > KNOWN_CAP {
                 known.clear();
             }
@@ -311,7 +392,7 @@ impl<'a> Staging<'a> {
     }
 }
 
-async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<()> {
+async fn poll_opt(f: &mut Option<Serving<'_>>) -> Result<usize> {
     match f {
         Some(f) => f.await,
         None => pending().await,
@@ -393,29 +474,40 @@ async fn query_path_info_chunk(state: &HubState, job: &Job, paths: &[String]) ->
     let store_dir = StoreDir::default();
     let mut wait = DaemonWait::new(job, state);
     'attempt: loop {
-        let (mut guard, began) = wait.connect(&state.daemon_pool).await?;
+        let (mut guard, began) = wait.connect(&state.daemon_pool).await.map_err(|e| *e)?;
         let mut out = Vec::with_capacity(paths.len());
         for p in paths {
             let sp: StorePath = store_dir.parse(p)?;
-            let (failure, why) = match wait.ask(guard.execute(|c| c.query_path_info(&sp))).await? {
+            let asked = wait.ask(guard.execute(|c| c.query_path_info(&sp))).await;
+            let (failure, why) = match asked.map_err(|e| *e)? {
                 Ok(Some(info)) => {
                     out.push(path_info(p, &store_dir, info));
                     continue;
                 }
-                Ok(None) => return Err(Error::Missing(p.clone())),
+                Ok(None) => {
+                    return Err(err_msg(format!(
+                        "{p} is not a valid path in the local store"
+                    )));
+                }
                 Err(failed) => failed,
             };
             // Its slot is free during the backoff.
             drop(guard);
             let what = format!("querying path info for {p}: {why}");
-            wait.failed(failure, began, p, &what).await?;
+            wait.failed(failure, began, p, &what)
+                .await
+                .map_err(|e| *e)?;
             continue 'attempt;
         }
         return Ok(out);
     }
 }
 
-fn path_info(p: &str, store_dir: &StoreDir, info: UnkeyedValidPathInfo) -> Info {
+fn path_info(
+    p: &str,
+    store_dir: &StoreDir,
+    info: harmonia_store_remote::UnkeyedValidPathInfo,
+) -> Info {
     Info {
         store_path: p.to_owned(),
         msg: PathInfoMsg {
@@ -474,124 +566,9 @@ pub(super) async fn stream_tmp_dir(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::{Duration, Instant};
+pub(super) mod tests;
 
-    use super::*;
-    use crate::hub::placement::Expected;
-    use crate::hub::state::Replay;
-    use crate::proto::{BuildRequest, CancelBuild};
-
-    fn sized(path: &str, refs: &[&str], nar_size: u64) -> Info {
-        Info {
-            store_path: path.into(),
-            msg: PathInfoMsg {
-                nar_size,
-                references: refs.iter().map(ToString::to_string).collect(),
-                ..Default::default()
-            },
-        }
-    }
-
-    pub(super) fn info(path: &str, refs: &[&str]) -> Info {
-        sized(path, refs, 0)
-    }
-
-    fn seq(infos: &[Info]) -> Vec<&str> {
-        infos.iter().map(|i| i.store_path.as_str()).collect()
-    }
-
-    #[test]
-    fn largest_ready_path_streams_first() {
-        let big = "/nix/store/aaa-chromium";
-        let small = "/nix/store/bbb-sed";
-        let dep = "/nix/store/ccc-glibc";
-        let ordered = order_by_references(vec![
-            sized(small, &[], 10),
-            sized(big, &[dep], 1000),
-            sized(dep, &[], 1),
-        ]);
-        assert_eq!(seq(&ordered), vec![small, dep, big]);
-    }
-
-    #[test]
-    fn references_are_streamed_before_referrers() {
-        let dep = "/nix/store/aaa-more-itertools";
-        let lib = "/nix/store/bbb-keyring";
-        let ordered = order_by_references(vec![info(lib, &[dep, lib]), info(dep, &[])]);
-        assert_eq!(seq(&ordered), vec![dep, lib]);
-    }
-
-    pub(super) fn test_job() -> Job {
-        Job {
-            id: "0123456789abcdef0123456789abcdef".into(),
-            key: "k".into(),
-            req: BuildRequest::default(),
-            tmp_dir_pack: Arc::new(Vec::new()),
-            features: vec![],
-            replay: Arc::new(Replay::default()),
-            listing: Arc::default(),
-            attempts: 0,
-            transport_losses: 0,
-            queued_at: Instant::now(),
-            loss: None,
-            deferred: None,
-            expected: Expected::prior(false),
-            expected_at: None,
-            sources: None,
-            placed: Default::default(),
-        }
-    }
-
-    /// A manifest computed while the session channel is full must still
-    /// reach the worker once it drains, though run_job's select! keeps
-    /// dropping progress() meanwhile, and run_job must not block on it.
-    #[tokio::test]
-    async fn manifest_survives_full_channel() {
-        let state = HubState::for_test(Duration::from_secs(1));
-        let job = test_job();
-        let sess = WorkerSession::new("w".into(), mpsc::channel(1).0);
-        let mut staging = Staging::new(&state, &job, &sess);
-        let path = "/nix/store/00000000000000000000000000000000-x";
-        staging.computing.insert(path.into());
-        staging.tasks.push(Box::pin(async move {
-            Ok((info(path, &[]), Arc::new(Vec::new())))
-        }));
-
-        let (out_tx, mut out_rx) = mpsc::channel(1);
-        let filler = hub_message::Msg::Cancel(CancelBuild::default());
-        send(&out_tx, filler).await.unwrap();
-
-        // Same shape as run_job's loop. The tick stands in for in_rx.
-        let mut tick = tokio::time::interval(Duration::from_millis(5));
-        let mut ticks = 0;
-        while ticks < 10 {
-            tokio::select! {
-                r = staging.progress(&out_tx), if staging.busy() => r.unwrap(),
-                _ = tick.tick() => ticks += 1,
-            }
-        }
-        assert!(staging.busy(), "manifest lost");
-        out_rx.recv().await.unwrap().unwrap();
-        staging.progress(&out_tx).await.unwrap();
-        drop(out_tx);
-        match out_rx.recv().await.expect("manifest lost").unwrap().msg {
-            Some(hub_message::Msg::Manifest(m)) => assert_eq!(m.store_path, path),
-            other => panic!("expected manifest, got {other:?}"),
-        }
-        assert_eq!(staging.sent.len(), 1);
-        assert!(!staging.computing.contains(path));
-    }
-
-    #[test]
-    fn reference_cycles_do_not_loop() {
-        let a = "/nix/store/aaa";
-        let b = "/nix/store/bbb";
-        let ordered = order_by_references(vec![info(a, &[b]), info(b, &[a])]);
-        assert_eq!(ordered.len(), 2);
-    }
-}
-
-mod report;
+#[cfg(test)]
+mod name_tests;
 #[cfg(test)]
 mod serving_tests;

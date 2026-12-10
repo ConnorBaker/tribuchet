@@ -1580,7 +1580,8 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 [[package]]
 name = "presto-pasta"
 version = "0.0.8"
-source = "git+https://github.com/ConnorBaker/presto-pasta?rev=182057288da497abd8df029467224122c557741d#182057288da497abd8df029467224122c557741d"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83ffb2775a4be7d535fafbcb48fdd803fa6e05669148ee5badd4376c432377a2"
 dependencies = [
  "foldhash 0.2.0",
  "io-uring",
@@ -1648,15 +1649,6 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
-]
-
-[[package]]
-name = "proptest-state-machine"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76fe42bc434fdb72020f41a6e9dbc6d29fdcc3ac43fb3470dba5147039cf5220"
-dependencies = [
- "proptest",
 ]
 
 [[package]]
@@ -1966,6 +1958,7 @@ dependencies = [
 name = "sandbox-proto"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "prost",
  "prost-build",
  "rustix",
@@ -2554,7 +2547,6 @@ dependencies = [
  "nix",
  "presto-pasta",
  "proptest",
- "proptest-state-machine",
  "prost",
  "rcgen",
  "rusqlite",

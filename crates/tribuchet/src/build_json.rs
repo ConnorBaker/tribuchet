@@ -58,19 +58,19 @@ pub struct BuildJson {
     #[serde(default)]
     pub host_outputs: Option<serde_json::Value>,
     /// Nix's timeout and max-silent-time, 0 for none, which Nix leaves to
-    /// the external builder (nix/patches/external-builders-timeouts.patch);
-    /// absent, Nix enforces them itself.
+    /// an external builder whose ready line says so
+    /// (nix/patches/external-builders-timeouts.patch); absent, Nix
+    /// enforces them itself.
     #[serde(default)]
     pub timeout: u64,
     #[serde(default)]
     pub max_silent_time: u64,
     /// Whether Nix builds the derivation itself if attach declines it,
-    /// by the rule it then applies; absent from a Nix that does not say.
+    /// by the rule it then applies; absent from a Nix that does not say
+    /// (nix/patches/external-builders-can-build-locally.patch).
     #[serde(default)]
     pub can_build_locally: Option<bool>,
-    /// Who asked for the build (BuildRequest's client), where the Nix
-    /// that wrote this knows; absent, attach names the nix-daemon
-    /// connection running it.
+    /// Who asked for the build, where the Nix that wrote this says.
     #[serde(default)]
     pub client: Option<String>,
     /// The derivation's store path, where Nix writes it: for logging and
@@ -136,7 +136,7 @@ pub fn read_attrs(build_dir: &Path, has: bool) -> Option<serde_json::Value> {
 /// reaches its builder: its one output, `out`, is at that hash's store
 /// path (by outputHashAlgo, outputHashMode). No other derivation's output
 /// lands there, whatever its env says; one at another path, or hashed with
-/// git, is not told (Some(false)), and attach says so in its log.
+/// git, is not told (Some(false)).
 pub fn fixed_output<'a>(
     store_dir: &str,
     outputs: impl IntoIterator<Item = (&'a String, &'a String)>,
@@ -369,6 +369,37 @@ pub(crate) mod tests {
         let attrs = serde_json::json!({"outputHash": HASH, "outputHashMode": "nar"});
         assert_eq!(doc.fixed_output(Some(&attrs)), Some(true));
         doc.outputs = BTreeMap::from([("out".to_owned(), INPUT_ADDRESSED.to_owned())]);
-        assert!(doc.fixed_output(Some(&serde_json::json!({"__impure": true}))) != Some(true));
+        let impure = serde_json::json!({"__impure": true});
+        assert_ne!(doc.fixed_output(Some(&impure)), Some(true));
+    }
+
+    /// The build's timeouts are read under the keys a patched Nix writes
+    /// them; an unpatched Nix writes neither, which reads as none.
+    #[test]
+    fn timeouts_are_read_where_a_patched_nix_writes_them() {
+        let unpatched = doc(&serde_json::json!({}));
+        assert_eq!((unpatched.timeout, unpatched.max_silent_time), (0, 0));
+        let patched: BuildJson = serde_json::from_str(
+            r#"{"version": 1, "builder": "/bin/sh", "args": [], "env": {},
+                "topTmpDir": "/tmp/x", "tmpDirInSandbox": "/build",
+                "storeDir": "/nix/store", "system": "x86_64-linux",
+                "inputPaths": [], "outputs": {},
+                "timeout": 600, "maxSilentTime": 60}"#,
+        )
+        .unwrap();
+        assert_eq!((patched.timeout, patched.max_silent_time), (600, 60));
+    }
+
+    /// canBuildLocally is read as Nix wrote it.
+    #[test]
+    fn can_build_locally_is_read_as_nix_wrote_it() {
+        let written: BuildJson = serde_json::from_str(
+            r#"{"version": 1, "builder": "/bin/sh", "args": [], "env": {},
+                "topTmpDir": "/tmp/x", "tmpDirInSandbox": "/build",
+                "storeDir": "/nix/store", "system": "x86_64-linux",
+                "inputPaths": [], "outputs": {}, "canBuildLocally": false}"#,
+        )
+        .unwrap();
+        assert_eq!(written.can_build_locally, Some(false));
     }
 }

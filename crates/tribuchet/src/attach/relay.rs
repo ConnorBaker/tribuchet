@@ -1,26 +1,26 @@
-//! A producer's (builder-rpc-v0) side of attach (DESIGN.md,
-//! "Dynamic-derivation producers"): its run's listener, fetched from the
-//! worker on this host, and each connection on it spliced to the client's
-//! socket.
+//! A producer's (builder-rpc-v0) side of attach: its run's listener,
+//! fetched from the worker on this host, and each connection on it
+//! spliced to the client's socket.
 //!
-//! - DD5: the client's socket is Nix's tmpDir (topTmpDir/build) joined with
+//! - The client's socket is Nix's tmpDir (topTmpDir/build) joined with
 //!   NIX_REMOTE's basename, as Nix names it; never a constant.
-//! - DD4: one client connection per accepted connection, each spliced by a
+//! - One client connection per accepted connection, each spliced by a
 //!   task of its own, both ways, half-close as half-close. Backpressure is
 //!   the kernel's, per socket.
-//! - DD8: before the first byte of the run reaches the client, the hub has
+//! - Before the first byte of the run reaches the client, the hub has
 //!   acknowledged RelayStarted naming a token of the run held, or the run
 //!   ended (a worker's exit code), after which no fresh run follows.
-//! - DD10: RelayReady{fresh} of another run closes a listener held, aborts
-//!   its splices (none of them carried a byte, by DD8) and closes the gate
-//!   before the new one is fetched. One with a token of the run held
-//!   changes nothing: a hub replays it to an attach that reconnects. A
-//!   listener not fetched is the run's loss, which the hub settles once
+//! - RelayReady{fresh} of another run closes a listener held, aborts its
+//!   splices (none of them carried a byte, by the rule above) and closes
+//!   the gate before the new one is fetched. One with a token of the run
+//!   held changes nothing: a hub replays it to an attach that reconnects.
+//!   A listener not fetched is the run's loss, which the hub settles once
 //!   the worker reports it expired; attach goes on.
-//! - DD7: at a worker's exit code, the backlog is accepted and spliced, and
+//! - At a worker's exit code, the backlog is accepted and spliced, and
 //!   attach exits only once every splice ended. At the hub's decline the
 //!   run was lost and may still run: its splices are aborted instead.
 
+use std::io;
 use std::ops::ControlFlow;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener as StdListener, UnixStream as StdStream};
@@ -37,10 +37,10 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use super::PRODUCER_REFUSED;
 use crate::build_json::{BuildJson, required_system_features};
-use crate::errors::{Result, err_ctx, err_msg};
-use crate::proto::{RelayReady, producer};
+use crate::errors::chain;
+use crate::proto::{DECLINE_EXIT_CODE, RelayReady, attach_event, producer};
 
-/// Whether the run reached the client, as the hub acknowledged (DD8).
+/// Whether the run reached the client, as the hub acknowledged.
 #[derive(Default)]
 pub(super) struct Gate {
     /// A splice holds bytes for the client: RelayStarted is to be sent.
@@ -103,36 +103,36 @@ struct Held {
 }
 
 /// A producer's relay for `build`; None for any other build. Refused if
-/// its Nix cannot build it itself (OQ1 (c)); unsaid goes on (OQ1's
-/// fallback (a) is the hub's). With no handoff socket here (DD12), Break:
-/// declined, as a hub with no worker serving producers would.
+/// its Nix cannot build it itself; unsaid goes on (a loss after the run
+/// reached the client is then the hub's to settle). With no handoff socket
+/// here, Break: declined, as a hub with no worker serving producers would.
 pub(super) fn of(
     build: &BuildJson,
     handoff: Option<PathBuf>,
-) -> Result<ControlFlow<(), Option<Relay>>> {
+) -> Result<ControlFlow<(), Option<Relay>>, &'static str> {
     let features = required_system_features(&build.env, build.attrs().as_ref());
     if !producer(&features) {
         return Ok(ControlFlow::Continue(None));
     }
     if build.can_build_locally == Some(false) {
-        return Err(err_msg(PRODUCER_REFUSED));
+        return Err(PRODUCER_REFUSED);
     }
     let Some(handoff) = handoff else {
         return Ok(ControlFlow::Break(()));
     };
-    let client = client_socket(build)
-        .ok_or_else(|| err_msg("a producer's NIX_REMOTE names no socket in its tmp dir"))?;
+    let client =
+        client_socket(build).ok_or("a producer's NIX_REMOTE names no socket in its tmp dir")?;
     Ok(ControlFlow::Continue(Some(Relay::new(client, handoff))))
 }
 
-/// 16 random bytes for a producer's attach (DD9).
+/// 16 random bytes for a producer's attach.
 pub(super) fn attach_id() -> Vec<u8> {
     let mut id = vec![0u8; 16];
     getrandom::fill(&mut id).expect("read system randomness");
     id
 }
 
-/// The client's socket of `build` (DD5): Nix's tmpDir and NIX_REMOTE's
+/// The client's socket of `build`: Nix's tmpDir and NIX_REMOTE's
 /// basename. None without a NIX_REMOTE of the form unix://DIR/NAME.
 pub(super) fn client_socket(build: &BuildJson) -> Option<PathBuf> {
     let remote = build.env.get("NIX_REMOTE")?.strip_prefix("unix://")?;
@@ -153,7 +153,7 @@ impl Relay {
 
     /// The hub's RelayReady: fetch the run's listener, unless the one held
     /// is that run's.
-    pub(super) async fn ready(&mut self, ready: RelayReady) -> Result<()> {
+    pub(super) async fn ready(&mut self, ready: RelayReady) -> io::Result<()> {
         if let Some(held) = &mut self.held {
             // Told again (replayed to this attach as it reconnected).
             if held.tokens.contains(&ready.handoff_token) {
@@ -184,6 +184,26 @@ impl Relay {
         Ok(())
     }
 
+    /// What the hub's `event` says of the run held. An exit code: a
+    /// worker's, that every connection of the run reaches the client; the
+    /// hub's decline, that the run was lost and may run still, so none of
+    /// it does after. A RelayReady whose listener is not fetched: the run
+    /// is lost, which the hub settles once its worker reports it expired;
+    /// attach goes on.
+    pub(super) async fn event(&mut self, event: &attach_event::Event) {
+        match event {
+            attach_event::Event::ExitCode(DECLINE_EXIT_CODE) => self.close().await,
+            attach_event::Event::ExitCode(_) => self.drain().await,
+            attach_event::Event::RelayReady(ready) => {
+                if let Err(e) = self.ready(ready.clone()).await {
+                    eprintln!("tribuchet: {}; the run is lost", chain(&e));
+                }
+            }
+            attach_event::Event::RelayStartedAck(token) => self.acked(token),
+            _ => {}
+        }
+    }
+
     /// The latest token of the run held: what RelayStarted names.
     pub(super) fn token(&self) -> Option<Vec<u8>> {
         self.held.as_ref()?.tokens.last().cloned()
@@ -210,9 +230,9 @@ impl Relay {
         self.gate.acked.send_replace(false);
     }
 
-    /// The run ended (DD7): splice every connection still queued on the
+    /// The run ended: splice every connection still queued on the
     /// listener, then wait until every splice ended. No fresh run follows
-    /// an ended one, so the gate opens (DD8): a splice waiting there for an
+    /// an ended one, so the gate opens: a splice waiting there for an
     /// acknowledgement the hub may never send now would hang attach.
     pub(super) async fn drain(&mut self) {
         self.gate.ack();
@@ -227,17 +247,23 @@ impl Relay {
 
 /// Fetch the listener of the run `token` names from the worker's handoff
 /// socket at `handoff`. Blocking.
-fn fetch(handoff: &Path, token: Vec<u8>) -> Result<OwnedFd> {
-    let conn = StdStream::connect(handoff).map_err(err_ctx(format!(
-        "connecting to the worker's handoff socket {}",
-        handoff.display()
-    )))?;
-    framing::send_call(&conn, call::Call::Handoff(HandoffRequest { token }), &[])?;
+fn fetch(handoff: &Path, token: Vec<u8>) -> io::Result<OwnedFd> {
+    let conn = StdStream::connect(handoff).map_err(|e| {
+        let at = handoff.display();
+        io::Error::new(
+            e.kind(),
+            format!("connecting to the worker's handoff socket {at}: {e}"),
+        )
+    })?;
+    let call = call::Call::Handoff(HandoffRequest { token });
+    let fetched = framing::send_call(&conn, call, &[]).and_then(|()| framing::recv_reply(&conn));
     let (answer, mut fds) =
-        framing::recv_reply(&conn).map_err(err_ctx("fetching the producer's listener"))?;
+        fetched.map_err(|e| io::Error::other(format!("fetching the producer's listener: {e}")))?;
     match (answer, fds.pop()) {
         (reply::Reply::Empty(_), Some(fd)) => Ok(fd),
-        _ => Err(err_msg("the worker's handoff answer carried no listener")),
+        _ => Err(io::Error::other(
+            "the worker's handoff answer carried no listener",
+        )),
     }
 }
 
@@ -246,7 +272,7 @@ fn fetch(handoff: &Path, token: Vec<u8>) -> Result<OwnedFd> {
 type To = (PathBuf, Arc<Gate>, Arc<tokio::sync::Mutex<JoinSet<()>>>);
 
 /// Accept each connection of the producer's run and splice it to the
-/// client's socket; once `ended`, also each still queued (DD7).
+/// client's socket; once `ended`, also each still queued.
 async fn accept(listener: UnixListener, (client, gate, splices): To, ended: Arc<Notify>) {
     let spawn = async |conn| {
         let (client, gate) = (client.clone(), gate.clone());
@@ -277,8 +303,8 @@ async fn accept(listener: UnixListener, (client, gate, splices): To, ended: Arc<
     }
 }
 
-/// One connection of the producer, spliced to one of the client's (DD4):
-/// both ways, the first byte to the client after the gate opened (DD8).
+/// One connection of the producer, spliced to one of the client's: both
+/// ways, the first byte to the client after the gate opened.
 async fn splice(mut producer: UnixStream, client: PathBuf, gate: Arc<Gate>) {
     let Ok(mut client) = UnixStream::connect(&client).await else {
         tracing::warn!(socket = %client.display(), "the client's socket refused a producer's connection");

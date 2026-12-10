@@ -7,7 +7,7 @@ use super::*;
 #[test]
 fn a_lost_mark_outlasts_its_build_until_an_outcome() {
     let mut w = World::default();
-    let go = |w: &mut World, acts: &[Act]| acts.iter().for_each(|a| w.act(a.clone()));
+    let go = |w: &mut World, acts: &[Act]| acts.iter().for_each(|a| w.act(*a));
     go(&mut w, &[Act::Connect(0)]);
     for client in 0..2 {
         go(&mut w, &[Act::Submit(0, client, false), Act::Place(0, 0)]);

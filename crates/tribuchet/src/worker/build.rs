@@ -1,11 +1,15 @@
 //! One build on this worker: input staging, sandbox execution, output packing.
 
+#[cfg(test)]
+mod abort_tests;
+
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use harmonia_store_path::{StoreDir, StorePath, StorePathSet};
 use harmonia_store_path_info::ValidPathInfo;
@@ -21,6 +25,7 @@ use import_pool::{ImportHandle, ImportPool};
 
 use super::lease::Lease;
 use super::pins;
+use super::remove_build_dir;
 use super::{DaemonConn, WorkerCtx, unix_now};
 use crate::chunkio::ChannelReader;
 use crate::errors::chain;
@@ -29,6 +34,9 @@ use crate::fsutil::io_ctx;
 use crate::proto::{BuildAssignment, MAX_RESEND_ROUNDS, Need, TmpDirArchive};
 use crate::report::Ticker;
 use crate::tmpdir::unpack_tmp_dir;
+
+#[cfg(test)]
+mod line_tests;
 
 /// Where staging of one build stands after a hub message.
 pub(super) enum StagingStatus {
@@ -39,18 +47,22 @@ pub(super) enum StagingStatus {
 
 type Unpacker = (mpsc::Sender<Vec<u8>>, tokio::task::JoinHandle<Result<()>>);
 
-/// The daemon's connection, which holds the temp roots, each offered
-/// input and whether it is valid, and (macOS) whether every output is.
-pub(super) type Checked = (DaemonConn, Vec<(String, bool)>, bool);
-/// A negotiation's build id, run dir, and what the daemon said.
-pub(super) type Negotiation = (String, PathBuf, Result<Checked>);
+/// What the daemon said of a build's inputs: its connection, which
+/// holds the temp roots, each offered path with whether it is valid,
+/// and (macOS) whether every output is.
+type Checked = (DaemonConn, Vec<(String, bool)>, bool);
+/// A negotiation's build id, its build's `run`, and its answer.
+pub(super) type Negotiation = (String, Arc<()>, Result<Checked>);
 
 pub(super) struct ActiveBuild {
     pub(super) assignment: BuildAssignment,
-    pub(super) dir: PathBuf, // state_dir/builds/<id>.<ns>, the run's own
+    pub(super) dir: PathBuf, // state_dir/builds/<id>.<n>, one per run
     pub(super) ctx: Arc<WorkerCtx>,
     /// None while staged as lookahead beyond the free slots.
     pub(super) lease: Option<Lease>,
+    /// Tells this build from another of the same id: a negotiation
+    /// answers the build it was started for.
+    pub(super) run: Arc<()>,
     /// Input store paths valid in /nix/store (bind-mount sources).
     inputs: HashSet<String>,
     /// Paths this build claimed and imports, removed at dispatch.
@@ -91,21 +103,28 @@ async fn add_temp_root(daemon: &mut DaemonConn, path: &str, sp: &StorePath) -> R
         .map_err(err_ctx(format!("adding temp root for {path}")))
 }
 
+/// Numbers the names aborted builds' trees move to: each gets its own.
+static ABORTED: AtomicU64 = AtomicU64::new(0);
+
 impl ActiveBuild {
     pub(super) fn new(
         assignment: BuildAssignment,
         ctx: Arc<WorkerCtx>,
         wake: mpsc::UnboundedSender<Wake>,
     ) -> Result<Self> {
-        // A dir of its own: the hub may run a build id again while its
-        // earlier run's is still in use (killed for a cancel, or removed).
-        let run = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = ctx
-            .state_dir
-            .join(format!("builds/{}.{run}", assignment.build_id));
+        // A dir of this run's own: the hub can assign a requeued id
+        // again while an earlier run's dir is still being removed.
+        let builds = ctx.state_dir.join("builds");
+        fs::create_dir_all(&builds).map_err(io_ctx("creating", &builds))?;
+        let mut n = 0;
+        let dir = loop {
+            let dir = builds.join(format!("{}.{n}", assignment.build_id));
+            match fs::create_dir(&dir) {
+                Ok(()) => break dir,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(io_ctx("creating", &dir)(e).into()),
+            }
+        };
         fs::create_dir_all(dir.join("top/build"))
             .map_err(io_ctx("creating", &dir.join("top/build")))?;
         let chunks = ChunkStaging::new(ctx.chunks.clone());
@@ -114,6 +133,7 @@ impl ActiveBuild {
             dir,
             ctx,
             lease: None,
+            run: Arc::new(()),
             inputs: HashSet::new(),
             pending: HashSet::new(),
             infos: HashMap::new(),
@@ -130,25 +150,23 @@ impl ActiveBuild {
             pool: None,
             chunks,
             tmp_unpacker: None,
-            report: Ticker::default(),
+            report: Ticker::new(),
         })
     }
 
-    /// Pin and check the inputs, with the daemon, apart from the build:
-    /// the session loop runs it, reading the hub meanwhile.
+    /// Pin and check the inputs with the daemon, apart from the build:
+    /// the session loop runs it and reads the hub meanwhile.
     pub(super) fn negotiation(&self) -> impl Future<Output = Negotiation> + Send + 'static {
-        let offered = (self.assignment.inputs.iter())
-            .map(|m| m.store_path.clone())
-            .collect();
-        let outputs = self.assignment.outputs.values().cloned().collect();
-        let (id, dir) = (self.assignment.build_id.clone(), self.dir.clone());
-        let socket = self.ctx.daemon_socket.clone();
-        async move { (id, dir, Self::check_inputs(socket, offered, outputs).await) }
+        let inputs = self.assignment.inputs.iter();
+        let offered: Vec<String> = inputs.map(|m| m.store_path.clone()).collect();
+        let outputs: Vec<String> = self.assignment.outputs.values().cloned().collect();
+        let (id, run) = (self.assignment.build_id.clone(), self.run.clone());
+        async move { (id, run, Self::check_inputs(&offered, &outputs).await) }
     }
 
-    /// Take the negotiation's inputs and the inline manifests, and
-    /// answer with the first Need listing every path this build imports
-    /// (the hub sends no manifest or chunk before it).
+    /// Take what the daemon said of the inputs and the inline
+    /// manifests, and answer with the first Need listing every path
+    /// this build imports.
     pub(super) fn negotiated(
         &mut self,
         checked: Result<Checked>,
@@ -181,21 +199,19 @@ impl ActiveBuild {
         Ok((Some(need), self.try_complete()))
     }
 
-    async fn check_inputs(
-        socket: Option<PathBuf>,
-        offered: Vec<String>,
-        outputs: Vec<String>,
-    ) -> Result<Checked> {
+    async fn check_inputs(offered: &[String], outputs: &[String]) -> Result<Checked> {
         let store_dir = StoreDir::default();
-        let builder = DaemonClient::builder();
-        let mut daemon = match socket {
-            Some(s) => builder.connect_unix(s).await,
-            None => builder.connect_daemon().await,
-        }
-        .map_err(err_ctx("connecting to the local nix-daemon"))?;
+        // A test may stand in for the daemon: it holds the negotiation
+        // here, or fails it.
+        #[cfg(test)]
+        tests::stand_in().await.map_err(err_msg)?;
+        let mut daemon = DaemonClient::builder()
+            .connect_daemon()
+            .await
+            .map_err(err_ctx("connecting to the local nix-daemon"))?;
         let mut parsed = Vec::with_capacity(offered.len());
         let mut set = StorePathSet::new();
-        for p in &offered {
+        for p in offered {
             // Only real store paths may become bind-mount sources; a
             // compromised hub must not get the worker's own files
             // (TLS key) mounted into a sandbox.
@@ -261,10 +277,10 @@ impl ActiveBuild {
         }
         let checked = parsed
             .into_iter()
-            .map(|(p, sp)| (p.clone(), valid.contains(&sp)));
-        let checked = checked.collect();
+            .map(|(p, sp)| (p.clone(), valid.contains(&sp)))
+            .collect();
         let mac = cfg!(target_os = "macos");
-        let reuse = mac && Self::check_outputs(&mut daemon, &store_dir, &outputs).await?;
+        let reuse = mac && Self::check_outputs(&mut daemon, &store_dir, outputs).await?;
         Ok((daemon, checked, reuse))
     }
 
@@ -347,8 +363,11 @@ impl ActiveBuild {
                 }
                 _ => {
                     if self.claim(path) {
-                        let id = &self.assignment.build_id;
-                        tracing::info!(id, path, "taking over input another build gave up on");
+                        tracing::info!(
+                            id = self.assignment.build_id,
+                            path,
+                            "taking over input another build gave up on"
+                        );
                         need = self.need(vec![path.to_string()], Vec::new());
                     }
                 }
@@ -421,8 +440,9 @@ impl ActiveBuild {
         Ok(None)
     }
 
-    /// Staging finishes once the tmp dir is unpacked, every pending
-    /// path is imported and every waited-on claim settled.
+    /// Staging finishes once the tmp dir is unpacked, the daemon has
+    /// answered, every pending path is imported and every waited-on
+    /// claim settled.
     fn try_complete(&self) -> StagingStatus {
         let busy = !self.tmp_dir_done
             || self.daemon.is_none()
@@ -445,8 +465,9 @@ impl ActiveBuild {
     /// Tear down a build abandoned before execution: stop the import
     /// and unpacker tasks and remove everything staged on disk. The
     /// daemon connection (and with it the temp roots) drops here; a
-    /// half-imported path is the daemon's to clean up. The removal goes
-    /// on off the runtime's threads, after it returns.
+    /// half-imported path is the daemon's to clean up. The tree leaves
+    /// the id's path here and a blocking thread removes it afterwards;
+    /// one that cannot be moved is removed here, on the caller's thread.
     pub(super) async fn abort(mut self) {
         self.settle_all(ClaimState::Failed);
         self.imports.clear();
@@ -458,92 +479,75 @@ impl ActiveBuild {
             task.abort();
             let _ = task.await;
         }
-        let dir = mem::take(&mut self.dir);
-        spawn_blocking(move || {
-            if let Err(e) = fs::remove_dir_all(&dir) {
-                tracing::warn!("cleaning up {}: {e}", dir.display());
-            }
-        });
+        // The id may be assigned again while the tree is still being
+        // removed, so the tree first moves to a name of its own. One
+        // that cannot move is removed here, as before.
+        let n = ABORTED.fetch_add(1, Ordering::Relaxed);
+        let aside = self.dir.with_extension(format!("aborted-{n}"));
+        match fs::rename(&self.dir, &aside) {
+            Ok(()) => drop(spawn_blocking(move || remove_build_dir(&aside))),
+            Err(_) => remove_build_dir(&self.dir),
+        }
     }
 }
 
 #[path = "build/agent_exec.rs"]
 mod agent_exec;
+#[cfg(test)]
+mod agent_exec_tests;
 #[path = "build/chunks.rs"]
 mod chunks;
-#[cfg(test)]
-pub(crate) use chunks::tests as chunk_tests;
 #[path = "build/claims.rs"]
 mod claims;
 #[path = "build/validate.rs"]
 mod validate;
+pub(super) use agent_exec::orphan_cleanup_time;
 pub(super) use validate::validate_assignment;
 #[path = "build/import_pool.rs"]
 mod import_pool;
 mod outputs;
 #[path = "build/report.rs"]
 mod report;
+#[cfg(test)]
+mod run_dir_tests;
 pub(super) use agent_exec::supervise_agent;
 pub(super) use outputs::pack_outputs;
 
 #[cfg(test)]
-#[path = "build/wait_tests.rs"]
-mod wait_tests;
-
-#[cfg(test)]
 pub(super) mod tests {
+    use std::cell::RefCell;
     use std::collections::BTreeMap;
-    use std::time::Duration;
 
-    use super::wait_tests::waiting_build;
+    use tokio::sync::oneshot;
+
     use super::*;
-    use crate::build_json::tests::{HASH, SRI};
 
-    /// A build id run again gets a dir of its own, and its earlier run's
-    /// dir, perhaps still in use, is left be. Before, it was removed.
-    #[test]
-    fn a_build_id_run_again_has_a_dir_of_its_own() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let ctx = WorkerCtx::for_test(dir.path(), 1, vec![])?;
-        let run = || ActiveBuild::new(base_assignment(), ctx.clone(), mpsc::unbounded_channel().0);
-        let earlier = run()?;
-        fs::write(earlier.dir.join("build.log"), "running")?;
-        let again = run()?;
-        assert_ne!(again.dir, earlier.dir);
-        assert_eq!(
-            fs::read_to_string(earlier.dir.join("build.log"))?,
-            "running"
-        );
-        Ok(())
+    /// A negotiation in the hands of a test standing in for the daemon:
+    /// dropping it fails the negotiation.
+    pub(in crate::worker) type Held = oneshot::Sender<()>;
+
+    thread_local! {
+        /// Where the negotiations run on this thread go instead of to
+        /// the daemon, while a test stands in for it.
+        pub(in crate::worker) static STAND_IN: RefCell<Option<mpsc::UnboundedSender<Held>>> =
+            const { RefCell::new(None) };
     }
 
-    /// A build with network is refused, named, where the worker cannot
-    /// give it a network of its own (a Linux worker without /dev/net/tun,
-    /// any macOS worker), before any agent is asked: not run in the
-    /// worker's network.
-    #[test]
-    fn a_build_with_network_is_refused_where_it_cannot_be_isolated() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (out_tx, _out_rx) = mpsc::channel(8);
-        let a = BuildAssignment {
-            env: [("outputHash".to_owned(), HASH.to_owned())].into(),
-            outputs: [("out".to_owned(), SRI.to_owned())].into(),
-            ..base_assignment()
+    /// Hands the negotiation to the thread's stand-in, if there is one,
+    /// and fails when the stand-in drops it.
+    pub(super) async fn stand_in() -> Result<(), &'static str> {
+        let Some(stand_in) = STAND_IN.with_borrow(Clone::clone) else {
+            return Ok(());
         };
-        let (ctx, build, _woken) = waiting_build(dir.path(), a, &out_tx)?;
-        // Cancelled, so that a build not refused does not wait for its
-        // agent, which is down: it fails as cancelled instead.
-        ctx.cancelled.lock().unwrap().insert("test-key".into());
-        let mut lease = ctx.agents.lease().expect("a free slot");
-        let refused = build.execute(&mut lease, &out_tx, Duration::from_secs(60));
-        assert_eq!(
-            refused.err().map(|e| chain(&e)).as_deref(),
-            Some("refusing a build with network: this worker cannot give it a network of its own")
-        );
-        Ok(())
+        let (held, dropped) = oneshot::channel();
+        let _ = stand_in.send(held);
+        let _ = dropped.await;
+        Err(STOOD_DOWN)
     }
 
-    pub(in crate::worker) fn base_assignment() -> BuildAssignment {
+    pub(in crate::worker) const STOOD_DOWN: &str = "the daemon's stand-in dropped the negotiation";
+
+    fn base_assignment() -> BuildAssignment {
         BuildAssignment {
             build_id: "0123456789abcdef0123456789abcdef".into(),
             dedupe_key: "test-key".into(),
@@ -560,6 +564,8 @@ pub(super) mod tests {
             .into(),
             tmp_dir_in_sandbox: "/build".into(),
             store_dir: "/nix/store".into(),
+            fixed_output: false,
+            inputs: vec![],
             ..Default::default()
         }
     }

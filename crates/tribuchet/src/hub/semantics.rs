@@ -1,4 +1,4 @@
-//! The hub's semantic core (SEMANTICS-7), pure: `step(hub, event) -> commands`.
+//! The hub's semantic core, pure: `step(hub, event) -> commands`.
 //!
 //! The farm refines local building: a client gets `Give o` only with the
 //! outcome of one run of its key (L1, L5), `Defer` only if its Nix can build
@@ -14,10 +14,10 @@ pub type Worker = u32;
 pub type Run = u32;
 pub type Sys = u32;
 
-/// U3 (open): answer `Built` once the hub holds the outputs (L2c), or at once.
+/// Open: answer `Built` once the hub holds the outputs (L2c), or at once.
 pub const COMMIT_THEN_STREAM: bool = true;
 
-/// A run's own outcome: the only source of `Give` (§1).
+/// A run's own outcome: the only source of `Give` (L1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Outcome {
     Built,
@@ -53,13 +53,13 @@ pub enum Event {
         client: Client,
     },
     /// `client`'s own Nix no longer builds `key`: a run of it reached the
-    /// client, whose Nix did not say it can (OQ1's fallback (a)).
+    /// client, whose Nix did not say it can.
     Bound {
         key: Key,
         client: Client,
     },
     /// A worker (re)connects and lists every run it holds and was not told
-    /// to drop, so the farm's own cancel is never taken for a loss (§7).
+    /// to drop, so the farm's own cancel is never taken for a loss.
     Register {
         worker: Worker,
         serves: BTreeSet<Sys>,
@@ -89,6 +89,10 @@ pub enum Event {
         key: Key,
         client: Client,
     },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the hub feeds it no refusal yet")
+    )]
     Refuse {
         key: Key,
     },
@@ -98,14 +102,18 @@ pub enum Event {
         key: Key,
     },
     /// Policy: stop waiting on `worker`'s runs, a cause unknown (D4, D5).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the hub feeds it no give-up yet")
+    )]
     Suspect {
         worker: Worker,
     },
-    /// Policy: the farm ends `run` itself, a known cause (§7).
+    /// Policy: the farm ends `run` itself, a known cause.
     Abort {
         run: Run,
     },
-    /// The operator retires `worker` (U4); suspecting it is the policy's.
+    /// The operator retires `worker`; suspecting it is the policy's.
     Decommission {
         worker: Worker,
     },
@@ -276,6 +284,68 @@ impl Hub {
         let on = self.runs.iter().filter(|(_, r)| r.worker == worker);
         on.map(|(run, _)| *run).collect()
     }
+
+    fn register(
+        &mut self,
+        worker: Worker,
+        serves: BTreeSet<Sys>,
+        held: Vec<(Run, Key, Phase)>,
+        out: &mut Vec<Command>,
+    ) {
+        self.workers.insert(worker, serves);
+        for run in self.runs_on(worker) {
+            let now = held.iter().find(|h| h.0 == run).map(|h| h.2);
+            self.ran(run, now, out);
+        }
+        for (run, key, phase) in held {
+            let r = RunOf { key, worker, phase };
+            self.runs.entry(run).or_insert(r);
+        }
+    }
+
+    fn place(&mut self, key: Key, worker: Worker, out: &mut Vec<Command>) {
+        let (Some(b), Some(serves)) = (self.builds.get_mut(&key), self.workers.get(&worker)) else {
+            return;
+        };
+        if b.live.is_none() && serves.contains(&b.sys) {
+            let run = self.next_run;
+            self.next_run += 1;
+            b.live = Some(run);
+            let phase = Phase::Assigned;
+            self.runs.insert(run, RunOf { key, worker, phase });
+            out.push(Command::Assign { worker, run, key });
+        }
+    }
+
+    fn adopt(&mut self, key: Key, run: Run, out: &mut Vec<Command>) {
+        let Some(r) = self.runs.get(&run).copied() else {
+            return;
+        };
+        let Some(b) = self.builds.get_mut(&key) else {
+            return;
+        };
+        if r.key == key && b.live.is_none() {
+            b.live = Some(run);
+            if let Phase::Finished(o) = r.phase {
+                self.finished(key, run, o, out);
+            }
+        }
+    }
+
+    fn defer(&mut self, key: Key, client: Client, out: &mut Vec<Command>) {
+        let b = self.builds.get(&key);
+        if b.and_then(|b| b.clients.get(&client)) == Some(&true) {
+            let clients = BTreeSet::from([client]);
+            let (answer, run) = (Answer::Defer, None);
+            out.push(Command::Answer {
+                key,
+                clients,
+                answer,
+                run,
+            });
+            self.leave(key, client);
+        }
+    }
 }
 
 /// The hub's one transition.
@@ -306,17 +376,7 @@ pub fn step(hub: &mut Hub, ev: Event) -> Vec<Command> {
             worker,
             serves,
             held,
-        } => {
-            hub.workers.insert(worker, serves);
-            for run in hub.runs_on(worker) {
-                let now = held.iter().find(|h| h.0 == run).map(|h| h.2);
-                hub.ran(run, now, &mut out);
-            }
-            for (run, key, phase) in held {
-                let r = RunOf { key, worker, phase };
-                hub.runs.entry(run).or_insert(r);
-            }
-        }
+        } => hub.register(worker, serves, held, &mut out),
         Event::Ran { run, now } => hub.ran(run, now, &mut out),
         Event::Fetched { run } => {
             let built = Phase::Finished(Outcome::Built);
@@ -327,50 +387,11 @@ pub fn step(hub: &mut Hub, ev: Event) -> Vec<Command> {
                 hub.drop_run(run, &mut out);
             }
         }
-        Event::Place { key, worker } => {
-            let (Some(b), Some(serves)) = (hub.builds.get_mut(&key), hub.workers.get(&worker))
-            else {
-                return out;
-            };
-            if b.live.is_none() && serves.contains(&b.sys) {
-                let run = hub.next_run;
-                hub.next_run += 1;
-                b.live = Some(run);
-                let phase = Phase::Assigned;
-                hub.runs.insert(run, RunOf { key, worker, phase });
-                out.push(Command::Assign { worker, run, key });
-            }
-        }
-        Event::Adopt { key, run } => {
-            let Some(r) = hub.runs.get(&run).copied() else {
-                return out;
-            };
-            let Some(b) = hub.builds.get_mut(&key) else {
-                return out;
-            };
-            if r.key == key && b.live.is_none() {
-                b.live = Some(run);
-                if let Phase::Finished(o) = r.phase {
-                    hub.finished(key, run, o, &mut out);
-                }
-            }
-        }
-        Event::Defer { key, client } => {
-            let b = hub.builds.get(&key);
-            if b.and_then(|b| b.clients.get(&client)) == Some(&true) {
-                let clients = BTreeSet::from([client]);
-                let (answer, run) = (Answer::Defer, None);
-                out.push(Command::Answer {
-                    key,
-                    clients,
-                    answer,
-                    run,
-                });
-                hub.leave(key, client);
-            }
-        }
+        Event::Place { key, worker } => hub.place(key, worker, &mut out),
+        Event::Adopt { key, run } => hub.adopt(key, run, &mut out),
+        Event::Defer { key, client } => hub.defer(key, client, &mut out),
         // Only to clients whose Nix cannot build the key: one that can is
-        // deferred first (§2, policy order).
+        // deferred first (policy order).
         Event::Refuse { key } => {
             if let Some(b) = hub.builds.get(&key)
                 && !hub.workers.values().any(|s| s.contains(&b.sys))
@@ -380,7 +401,7 @@ pub fn step(hub: &mut Hub, ev: Event) -> Vec<Command> {
             }
         }
         // A Refuse by another static fact, in the same policy order; the
-        // farm ends its live run itself, a known cause (§7).
+        // farm ends its live run itself, a known cause.
         Event::Cannot { key } => {
             if let Some(b) = hub.builds.get(&key)
                 && !b.clients.values().any(|&can_local| can_local)

@@ -2,14 +2,20 @@
 //! Control, and its Session for bulk, which the worker opens second and
 //! names by the session its Control registered.
 
+#[cfg(test)]
+mod tests;
+
 use std::collections::HashMap;
+#[cfg(test)]
+use std::mem;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::{Router, SILENCE_TIMEOUT};
+use super::{Router, WORKER_SILENCE_TIMEOUT};
+use crate::chunkio;
 use crate::errors::chain;
 use crate::proto::{HubMessage, Register, WorkerMessage, worker_message};
 
@@ -18,6 +24,27 @@ pub(super) type Half = (
     mpsc::Sender<Result<HubMessage, Status>>,
     mpsc::Receiver<WorkerMessage>,
 );
+
+/// The Session of a test written for one stream: the hub's bulk goes
+/// to `out_tx` with its control, and the worker's half stays open and
+/// beats, as a worker's does (integration's tests/slow_link.rs form).
+#[cfg(test)]
+pub(super) fn one_stream(out_tx: mpsc::Sender<Result<HubMessage, Status>>) -> Half {
+    let (to_hub, bulk_rx) = mpsc::channel(1);
+    let beat = to_hub.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(chunkio::HEARTBEAT);
+        loop {
+            every.tick().await;
+            let sent = beat.try_send(WorkerMessage::default());
+            if let Err(mpsc::error::TrySendError::Closed(_)) = sent {
+                break;
+            }
+        }
+    });
+    mem::forget(to_hub);
+    (out_tx, bulk_rx)
+}
 
 /// A Session's streams, handed to its Control.
 type Bulk = (
@@ -44,7 +71,7 @@ impl Pending {
         pending.lock().unwrap().insert(session.clone(), bulk_tx);
         let worker = register.worker_name.clone();
         async move {
-            let bulk = tokio::time::timeout(SILENCE_TIMEOUT, bulk).await;
+            let bulk = tokio::time::timeout(WORKER_SILENCE_TIMEOUT, bulk).await;
             pending.lock().unwrap().remove(&session);
             let Ok(Ok((bulk_tx, bulk))) = bulk else {
                 tracing::warn!(worker, "worker opened no Session for its Control");
@@ -85,8 +112,9 @@ impl Pending {
     }
 }
 
-/// Route the session's bulk. Either of its halves closing ends the
-/// session, as does its silence: the worker beats on it as on its Control.
+/// Route the session's bulk until either of its halves closes or it says
+/// nothing for WORKER_SILENCE_TIMEOUT: the worker beats on it as on its
+/// Control.
 pub(super) async fn route_bulk(
     mut in_rx: mpsc::Receiver<WorkerMessage>,
     router: Router,
@@ -94,15 +122,30 @@ pub(super) async fn route_bulk(
 ) {
     loop {
         let m = tokio::select! {
-            m = tokio::time::timeout(SILENCE_TIMEOUT, in_rx.recv()) => m.ok().flatten(),
+            m = tokio::time::timeout(WORKER_SILENCE_TIMEOUT, in_rx.recv()) => m.ok().flatten(),
             () = out.closed() => None,
         };
         let Some(m) = m else { break };
-        if let Some(m) = m.msg {
-            router.route(m).await;
+        if let Some(m) = m.msg
+            && !router.route(m).await
+        {
+            break;
         }
     }
     router.close_all();
+}
+
+/// An empty message on a stream of the worker's session every
+/// chunkio::HEARTBEAT, whose silence the worker takes to mean the hub may
+/// be gone, until the session lets go of the stream. None while the queue
+/// is full: the worker has those to read.
+pub(super) async fn beat(out_tx: mpsc::WeakSender<Result<HubMessage, Status>>) {
+    let mut tick = tokio::time::interval(chunkio::HEARTBEAT);
+    loop {
+        tick.tick().await;
+        let Some(tx) = out_tx.upgrade() else { break };
+        drop(tx.try_send(Ok(HubMessage::default())));
+    }
 }
 
 /// The messages of `inbound`, as they come; closed with it.

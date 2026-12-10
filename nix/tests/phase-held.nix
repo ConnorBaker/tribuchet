@@ -1,7 +1,8 @@
 # The held phase's additions to nix/test.nix's nodes
 # (crates/tribuchet/tests/e2e/held.rs): its builds (held.nix), each
-# /etc/tt/held-NAME.nix, and a hub grace that outlasts a worker restart
-# waiting AGENT_ANSWER on an agent.
+# /etc/tt/held-NAME.nix, a hub grace that outlasts a worker restart
+# waiting AGENT_ANSWER on an agent, and a worker build timeout, so a
+# build whose agent is silent has a deadline to be held until.
 { pkgs, lib, ... }:
 let
   # NAME = [ seconds files ]: a busy Finish, a stopped agent
@@ -34,5 +35,7 @@ in
     ) builds;
     services.tribuchet-hub.settings.worker-grace-secs = lib.mkForce 30;
   };
-  worker = { };
+  worker = {
+    services.tribuchet-worker.settings.build-timeout-secs = 600;
+  };
 }

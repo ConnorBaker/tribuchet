@@ -68,15 +68,15 @@ message StartRequest {
 }
 
 // Attached fd 0, where the build has a cgroup, is a write-only handle on
-// its cgroup.freeze: the worker freezes and thaws the build through it,
+// its cgroup.freeze: the worker may freeze and thaw the build through it,
 // and the agent thaws the build when this connection ends. So does
 // AdoptReply's.
 message StartReply {
   int32 pid = 1;
   // The agent-owned scratch dir the build runs in (its cwd).
   string scratch_dir = 2;
-  // The attached fds hold the listener of StartRequest.rpc_socket, after
-  // the freeze handle where there is one. The agent keeps no copy.
+  // Then the last attached fd is the listener of StartRequest.rpc_socket.
+  // The agent keeps no copy.
   bool rpc_listener = 3;
 }
 
@@ -97,8 +97,8 @@ message ExitNotice {
   uint64 cpu_usec = 3;
   uint64 peak_memory_bytes = 4;
   bool oom_killed = 5;
-  // Of wall_ms, the time the build cgroup spent frozen (cgroup.stat.local
-  // frozen_usec, Linux 6.18+); 0 without one.
+  // Of wall_ms, the milliseconds the build's cgroup was frozen
+  // (frozen_usec in cgroup.stat.local). 0 when unknown.
   uint64 frozen_ms = 6;
 }
 

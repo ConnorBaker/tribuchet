@@ -11,12 +11,15 @@
 # The Description and Upstream PR columns are written by hand; a topic's
 # are kept from its current row. A topic with no row yet gets its commit's
 # subject when it has one commit, and an empty description otherwise; each
-# such topic is named on stderr.
+# such topic is named on stderr. When the file names "Landing merge first
+# parent: `<sha>`", the merge whose first parent is <sha> is the landing
+# merge: not a topic, and checked by integration-status.sh.
 #
 # Exits 1 without writing when the base is not a commit on the
 # first-parent history; the table header is missing or repeated; a row
 # does not have seven cells or stands outside the table; there is no
-# merge; or a merge is an octopus or not "Merge topic '<name>'".
+# merge; or a merge is an octopus or, but for the landing merge, not
+# "Merge topic '<name>'".
 
 set -euo pipefail
 
@@ -39,6 +42,8 @@ fi
 base=$(sed -n 's/^Base `main` commit: `\([0-9a-f]\{40\}\)`$/\1/p' <<<"$text")
 [[ -n $base ]] || refuse "no base commit named"
 git rev-parse --verify --quiet "$base^{commit}" >/dev/null || refuse "base $base is not a commit"
+# shellcheck disable=SC2016 # the backticks are literal
+last=$(sed -n 's/^Landing merge first parent: `\([0-9a-f]\{40\}\)`$/\1/p' <<<"$text")
 
 # Split the file into the lines before the table (through its header and
 # rule), its rows, and the lines after it. The table is the one block that
@@ -106,6 +111,10 @@ while IFS=$'\t' read -r ids date subject; do
         refuse "base $base is not on the first-parent history of $rev"
     fi
     first=false
+    if [[ -n $parent2 && -n $last && $parent1 == "$last" ]]; then
+        [[ -z $rest ]] || refuse "the landing merge $commit is an octopus merge"
+        continue
+    fi
     if [[ -z $parent2 ]]; then
         if [[ $subject != "integration: describe the merged branches" ]]; then
             echo "note: integration-only commit ${commit:0:10} $subject" >&2

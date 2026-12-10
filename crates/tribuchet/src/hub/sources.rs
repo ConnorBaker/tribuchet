@@ -1,32 +1,27 @@
 //! What a build consumes by content: its derivation's content-addressed
 //! direct inputs, the input sources and the outputs of its input
-//! derivations that are content-addressed (sources but those
-//! `builtins.storePath` gives; fixed outputs, as fetches and
-//! `builtins.path` copies give). History keys a
-//! build's runs by them within its stem (placement/history.rs): blob-deps'
-//! per-file observations are all named `program-observation.json`, and
-//! which program file one reads, a fixed output of its bytes, sets its
-//! cost. Replayed on the hub's record of 2026-10-29..11-20, that key
-//! took the hour-weighted mean |ln| of their expected over running
-//! seconds from 5.09 to 0.64 (placement/history.rs).
+//! derivations that are content-addressed (sources, as `builtins.path`
+//! copies, but those `builtins.storePath` gives; fixed outputs, as
+//! fetches give). Builds of one name that read other files this way
+//! can run for very different times; the running time learned to
+//! follow a build (placement/follows.rs) takes its runs by them.
 //!
-//! A request's drv_path (build.json's drvPath, where Nix writes it) may
-//! be empty, as a Nix that writes none leaves it, and build.json's inputPaths
-//! are the inputs' closure, not the inputs; the hub's daemon knows both: the derivation
+//! build.json names no derivation and its inputPaths are the inputs'
+//! closure, not the inputs; the hub's daemon knows both: the derivation
 //! whose output the build writes (QueryValidDerivers), its references
 //! (its sources and input derivations), each input derivation's outputs
 //! (QueryDerivationOutputMap), and which of those it consumes, those in
 //! inputPaths, are content-addressed (their path info's `ca`). A lookup
-//! is 12 daemon operations for an observation, on one of the hub's
-//! pooled connections, as the build is submitted.
+//! is asked on one of the hub's pooled connections as the build is
+//! submitted.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use harmonia_store_path::{StoreDir, StorePath};
 use harmonia_store_remote::{ConnectionPool, DaemonStore as _, PooledConnectionGuard};
 use sha2::{Digest, Sha256};
 
-use super::naming::named_output;
 use super::relay::DAEMON_ANSWER as ANSWER;
 use crate::proto::BuildRequest;
 
@@ -45,7 +40,10 @@ pub(in crate::hub) trait Store {
 /// say (an output already valid is no derivation's in build.json: Nix
 /// gives the build a scratch path then).
 pub(in crate::hub) async fn sources(store: &mut impl Store, req: &BuildRequest) -> Option<String> {
-    let (_, out) = named_output(req)?;
+    let out = req
+        .outputs
+        .get("out")
+        .or_else(|| req.outputs.values().next())?;
     // Of several, the first the store names: an output path is one
     // derivation's but where two give it alike.
     let drv = store.derivers(out).await?.into_iter().next()?;
@@ -53,7 +51,9 @@ pub(in crate::hub) async fn sources(store: &mut impl Store, req: &BuildRequest) 
     let consumed: HashSet<&str> = req.input_paths.iter().map(String::as_str).collect();
     let mut found = Vec::new();
     for r in references {
-        if !r.ends_with(".drv") {
+        // A source named *.drv is asked as a derivation; the store
+        // does not say, so the build has no digest.
+        if Path::new(&r).extension().is_none_or(|e| e != "drv") {
             // A source, unless `builtins.storePath` made it one.
             if store.info(&r).await?.1 {
                 found.push(r);
@@ -111,7 +111,7 @@ impl Store for Daemon {
 /// `req`'s sources digest from the hub's daemon, as it is submitted:
 /// None where it has none, the daemon knows none, or no connection to
 /// it comes or it does not answer in ANSWER (those two said in the log).
-/// The digest only refines an expectation, so the build goes on without.
+/// The digest only refines what is learned, so the build goes on without.
 pub(in crate::hub) async fn of(pool: &ConnectionPool, req: &BuildRequest) -> Option<String> {
     let lookup = async {
         let conn = match pool.acquire().await {

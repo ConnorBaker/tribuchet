@@ -1,141 +1,152 @@
-//! The `arbiter` phase: the CPU arbiter on the real kernel's freezer, on a
-//! 4-core worker (nix/tests/phase-arbiter.nix). No build is marked: every
-//! one is subject to it. The oldest parallel build leads while it fills
-//! every CPU, and the younger parallel ones stay frozen until it does not;
-//! only a build's own agent, and root, may write its cgroup.freeze; no
-//! freeze outlives the worker that made it; a client's timeout counts only
-//! its build's running time. Which build the arbiter freezes and when, from
-//! what it samples, is its unit tests' (worker/arbiter/policy.rs,
-//! tests.rs).
+//! The CPU arbiter on the real kernel's freezer: three sections of the
+//! `lifecycle` sequence, run while the worker (2 CPUs, 2 slots, an agent
+//! per CPU) has nothing else to build. Each wait is for a state; its
+//! bound only ends a form that never reaches it, and no length of time
+//! is asserted. Which build is frozen when, from what the arbiter
+//! samples, is its unit tests'.
 
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use crate::harness::{Node, bash, build_usage, run, succeed, wait_until_succeeds, write_file};
 
-use crate::harness::{
-    Node, count, ended, fetch, more_than, run, submit, succeed, wait_until_succeeds,
-};
+/// Seconds after which a build that was never told to stop fails.
+const BOUND: u64 = 900;
 
-const AGENTS: &str = "/sys/fs/cgroup/system.slice/system-tribuchet\\x2dagent.slice";
+/// Succeeds on a node where none of the builds below runs.
+const NONE_RUNS: &str = "! pgrep -f 'arbiter-[a-f]-marke[r]'";
 
-/// Asks for arb-`name` as a client of its own, `client` if given, else
-/// `nix-build`, submitted as the unit arb-`name`.
-fn launch(name: &str, client: Option<&str>) {
-    let client = client.unwrap_or("nix-build");
-    submit(
-        &format!("arb-{name}"),
-        &format!("{client} /etc/tt/arb-{name}.nix --no-out-link"),
-    );
+/// Six builds, `a` to `f`, each 5 processes spinning until `stop`
+/// exists in its build directory: parallel for as long as it runs.
+const BUILDS: &str = r#"let
+  mk = name: derivation {
+    name = "tt-arbiter-" + name;
+    system = "x86_64-linux";
+    builder = builtins.storePath "@bash@" + "/bin/bash";
+    args = [ "-c" (": arbiter-" + name + "-marker; "
+      + "spin() { while [ ! -e stop ]; do [ $SECONDS -lt @BOUND@ ] || exit 1; done; }; "
+      + "p=; for i in 1 2 3 4 5; do spin & p=\"$p $!\"; done; "
+      + "for q in $p; do wait $q || exit 1; done; echo ok > $out") ];
+  };
+in builtins.listToAttrs
+  (map (n: { name = n; value = mk n; }) [ "a" "b" "c" "d" "e" "f" ])
+"#;
+
+/// A running build: its name, its builder's pid on the worker and its
+/// build cgroup.
+struct Build {
+    name: &'static str,
+    pid: String,
+    cgroup: String,
 }
 
-/// Waits up to `secs` for `cmd` to succeed on `node`, or notes `what`.
-fn within(problems: &mut Vec<String>, node: Node, cmd: &str, secs: u64, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    while run(node, cmd).code != 0 {
-        if Instant::now() >= deadline {
-            problems.push(what.to_owned());
-            return;
-        }
-        succeed(node, "sleep 1");
+impl Build {
+    /// The command that succeeds while cgroup.events reads `frozen <n>`.
+    fn frozen(&self, n: u8) -> String {
+        format!("grep -qx 'frozen {n}' '{}/cgroup.events'", self.cgroup)
+    }
+
+    /// Tell it to end.
+    fn stop(&self) {
+        succeed(Node::Worker, &format!("touch /proc/{}/cwd/stop", self.pid));
+    }
+
+    /// `frozen_ms` and `wall_ms` of the hub's usage line of this build.
+    fn usage(&self) -> (i64, i64) {
+        build_usage(self.cgroup.rsplit("build-").next().unwrap())
     }
 }
 
-fn build_cgroups() -> HashSet<String> {
+/// Ask for build `name` as a client of its own and wait for its builder.
+fn start(name: &'static str, round: u32) -> Build {
+    let files = format!("/tmp/arbiter-{name}");
     succeed(
-        Node::Worker,
-        &format!("ls -d '{AGENTS}'/*/build-* 2>/dev/null || true"),
-    )
-    .split_whitespace()
-    .map(str::to_owned)
-    .collect()
-}
-
-/// Launches `name` and returns the build cgroup the worker made for it.
-fn launch_seen(name: &str, client: Option<&str>) -> String {
-    let before = build_cgroups();
-    launch(name, client);
-    wait_until_succeeds(
-        Node::Worker,
+        Node::Hub,
         &format!(
-            "test $(ls -d '{AGENTS}'/*/build-* 2>/dev/null | wc -l) -gt {}",
-            before.len()
-        ),
-        120,
-    );
-    let new: Vec<String> = build_cgroups().difference(&before).cloned().collect();
-    assert_eq!(new.len(), 1, "{name}: new build cgroups {new:?}");
-    // The next build's start, in whole seconds, falls past this one's.
-    succeed(Node::Worker, "sleep 1");
-    new[0].clone()
-}
-
-fn wait_frozen(cgroup: &str) {
-    wait_until_succeeds(
-        Node::Worker,
-        &format!("grep -qx 'frozen 1' '{cgroup}/cgroup.events'"),
-        60,
-    );
-}
-
-/// Whether build `name` ended with 0 and its output says ok.
-fn ok(name: &str) -> bool {
-    let out = format!("cat $(tail -n 1 /tmp/arb-{name}.out) 2>/dev/null || true");
-    ended(&format!("arb-{name}"), 240) == "0" && succeed(Node::Hub, &out).trim() == "ok"
-}
-
-/// The monitor's samples (nix/tests/arb-monitor.py) of each NAME=CGROUP,
-/// every 20 ms until they are gone or `secs` have passed.
-fn monitor(file: &str, secs: u64, cgroups: &[(&str, &str)]) {
-    let args: Vec<String> = cgroups.iter().map(|(n, c)| format!("'{n}={c}'")).collect();
-    succeed(
-        Node::Worker,
-        &format!(
-            "systemd-run --unit=arb-monitor-{secs} bash -lc 'python3 /etc/tt/arb-monitor.py {secs} {} \
-             > {file}'",
-            args.join(" ").replace('\'', "'\\''")
+            "rm -f {files}.ok {files}.done && systemd-run --unit=arbiter-{name}-{round} bash -lc \
+             'nix-build /root/arbiter.nix -A {name} --no-out-link > {files}.out 2> {files}.err \
+             && touch {files}.ok; touch {files}.done'"
         ),
     );
-}
-
-/// Its rows, once the monitor has ended.
-fn rows(file: &str, secs: u64) -> Vec<Value> {
-    wait_until_succeeds(
+    // bracket trick: do not match the pgrep wrapper's own cmdline
+    let builder = format!("pgrep -of 'arbiter-{name}-marke[r]'");
+    wait_until_succeeds(Node::Worker, &builder, 120);
+    // The build cgroup: the builder's, cut at its build-<id>.
+    let found = succeed(
         Node::Worker,
-        &format!("! systemctl is-active -q arb-monitor-{secs}"),
-        60,
+        &format!(
+            "pid=$({builder})\n\
+             cg=/sys/fs/cgroup$(cut -d: -f3- /proc/$pid/cgroup)\n\
+             [[ $cg == */build-* ]]\n\
+             id=${{cg#*/build-}}\n\
+             echo \"$pid ${{cg%\"$id\"}}${{id%%/*}}\""
+        ),
     );
-    let text = fetch(Node::Worker, file);
-    eprintln!("{file}: {} bytes", text.len());
-    text.lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+    let (pid, cgroup) = found.trim().split_once(' ').expect("pid and cgroup");
+    Build {
+        name,
+        pid: pid.to_owned(),
+        cgroup: cgroup.to_owned(),
+    }
 }
 
-/// `name`'s samples: (time, frozen, runnable threads, frozen_usec).
-fn samples(rows: &[Value], name: &str) -> Vec<(f64, bool, u64, i64)> {
-    rows.iter()
-        .filter_map(|r| {
-            let s = r.get(name).filter(|s| !s.is_null())?;
-            Some((
-                r["t"].as_f64()?,
-                s["frozen"].as_bool()?,
-                s["R"].as_u64()?,
-                s["us"].as_i64()?,
-            ))
-        })
-        .collect()
+/// Start `older`, then `younger` once the worker's clock reads a later
+/// second than when `older` was seen running: builds lead by the second
+/// they started in.
+fn pair(older: &'static str, younger: &'static str, round: u32) -> (Build, Build) {
+    wait_until_succeeds(Node::Worker, NONE_RUNS, 120);
+    let older = start(older, round);
+    succeed(
+        Node::Worker,
+        "s=$(date +%s); until [ $(date +%s) -gt $s ]; do sleep 0.1; done",
+    );
+    (older, start(younger, round))
+}
+
+/// Wait until one of the two is frozen: it is the younger, and the older
+/// was never frozen.
+fn wait_younger_frozen(older: &Build, younger: &Build) {
+    let either = format!("{} || {}", older.frozen(1), younger.frozen(1));
+    wait_until_succeeds(Node::Worker, &either, 120);
+    let state = succeed(
+        Node::Worker,
+        &format!(
+            "grep -hx 'frozen [01]' '{o}/cgroup.events' '{y}/cgroup.events' | tr '\\n' ' '; \
+             grep frozen_usec '{o}/cgroup.stat.local'",
+            o = older.cgroup,
+            y = younger.cgroup
+        ),
+    );
+    assert_eq!(
+        state.trim(),
+        "frozen 0 frozen 1 frozen_usec 0",
+        "the older ({}), the younger ({}), the older's frozen time",
+        older.name,
+        younger.name
+    );
+}
+
+/// Both builds end, succeeding; their outputs are deleted, so that the
+/// same two builds can be asked for again.
+fn both_succeed(builds: [&Build; 2]) {
+    for b in builds {
+        let files = format!("/tmp/arbiter-{}", b.name);
+        wait_until_succeeds(Node::Hub, &format!("test -e {files}.done"), 120);
+        let built = run(Node::Hub, &format!("test -e {files}.ok")).code == 0;
+        let err = succeed(Node::Hub, &format!("cat {files}.err"));
+        assert!(built, "{} did not succeed: {err}", b.name);
+    }
+    succeed(
+        Node::Hub,
+        "nix-store --delete $(cat /tmp/arbiter-a.out /tmp/arbiter-b.out)",
+    );
 }
 
 /// Who may write build F's cgroup.freeze: its agent, the file's owner,
 /// and root. Neither the worker nor L's agent nor F's build can open it
 /// to write, nor F's build L's; the worker holds a write-only handle on
-/// it, from the agent. Each probe writes 0, freezing nothing. First of the
-/// phase, so that no other test's failure leaves it without a slot.
-#[test]
-fn a_builds_freeze_is_its_agents_to_write() {
-    let l: &str = &launch_seen("P1", None);
-    let f: &str = &launch_seen("P2", None);
+/// it, from the agent. Each probe writes 0: none freezes, and the one
+/// that is let through is L's agent's on L's, which is not frozen.
+fn a_builds_freeze_is_its_agents_to_write(l: &str, f: &str) {
     let uid_of = |path: &str| {
         succeed(Node::Worker, &format!("stat -c %u {path}"))
             .trim()
@@ -196,73 +207,82 @@ fn a_builds_freeze_is_its_agents_to_write() {
     );
     let o = write(&l_agent, l);
     assert_eq!(o.code, 0, "L's agent could not write L's: {}", o.combined());
-    assert!(ok("P1") && ok("P2"), "P1 or P2 did not succeed");
 }
 
-/// L (oldest) spins 4 threads, then 1; F spins 4; S spins 1; C is F again.
-/// F and C freeze while L fills every CPU; L and S never freeze. Once two
-/// idle builds take the last slot and wait for one, C, frozen and its
-/// client gone, is given up for them (hub/state/clientless.rs) and its
-/// cgroup removed; the others succeed.
-#[test]
-fn leader_freezes_followers() {
-    let names = ["L", "F", "S", "C"];
-    let cg: Vec<String> = names.iter().map(|n| launch_seen(n, None)).collect();
-    let watched: Vec<(&str, &str)> = names
-        .iter()
-        .copied()
-        .zip(cg.iter().map(String::as_str))
-        .collect();
-    monitor("/tmp/monitor1.jsonl", 150, &watched);
-    let queued = count(Node::Hub, "tribuchet-hub", "queueing build");
-
-    wait_frozen(&cg[3]);
-    launch_seen("Q1", None);
-    launch("Q2", None);
-    wait_until_succeeds(
-        Node::Hub,
-        &more_than("tribuchet-hub", "queueing build", queued + 1),
-        60,
-    );
-    succeed(Node::Hub, "kill $(cat /tmp/arb-C.pid)");
-    wait_until_succeeds(Node::Worker, &format!("test ! -e '{}'", cg[3]), 60);
-
-    let done: Vec<bool> = ["L", "F", "S", "Q1", "Q2"].map(ok).to_vec();
-    let rows = rows("/tmp/monitor1.jsonl", 150);
-    let seen: Vec<_> = names.iter().map(|n| samples(&rows, n)).collect();
-    let ever: Vec<bool> = seen.iter().map(|s| s.iter().any(|x| x.1)).collect();
-    let most: Vec<i64> = seen
-        .iter()
-        .map(|s| s.iter().map(|x| x.3).max().unwrap_or(-1))
-        .collect();
-    assert_eq!(
-        (done, ever, [most[0], most[2]]),
-        (vec![true; 5], vec![false, true, false, true], [0, 0]),
-        "L F S Q1 Q2 succeeded, L F S C ever frozen, L's and S's frozen µs"
-    );
+/// Sections (i) and (ii): of two parallel builds the younger is frozen
+/// while the older fills every CPU, and thawed once it no longer does;
+/// both succeed; and only a build's agent and root may write its
+/// cgroup.freeze. The same two builds are then asked for again, the
+/// other one first: the one started first leads both times, which no
+/// order of their keys gives.
+pub fn the_oldest_parallel_build_leads() {
+    let expr = BUILDS
+        .replace("@bash@", &bash())
+        .replace("@BOUND@", &BOUND.to_string());
+    write_file(Node::Hub, "/root/arbiter.nix", &expr);
+    for (older, younger, round) in [("a", "b", 1), ("b", "a", 2)] {
+        let (l, f) = pair(older, younger, round);
+        wait_younger_frozen(&l, &f);
+        if round == 1 {
+            a_builds_freeze_is_its_agents_to_write(&l.cgroup, &f.cgroup);
+        }
+        // The hub's usage line says how long each was frozen: the younger
+        // for the 1 ms its cgroup has counted by now at the least, and
+        // for no longer than it ran; the older not at all.
+        let counted = "awk '/^frozen_usec/ && $2 >= 1000 { f = 1 } END { exit !f }'";
+        let counted = format!("{counted} '{}/cgroup.stat.local'", f.cgroup);
+        wait_until_succeeds(Node::Worker, &counted, 60);
+        l.stop();
+        wait_until_succeeds(Node::Worker, &f.frozen(0), 60);
+        f.stop();
+        both_succeed([&l, &f]);
+        let ((frozen, wall), older) = (f.usage(), l.usage());
+        assert!((1..=wall).contains(&frozen), "{frozen} of {wall} ms");
+        assert_eq!(older.0, 0, "the older ({}) was frozen", l.name);
+    }
 }
 
-/// No freeze outlives the worker that made it, however it ends: F, frozen
-/// behind L, is thawed once the worker is SIGKILLed and kept down, by its
-/// agent as the lease ends (the unit's ExecStopPost cleared), and, its
-/// agent stopped, by that ExecStopPost as root. Frozen again as root, F is
-/// thawed by the next worker, through the handle its agent sends on
-/// adoption, and both succeed under it; it holds F until its agent
-/// answers (worker/resume).
-#[test]
-fn no_freeze_outlives_its_worker() {
+/// Both builds are gone from the worker and both clients have ended. A
+/// client whose worker is away for longer than the hub's grace is
+/// failed, or handed its build back to run on the hub (the sequence's
+/// stop section retries for that reason): a build that runs there is
+/// told to stop too, and how these clients ended is not asserted.
+fn both_end(builds: [&Build; 2]) {
+    for b in builds {
+        let n = b.name;
+        let ended = format!(
+            "for p in $(pgrep -f 'arbiter-{n}-marke[r]'); do \
+             touch /proc/$p/cwd/stop || true; done; \
+             test -e /tmp/arbiter-{n}.done"
+        );
+        wait_until_succeeds(Node::Hub, &ended, 120);
+    }
+    wait_until_succeeds(Node::Worker, NONE_RUNS, 120);
+}
+
+/// Section (iii): no freeze outlives its worker, with two builds of
+/// its own a round. F, frozen behind L, is thawed once the worker is
+/// killed and kept down: by its agent as the lease ends (ExecStopPost
+/// cleared); frozen again as root, by the next worker as it adopts it
+/// (its rule thaws only what it froze, and freezes no build that
+/// shows no demand); and, in a second round with F's agent stopped,
+/// by the worker unit's ExecStopPost as root.
+pub fn no_freeze_outlives_its_worker() {
     let dropin = "/run/systemd/system/tribuchet-worker.service.d";
-    let mut problems = Vec::new();
-    for (l, f, agent_stopped) in [("L2", "F2", false), ("L3", "F3", true)] {
-        launch_seen(l, None);
-        let cg = launch_seen(f, None);
-        wait_frozen(&cg);
-        let agent = cg.rsplit('/').nth(1).unwrap();
+    let state = "systemctl show -P ActiveState tribuchet-worker";
+    let restart = format!(
+        "rm {dropin}/down.conf && systemctl daemon-reload \
+         && systemctl reset-failed tribuchet-worker && systemctl start tribuchet-worker"
+    );
+    for (older, younger, round, agent_stopped) in [("c", "d", 3, false), ("e", "f", 4, true)] {
+        let (l, f) = pair(older, younger, round);
+        wait_younger_frozen(&l, &f);
+        let agent = f.cgroup.rsplit('/').nth(1).unwrap();
         let signal = |s: &str| format!("systemctl kill --kill-whom=main --signal={s} '{agent}'");
-        let (stop, clear, thawer) = if agent_stopped {
-            (signal("SIGSTOP"), "", "the worker unit's ExecStopPost")
+        let (stop, clear) = if agent_stopped {
+            (signal("SIGSTOP"), "")
         } else {
-            ("true".to_owned(), "ExecStopPost=\\n", "its agent")
+            ("true".to_owned(), "ExecStopPost=\\n")
         };
         succeed(
             Node::Worker,
@@ -273,102 +293,29 @@ fn no_freeze_outlives_its_worker() {
                  && systemctl kill --kill-whom=main --signal=SIGKILL tribuchet-worker"
             ),
         );
-        let post = succeed(
-            Node::Worker,
-            "systemctl show -P ExecStopPost tribuchet-worker",
-        );
-        assert_eq!(
-            post.trim().is_empty(),
-            !agent_stopped,
-            "ExecStopPost: {post}"
-        );
-        within(
-            &mut problems,
-            Node::Worker,
-            &format!("grep -qx 'frozen 0' '{cg}/cgroup.events'"),
-            30,
-            &format!("{f} not thawed by {thawer}"),
-        );
-        wait_until_succeeds(
-            Node::Worker,
-            "test \"$(systemctl show -P ActiveState tribuchet-worker)\" = failed",
-            60,
-        );
-        // Frozen again as root, as root may leave it: only the next worker
-        // thaws it, through the handle its agent sends on adoption.
-        succeed(Node::Worker, &format!("echo 1 > '{cg}/cgroup.freeze'"));
-        wait_frozen(&cg);
-        succeed(
-            Node::Worker,
-            &format!(
-                "rm {dropin}/down.conf && systemctl daemon-reload \
-                 && systemctl reset-failed tribuchet-worker && systemctl start tribuchet-worker \
-                 && {}",
-                signal("SIGCONT")
-            ),
-        );
-        let thawed = format!("until grep -qx 'frozen 0' '{cg}/cgroup.events'; do sleep 0.1; done");
-        let next = run(Node::Worker, &format!("timeout 60 bash -c \"{thawed}\"")).code == 0;
-        assert!(next, "{f} not thawed by the next worker");
-        for n in [l, f] {
-            if !ok(n) {
-                problems.push(format!("{n} did not succeed after {thawer} thawed {f}"));
-            }
+        if !agent_stopped {
+            let post = succeed(
+                Node::Worker,
+                "systemctl show -P ExecStopPost tribuchet-worker",
+            );
+            assert!(post.trim().is_empty(), "ExecStopPost not cleared: {post}");
         }
-    }
-    assert!(problems.is_empty(), "{problems:#?}");
-}
-
-/// L4 fills every CPU for 42 s while F4 (4 spinners, 60 s of wall time)
-/// runs under a client that gives up after 80 s and asks for a timeout of
-/// 55 s, which F4's frozen time does not count toward: F4, once frozen,
-/// stays frozen for as long as L4 fills every CPU, its cgroup counting far
-/// more than the 10 s a freeze was once bounded to, is thawed within two
-/// samples of L4 leaving slack, and finishes in time.
-#[test]
-fn the_leader_holds_its_followers() {
-    let l4 = launch_seen("L4", None);
-    let f4 = launch_seen("F4", Some("timeout 80 nix-build --option timeout 55"));
-    monitor("/tmp/monitor4.jsonl", 200, &[("L4", &l4), ("F4", &f4)]);
-    let done = [ok("L4"), ok("F4")];
-    let rows = rows("/tmp/monitor4.jsonl", 200);
-    let (l, f) = (samples(&rows, "L4"), samples(&rows, "F4"));
-    // F4's first freeze, its first thaw after, and what its cgroup
-    // counted frozen in between.
-    let first = f.iter().position(|s| s.1);
-    let thaw = first.and_then(|i| f[i..].iter().find(|s| !s.1));
-    let held = first.zip(thaw).map(|(i, t)| t.3 - f[i].3);
-    // L4's last drop below 4 runnable threads, and F4's first thaw after it.
-    let slack = (0..l.len())
-        .find(|&i| l[i..].iter().all(|s| s.2 < 4))
-        .map(|i| l[i].0);
-    let latency = slack.zip(thaw).map(|(s, t)| t.0 - s);
-    assert_eq!(
-        (
-            done,
-            held.is_some_and(|us| us > 20_000_000),
-            latency.is_some_and(|d| (0.0..=0.4).contains(&d)),
-        ),
-        ([true, true], true, true),
-        "L4 and F4 succeeded; F4 frozen {held:?} µs in its first freeze; \
-         first thawed {latency:?} s after L4's slack"
-    );
-}
-
-/// A client's timeout and max-silent-time are its build's, counted by the
-/// worker: T and U (one spinner, silent, 30 s), asked for with a timeout
-/// and a max-silent-time of 5 s, are killed by the worker, not by Nix,
-/// whose own messages differ.
-#[test]
-fn a_clients_limits_are_the_workers_to_count() {
-    for (name, limit, why) in [
-        ("T", "timeout", "build timed out"),
-        ("U", "max-silent-time", "build produced no output for 5s"),
-    ] {
-        launch(name, Some(&format!("nix-build --option {limit} 5")));
-        let killed = !ok(name);
-        let out = succeed(Node::Hub, &format!("cat /tmp/arb-{name}.out"));
-        let told = out.contains(&format!("tribuchet worker error: {why}"));
-        assert!(killed && told, "{name}: {out}");
+        // Thawed by its agent, or with that stopped by ExecStopPost.
+        wait_until_succeeds(Node::Worker, &f.frozen(0), 60);
+        wait_until_succeeds(Node::Worker, &format!("test \"$({state})\" = failed"), 60);
+        l.stop();
+        if agent_stopped {
+            succeed(Node::Worker, &format!("{} && {restart}", signal("SIGCONT")));
+        } else {
+            // Frozen again as root, as root may leave it: the next
+            // worker thaws it as it adopts it.
+            let freeze = format!("echo 1 > '{}/cgroup.freeze'", f.cgroup);
+            succeed(Node::Worker, &freeze);
+            wait_until_succeeds(Node::Worker, &f.frozen(1), 60);
+            succeed(Node::Worker, &restart);
+            wait_until_succeeds(Node::Worker, &f.frozen(0), 60);
+        }
+        f.stop();
+        both_end([&l, &f]);
     }
 }

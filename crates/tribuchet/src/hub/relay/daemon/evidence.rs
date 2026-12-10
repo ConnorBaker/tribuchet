@@ -33,7 +33,11 @@ use tokio::time::timeout;
 
 /// Its unit, whose journal has the daemon's errors.
 const DAEMON_UNIT: &str = "nix-daemon.service";
-/// How long reading the journal may take.
+/// How long reading the journal may take: journalctl reads a few seconds
+/// of one unit, well under a second on an idle host; 10 s leaves room for
+/// a loaded one and keeps an attempt's three reads within ANSWER. Not
+/// measured: the value of the fork this follows. Past it the read counts
+/// as unread, and the build waits.
 const JOURNAL_READ: Duration = Duration::from_secs(10);
 /// How often the journal is read for what it should have, LOGGED apart:
 /// Nix's daemon closes a connection before it logs why (the AutoCloseFD
@@ -154,23 +158,15 @@ impl Evidence {
                 let since = UNIX_EPOCH + Duration::from_secs(since);
                 let lines = lines.lock().unwrap();
                 let read = lines.iter().filter(|(at, _)| *at >= since);
-                Some(read.map(|(_, l)| format!("{l}\n")).collect())
+                Some(read.fold(String::new(), |mut text, (_, l)| {
+                    text.push_str(l);
+                    text.push('\n');
+                    text
+                }))
             }
             #[cfg(test)]
             Self::Unread => None,
         }
-    }
-
-    /// Evidence read from a journal of `journal`'s text, if any, which
-    /// every read finds, whenever it begins.
-    #[cfg(test)]
-    pub(in crate::hub) fn for_test(journal: Option<&str>) -> Self {
-        journal.map_or(Self::Unread, |j| {
-            let lines = j
-                .lines()
-                .map(|l| (SystemTime::now() + Duration::from_hours(24), l.to_owned()));
-            Self::Text(Arc::new(Mutex::new(lines.collect())))
-        })
     }
 }
 

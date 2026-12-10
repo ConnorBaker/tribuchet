@@ -1,19 +1,12 @@
-//! The laws of SEMANTICS-7 after every step of random histories. The world
+//! The laws of the semantic core after every step of random histories. The world
 //! holds the truth (each run's key and outcome, the workers the farm knows);
 //! the hub sees only events, and policy choices are random (L4).
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-
-use proptest::arbitrary::any;
-use proptest::collection::vec;
-use proptest::strategy::{Just, Strategy};
-use proptest::test_runner::{Config, TestRunner};
-use proptest::{prop_assert, prop_oneof};
 
 use super::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum Act {
     Submit(Key, Client, bool),
     Leave(Key, Client),
@@ -85,6 +78,11 @@ struct World {
     verdict: Option<Key>,
     /// The outcome the hub first knew each run finished with.
     finals: BTreeMap<Run, Outcome>,
+}
+
+/// Worker `w`'s number in the core.
+fn wid(w: usize) -> Worker {
+    Worker::try_from(w).expect("three workers")
 }
 
 fn serves(w: usize) -> BTreeSet<Sys> {
@@ -183,7 +181,7 @@ impl World {
             let refuse = answer == Answer::Refuse;
             assert!(
                 !refuse || can_local == Some(false),
-                "§2: Refuse only to ¬canLocal"
+                "Refuse only to ¬canLocal"
             );
         }
         match answer {
@@ -239,7 +237,7 @@ impl World {
             .filter_map(|(k, b)| Some((*k, b.live?)));
         let on = |(k, run)| Some((k, run, self.hub.runs.get(&run)?));
         let ends = |(k, run, r): (Key, Run, &RunOf)| {
-            (r.worker == w as Worker && !kept(run, r.phase)).then_some(k)
+            (r.worker == wid(w) && !kept(run, r.phase)).then_some(k)
         };
         live.filter_map(on).filter_map(ends).collect()
     }
@@ -270,6 +268,23 @@ impl World {
 
     fn act(&mut self, a: Act) {
         match a {
+            Act::Submit(..) | Act::Leave(..) | Act::Bound(..) => self.client_act(a),
+            Act::Unread(key, ok) => self.unread(key, ok),
+            Act::Connect(_)
+            | Act::Down(_)
+            | Act::Crash(_)
+            | Act::Deliver(_)
+            | Act::Start(..)
+            | Act::Finish(..)
+            | Act::Reap(..) => self.worker_act(a),
+            _ => self.hub_act(a),
+        }
+        self.check();
+    }
+
+    /// A client's acts.
+    fn client_act(&mut self, a: Act) {
+        match a {
             Act::Submit(key, client, can_local) => {
                 let o = self.open.entry((key, client)).or_insert((can_local, 0));
                 let can_local = o.0;
@@ -295,29 +310,40 @@ impl World {
                 }
                 self.send(Event::Bound { key, client });
             }
-            Act::Unread(key, ok) => {
-                let run = |w: &mut World| {
-                    w.act(Act::Submit(key, 3, false));
-                    w.act(Act::Place(key, 2));
-                    for _ in 0..8 {
-                        w.act(Act::Deliver(2));
-                        w.act(Act::Start(2, 0));
-                    }
-                };
-                if !self.wk[2].up {
-                    self.act(Act::Connect(2));
-                }
-                run(self);
-                self.act(Act::Crash(2));
-                self.act(Act::Connect(2));
-                run(self);
-                let open: Vec<(Key, Client)> = self.open.keys().copied().collect();
-                for (k, c) in open.into_iter().filter(|o| o.0 == key) {
-                    self.act(Act::Leave(k, c));
-                }
-                (0..8).for_each(|_| self.act(Act::Finish(2, 0, ok)));
-                self.act(Act::Fetched(2));
+            _ => unreachable!("not a client's act"),
+        }
+    }
+
+    /// L10's corner (Act::Unread).
+    fn unread(&mut self, key: Key, ok: bool) {
+        let run = |w: &mut World| {
+            w.act(Act::Submit(key, 3, false));
+            w.act(Act::Place(key, 2));
+            for _ in 0..8 {
+                w.act(Act::Deliver(2));
+                w.act(Act::Start(2, 0));
             }
+        };
+        if !self.wk[2].up {
+            self.act(Act::Connect(2));
+        }
+        run(self);
+        self.act(Act::Crash(2));
+        self.act(Act::Connect(2));
+        run(self);
+        let open: Vec<(Key, Client)> = self.open.keys().copied().collect();
+        for (k, c) in open.into_iter().filter(|o| o.0 == key) {
+            self.act(Act::Leave(k, c));
+        }
+        for _ in 0..8 {
+            self.act(Act::Finish(2, 0, ok));
+        }
+        self.act(Act::Fetched(2));
+    }
+
+    /// A worker's own acts on the runs it holds.
+    fn worker_act(&mut self, a: Act) {
+        match a {
             Act::Connect(w) => {
                 let wk = &mut self.wk[w];
                 (wk.up, wk.inbox) = (true, Vec::new());
@@ -326,7 +352,7 @@ impl World {
                 let listed = |r, p| p != Phase::Started || held.iter().any(|h| h.0 == r);
                 let ending = self.ending(w, listed);
                 self.known.insert(w, serves(w));
-                let (worker, serves) = (w as Worker, serves(w));
+                let (worker, serves) = (wid(w), serves(w));
                 self.send(Event::Register {
                     worker,
                     serves,
@@ -389,6 +415,13 @@ impl World {
                     }
                 }
             }
+            _ => unreachable!("not a worker's act"),
+        }
+    }
+
+    /// The hub's and the policy's acts, and messages that arrive again.
+    fn hub_act(&mut self, a: Act) {
+        match a {
             Act::Replay(i) => {
                 if let Some(&(run, now)) = self.said.get(i % self.said.len().max(1)) {
                     self.send(Event::Ran { run, now });
@@ -436,7 +469,7 @@ impl World {
                 }
             }
             Act::Place(key, w) => {
-                let worker = w as Worker;
+                let worker = wid(w);
                 self.send(Event::Place { key, worker });
             }
             Act::Adopt(i, key) => {
@@ -463,25 +496,32 @@ impl World {
                 let kept = live.is_some_and(|r| self.hub.runs.contains_key(&r));
                 assert!(!(ended && kept), "L12: the verdict cancels its run");
             }
-            Act::Suspect(w) => {
-                for (run, (key, _, o)) in self.ran.iter().filter(|t| t.1.1 == w) {
-                    if o.is_none() || !self.told.contains(run) {
-                        self.evidence.insert(*key);
-                    }
-                }
-                let worker = w as Worker;
-                let ending = self.ending(w, |_, p| matches!(p, Phase::Finished(_)));
-                self.send(Event::Suspect { worker });
-                self.isolates(&ending);
-                let kept = self.hub.runs.values().any(|r| r.worker == worker);
-                assert!(!kept, "a suspected worker's runs are kept");
-            }
+            Act::Suspect(w) => self.suspect(w),
             Act::Decommission(w) => {
                 self.known.remove(&w);
-                let worker = w as Worker;
+                let worker = wid(w);
                 self.send(Event::Decommission { worker });
             }
+            _ => unreachable!("not the hub's act"),
         }
+    }
+
+    fn suspect(&mut self, w: usize) {
+        for (run, (key, _, o)) in self.ran.iter().filter(|t| t.1.1 == w) {
+            if o.is_none() || !self.told.contains(run) {
+                self.evidence.insert(*key);
+            }
+        }
+        let worker = wid(w);
+        let ending = self.ending(w, |_, p| matches!(p, Phase::Finished(_)));
+        self.send(Event::Suspect { worker });
+        self.isolates(&ending);
+        let kept = self.hub.runs.values().any(|r| r.worker == worker);
+        assert!(!kept, "a suspected worker's runs are kept");
+    }
+
+    /// The laws checked after every act.
+    fn check(&mut self) {
         for (k, b) in &self.hub.builds {
             let wanted = !b.clients.is_empty() || b.live.is_some();
             assert!(wanted, "C27: a build no client or run wants ends");
@@ -525,7 +565,9 @@ impl World {
                     self.send(Event::Adopt { key, run });
                 }
                 let up: Vec<usize> = (0..3).filter(|w| self.wk[*w].up).collect();
-                up.into_iter().for_each(|w| self.act(Act::Place(key, w)));
+                for w in up {
+                    self.act(Act::Place(key, w));
+                }
             }
             for w in 0..3 {
                 for _ in 0..8 {
@@ -541,41 +583,13 @@ impl World {
     fn run(acts: &[Act]) -> World {
         let mut world = World::default();
         (0..3).for_each(|w| world.act(Act::Connect(w)));
-        acts.iter().for_each(|a| world.act(a.clone()));
+        for a in acts {
+            world.act(*a);
+        }
         world.drain();
         world
     }
 }
 
-mod acts;
 mod lost_mark;
-
-use acts::act;
-
-/// Every law after every step of any history under any policy; progress (a
-/// fair end answers every client still waiting); and the histories reach
-/// every answer, an isolation and a lost key's unread outcome, so no law holds
-/// vacuously.
-#[test]
-fn every_history_refines_local_building() {
-    let seen = RefCell::new([0; 7]);
-    let mut runner = TestRunner::new(Config::with_cases(4000));
-    let result = runner.run(&vec(act(), 0..80), |acts| {
-        let world = World::run(&acts);
-        let mut seen = seen.borrow_mut();
-        (0..7).for_each(|i| seen[i] += usize::from(world.answers[i] > 0));
-        prop_assert!(
-            world.open.is_empty(),
-            "progress: unanswered {:?}",
-            world.open
-        );
-        Ok(())
-    });
-    result.unwrap();
-    let seen = seen.into_inner();
-    eprintln!(
-        "histories with Give Failed, Give Built, Defer, Refuse, isolation, unread lift, \
-         verdict: {seen:?}"
-    );
-    assert!(seen.iter().all(|n| *n > 40), "a case no history reaches");
-}
+mod property;

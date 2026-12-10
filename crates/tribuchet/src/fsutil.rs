@@ -99,7 +99,7 @@ pub fn remove_path_all(path: &Path) {
 }
 
 /// The number after `key`, a line's first word, in a file of "key value"
-/// lines: cgroup stat files, /proc/meminfo, /proc/<pid>/status.
+/// lines: cgroup stat files, /proc/meminfo.
 pub fn stat_field(text: &str, key: &str) -> Option<u64> {
     text.lines().find_map(|l| {
         let mut words = l.split_whitespace();
@@ -110,32 +110,6 @@ pub fn stat_field(text: &str, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_stat_field_is_the_number_after_its_whole_key() {
-        let text = "file_mapped 9\nfile 7\nMemAvailable:    2048 kB\nUid:\t1000\t1001\nbad x\n";
-        assert_eq!(stat_field(text, "file"), Some(7));
-        assert_eq!(stat_field(text, "MemAvailable:"), Some(2048));
-        assert_eq!(stat_field(text, "Uid:"), Some(1000));
-        for key in ["fil", "MemAvailable", "bad", "absent"] {
-            assert_eq!(stat_field(text, key), None, "{key}");
-        }
-    }
-
-    /// Writes to two files of one stem, as nix.conf and the farm could be,
-    /// never share a temporary file.
-    #[test]
-    fn an_atomic_write_leaves_another_files_temporary_alone() {
-        let t = tempfile::tempdir().unwrap();
-        let other = t.path().join("hub.tmp");
-        fs::write(&other, "the other write's").unwrap();
-        write_atomic(&t.path().join("hub.json"), "farm").unwrap();
-        assert_eq!(fs::read_to_string(&other).unwrap(), "the other write's");
-        assert_eq!(
-            fs::read_to_string(t.path().join("hub.json")).unwrap(),
-            "farm"
-        );
-    }
 
     /// An atomic write syncs its directory after the rename, so the new
     /// name survives a crash: a directory it cannot open to sync (here
@@ -154,6 +128,16 @@ mod tests {
         fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(fs::read_to_string(d.join("f")).unwrap(), "x");
         assert!(res.is_err(), "the rename's directory went unsynced");
+    }
+
+    #[test]
+    fn a_stat_field_is_the_number_after_its_whole_key() {
+        let text = "file_mapped 9\nfile 7\nMemAvailable:    2048 kB\nbad x\n";
+        assert_eq!(stat_field(text, "file"), Some(7));
+        assert_eq!(stat_field(text, "MemAvailable:"), Some(2048));
+        for key in ["fil", "MemAvailable", "bad", "absent"] {
+            assert_eq!(stat_field(text, key), None, "{key}");
+        }
     }
 
     #[test]

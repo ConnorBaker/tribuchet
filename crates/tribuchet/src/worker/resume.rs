@@ -1,7 +1,28 @@
 //! Resumable builds: re-adopting still-running builds from their
 //! agents after a worker restart.
 
+#[cfg(test)]
+mod ack_tests;
+#[cfg(test)]
+mod adopted_slot_tests;
 mod delivery;
+mod held;
+#[cfg(test)]
+pub(super) mod held_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod idle_agent_tests;
+#[cfg(test)]
+mod orphan_slot_tests;
+#[cfg(test)]
+mod outside_agent_tests;
+#[cfg(test)]
+mod reaper_tests;
+#[cfg(test)]
+mod run_report_tests;
+#[cfg(test)]
+mod silent_adopt_tests;
+#[cfg(test)]
+mod state_tests;
 
 use std::fs;
 use std::io;
@@ -13,35 +34,30 @@ use std::time::{Duration, Instant};
 use harmonia_store_path::StoreDir;
 use harmonia_store_remote::{DaemonClient, DaemonStore};
 
+use super::build::orphan_cleanup_time;
 use super::build::supervise_agent;
 use super::lease::Lease;
 #[cfg(target_os = "linux")]
-use super::listening::set_aside_unlistened;
-use super::logtail::LogTail;
-use super::{DaemonConn, WorkerCtx, agent_sockets_in, agents, msg, remove_build_dir, sandbox};
-use crate::errors::{Result, chain};
+use super::listening;
+use super::{DaemonConn, WorkerCtx, agent_sockets_in, agents, remove_build_dir, sandbox};
+use crate::errors::{Error, chain};
 use crate::fsutil::io_ctx;
-use crate::proto::{BuildResult, RunId, worker_message};
-
-/// How often a held build's agent is asked again: each call waits up to
-/// AGENT_ANSWER for it.
-const AGENT_RETRY: Duration = Duration::from_secs(3);
-
-/// What a build the hub cancelled fails with.
-pub(super) const CANCELLED: &str = "build cancelled";
+use crate::proto::RunId;
+use delivery::drop_held;
+use held::wait_for_agent;
 
 pub(super) use delivery::{
-    FinishedBuild, OutChunk, PackedOutput, ResumableBuild, Usage, ack_delivery,
-    execute_to_finished, persist_finished, record_finished, release, serve_chunks,
-    spawn_resumable_reaper, try_deliver,
+    DeliveryState, FinishedBuild, OutChunk, PackedOutput, ResumableBuild, Usage, ack_delivery,
+    execute_to_finished, persist_finished, record_finished, serve_chunks, spawn_resumable_reaper,
+    try_deliver,
 };
 
 /// Pick up builds a previous worker instance left behind: still
 /// running (their agent outlives the worker) or finished but
-/// undelivered. Anything stale is swept. Each running build's agent is
-/// asked at once and for AGENT_ANSWER at most, so the worker registers
-/// within that whatever its agents do; a build whose agent does not
-/// answer in it is held and waited for (wait_for_agent).
+/// undelivered. Anything stale is swept. Every agent is asked at once
+/// (`ask_all`). A running build with a deadline whose agent does not
+/// answer is held, keeping its key, agent and slot, until the agent
+/// answers or the deadline passes (`wait_for_agent`); one without is dropped.
 pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
     let Ok(entries) = fs::read_dir(ctx.state_dir.join("builds")) else {
         return;
@@ -67,7 +83,7 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
                 tracing::info!(id = build_id, "adopted finished build awaiting delivery");
                 let fin = FinishedBuild {
                     exit_code,
-                    usage,
+                    usage: *usage,
                     error,
                     outputs,
                     dir: dir.clone(),
@@ -80,257 +96,163 @@ pub(super) async fn adopt_builds(ctx: &Arc<WorkerCtx>) {
         }
     }
     // Something must tie the persisted state to live processes,
-    // otherwise a recycled pid could be supervised as a build. That tie
-    // is the agent that still knows the build.
-    let asked: Vec<_> = thread::scope(|s| {
+    // otherwise a recycled pid could be supervised as a build.
+    // That tie is the agent that still knows the build.
+    let asked = ask_all(ctx, &running);
+    for ((dir, st), (lease, answer)) in running.into_iter().zip(asked) {
+        let agent = {
+            let socket = st.agent_socket.clone();
+            match answer.map_err(|e| *e) {
+                Ok((build, _)) => (socket, Ok(build)),
+                Err(e) => {
+                    tracing::warn!(
+                        id = st.build_id,
+                        "re-adopting build from its agent: {}",
+                        chain(&e)
+                    );
+                    let Some(deadline) = st.deadline_unix.filter(|_| agents::silent(&e)) else {
+                        drop(lease);
+                        // Its agent answered without it: lost. One that
+                        // does not answer may have it still.
+                        if !agents::unreachable(&e) {
+                            ctx.lost.lock().unwrap().extend(st.run);
+                        }
+                        remove_build_dir(&dir);
+                        continue;
+                    };
+                    (socket, Err(deadline))
+                }
+            }
+        };
+        // The temp roots taken at negotiation died with the previous
+        // generation's daemon connection; without new ones a GC could
+        // delete inputs under the still-running build.
+        let gc_roots = re_root_inputs(&st.spec).await;
+        let run = (st.build_id.clone(), st.run);
+        ResumableBuild::insert_run(ctx, st.dedupe_key.clone(), run, dir.clone(), None);
+        if let Some(e) = ctx.resumable.lock().unwrap().get_mut(&st.dedupe_key) {
+            e.adopting = agent.1.is_err();
+        }
+        if agent.1.is_err() {
+            ctx.wait_for_agent(&st.dedupe_key, true);
+        }
+        let task_ctx = ctx.clone();
+        tokio::task::spawn_blocking(move || {
+            let ctx = task_ctx;
+            let key = st.dedupe_key.clone();
+            let (socket, build) = agent;
+            let build = build.or_else(|deadline| wait_for_agent(&ctx, &st, deadline));
+            let (fin, lease) = match build {
+                Ok(build) => {
+                    tracing::info!(id = st.build_id, pid = st.pid, "adopted running build");
+                    // supervise_agent sets a hung agent down for the rescan
+                    // once the lease ends.
+                    let fin = supervise_agent(&ctx, &st, dir.clone(), &socket, build);
+                    (Ok(fin), Some(lease))
+                }
+                // The rescan that reaches its agent again cleans it up.
+                Err((true, why, answered)) => {
+                    lease.end_down();
+                    (Err((why, answered)), None)
+                }
+                Err((false, why, answered)) => (Err((why, answered)), Some(lease)),
+            };
+            // Roots live until the outputs are packed.
+            drop((gc_roots, lease));
+            match fin {
+                Ok(fin) => record_finished(&ctx, &key, fin),
+                Err((why, answered)) => ended_without(&ctx, &st, dir, why, answered),
+            }
+        });
+    }
+}
+
+/// An agent's answer to Adopt.
+type Answer = Result<(agents::AgentBuild, Option<i32>), Box<Error>>;
+
+/// Ask the agent of each running build at once, each for AGENT_ANSWER
+/// at most; the answers in the order of `running`, each with its
+/// build's lease, counted with its slot, free or not: the build runs
+/// either way.
+fn ask_all(ctx: &WorkerCtx, running: &[(PathBuf, Box<ResumeState>)]) -> Vec<(Lease, Answer)> {
+    let ask = |st: &ResumeState| -> Answer {
+        Ok(agents::AgentBuild::adopt(&st.agent_socket, &st.build_id)?)
+    };
+    thread::scope(|s| {
         let calls: Vec<_> = running
             .iter()
-            .map(|(_, st)| s.spawn(|| agents::AgentBuild::adopt(&st.agent_socket, &st.build_id)))
+            .map(|(_, st)| {
+                let lease = ctx.agents.lease_this(&st.agent_socket);
+                (lease, s.spawn(move || ask(st)))
+            })
             .collect();
         calls
             .into_iter()
-            .map(|c| c.join().expect("an adoption call panicked"))
+            .map(|(lease, c)| (lease, c.join().expect("an adoption call panicked")))
             .collect()
-    });
-    for ((dir, st), answer) in running.into_iter().zip(asked) {
-        settle(ctx, *st, dir, answer).await;
-    }
+    })
 }
 
-/// What an adoption call's `answer` means for the build `st`: adopted;
-/// held while its agent does not answer; dropped once the agent says it
-/// no longer has it.
-async fn settle(
+/// The wait for the agent of the held build `st` ended without its run:
+/// with `why` (None: the hub cancelled it and was told), the agent having
+/// `answered` that it no longer has it, or silent up to the deadline.
+fn ended_without(
     ctx: &Arc<WorkerCtx>,
-    st: ResumeState,
+    st: &ResumeState,
     dir: PathBuf,
-    answer: Result<(agents::AgentBuild, Option<i32>)>,
+    why: Option<String>,
+    answered: bool,
 ) {
-    match answer {
-        Ok((build, _)) => {
-            let lease = ctx.agents.lease_this(&st.agent_socket);
-            adopt(ctx, st, dir, build, lease).await;
-        }
-        Err(e) if agents::unreachable(&e) => {
-            tracing::warn!(
-                id = st.build_id,
-                "its agent does not answer; holding the build until it does: {}",
-                chain(&e)
-            );
-            wait_for_agent(ctx, st, dir);
-        }
-        Err(e) => {
-            // The agent answered: it no longer has the build.
-            tracing::warn!(
-                id = st.build_id,
-                "re-adopting build from its agent: {}",
-                chain(&e)
-            );
-            ctx.agents.probe_up(&st.agent_socket);
-            ctx.lost.lock().unwrap().extend(st.run);
-            remove_build_dir(&dir);
-        }
+    let key = &st.dedupe_key;
+    if answered && why.is_some() {
+        // Its agent answered without it at last: lost, the hub not having
+        // had it dropped (a known cause). No result.
+        ctx.lost.lock().unwrap().extend(st.run);
+        drop_held(ctx, key, &dir);
+    } else if !drop_unassigned(ctx, key, &dir, why.is_none()) {
+        record_finished(ctx, key, failed(dir, why.unwrap_or_default()));
     }
 }
 
-/// How a run (key?, dir, lease, log tailer) ends, in this order: its
-/// state.json goes (if it stays, so do its key and dir); its key, if its
-/// entry is still in `dir` and nothing reads its result; the run is killed
-/// (`build`); its lease handed back; its tailer stopped; its dir removed.
-pub(super) struct Ending(Option<String>, PathBuf, Option<Lease>, Option<LogTail>);
+/// A held build no session has assigned, or one whose cancel the hub
+/// was `told` of, leaves as a build its agent no longer has does at the
+/// start: entry and dir go. Recorded, its failure would be handed to
+/// the next job of its key.
+fn drop_unassigned(ctx: &WorkerCtx, key: &str, dir: &Path, told: bool) -> bool {
+    let mut map = ctx.resumable.lock().unwrap();
+    // An entry in another dir is a later run of the key's: not this one.
+    if map
+        .get(key)
+        .is_none_or(|e| e.dir != dir || (e.out_tx.is_some() && !told))
+    {
+        return false;
+    }
+    map.remove(key);
+    ctx.cancelled.lock().unwrap().remove(key);
+    remove_build_dir(dir);
+    true
+}
 
-impl Ending {
-    /// Blocking.
-    pub(super) fn end(self, ctx: &WorkerCtx, build: Option<(ResumeState, agents::AgentBuild)>) {
-        let Self(key, dir, lease, tail) = self;
-        let mut gone = unrecord(&dir);
-        if !gone {
-            tracing::warn!("keeping {}: its state.json stays", dir.display());
-        }
-        if let Some(key) = key.filter(|_| gone) {
-            let mut map = ctx.resumable.lock().unwrap();
-            let ours = map.get(&key).filter(|e| e.dir == dir);
-            let fin = ours.and_then(|e| e.finished.as_ref());
-            let read =
-                ours.is_some_and(|e| e.delivering) || fin.is_some_and(|f| Arc::strong_count(f) > 1);
-            gone = !read;
-            if gone && ours.is_some() {
-                map.remove(&key);
-            }
-        }
-        if let Some((st, build)) = build {
-            let socket = &st.agent_socket;
-            if let Err(e) = agents::kill(socket, &st.build_id) {
-                tracing::warn!(id = st.build_id, "killing the build: {}", chain(&e));
-            }
-            if let Err(e) = build.wait_exit() {
-                tracing::warn!(
-                    id = st.build_id,
-                    "waiting for the killed build: {}",
-                    chain(&e)
-                );
-            }
-            agents::retire(socket, &st.build_id, "agent cleanup");
-        }
-        drop(lease);
-        if let Some(t) = tail {
-            t.stop();
-        }
-        if gone {
-            remove_build_dir(&dir);
-        }
+/// The result of a held build that ends without one from its agent.
+fn failed(dir: PathBuf, error: String) -> FinishedBuild {
+    FinishedBuild {
+        exit_code: 1,
+        usage: Usage::default(),
+        error,
+        outputs: vec![],
+        dir,
+        finished_at: Instant::now(),
+        handoff_expired: false,
     }
 }
 
-/// Ask `st`'s agent to adopt its build every AGENT_RETRY until it
-/// answers, doing `meanwhile` before each call.
-fn answered(st: &ResumeState, meanwhile: impl Fn()) -> Result<(agents::AgentBuild, Option<i32>)> {
-    loop {
-        thread::sleep(AGENT_RETRY);
-        meanwhile();
-        match agents::AgentBuild::adopt(&st.agent_socket, &st.build_id) {
-            Err(e) if agents::unreachable(&e) => {}
-            answer => return answer,
-        }
-    }
-}
-
-/// Supervise an adopted build to its end in `lease`, then record it.
-async fn adopt(
-    ctx: &Arc<WorkerCtx>,
-    st: ResumeState,
-    dir: PathBuf,
-    build: agents::AgentBuild,
-    lease: Lease,
-) {
-    tracing::info!(id = st.build_id, pid = st.pid, "adopted running build");
-    let socket = st.agent_socket.clone();
-    // The temp roots taken at negotiation died with the previous
-    // generation's daemon connection; without new ones a GC could
-    // delete inputs under the still-running build.
-    let gc_roots = re_root_inputs(&st.spec).await;
-    let held = ctx.resumable.lock().unwrap().contains_key(&st.dedupe_key);
-    if !held {
-        ResumableBuild::insert_run(
-            ctx,
-            st.dedupe_key.clone(),
-            (st.build_id.clone(), st.run),
-            dir.clone(),
-            None,
-        );
-    }
-    let task_ctx = ctx.clone();
-    tokio::task::spawn_blocking(move || {
-        let ctx = task_ctx;
-        let key = st.dedupe_key.clone();
-        let fin = supervise_agent(&ctx, &st, dir, &socket, build);
-        // Roots live until the outputs are packed.
-        drop((gc_roots, lease));
-        record_finished(&ctx, &key, fin);
-    });
-}
-
-/// A running build whose agent did not answer at startup (stopped, or
-/// busy in a long Finish or Cleanup) waits, visibly: its key offered to
-/// the hub, its agent and a slot kept,
-/// its clients told; adopted once the agent answers, dropped if the
-/// agent then no longer has it. A hub cancel meanwhile fails it at once
-/// (fail_cancelled); once the agent answers it is killed, unless a later
-/// assignment of its key wanted it again (adopt_assignment).
-fn wait_for_agent(ctx: &Arc<WorkerCtx>, st: ResumeState, dir: PathBuf) {
-    let key = st.dedupe_key.clone();
-    let ids = (st.build_id.clone(), st.run);
-    ResumableBuild::insert_run(ctx, key.clone(), ids, dir.clone(), None);
-    if let Some(e) = ctx.resumable.lock().unwrap().get_mut(&key) {
-        e.adopting = true;
-    }
-    ctx.wait_for_agent(&key, true);
-    let lease = ctx.agents.lease_this(&st.agent_socket);
-    let ctx = ctx.clone();
-    let rt = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        let answer = answered(&st, || fail_cancelled(&ctx, &key));
-        fail_cancelled(&ctx, &key);
-        ctx.wait_for_agent(&key, false);
-        // Held no more. One that ends takes its log tailer and any cancel
-        // taken since fail_cancelled; no cancel or assignment takes it after.
-        let (cancelled, told, tail) = {
-            let mut map = ctx.resumable.lock().unwrap();
-            let e = map.get_mut(&key);
-            let told = e.as_ref().is_some_and(|e| e.cancelled);
-            let ends = answer.is_err() || told;
-            if ends {
-                ctx.cancelled.lock().unwrap().remove(&key);
-            }
-            let tail = e.and_then(|e| {
-                (e.adopting, e.cancelled) = (false, ends);
-                ends.then(|| e.log_tail.take()).flatten()
-            });
-            (ends, told, tail)
-        };
-        match answer {
-            Ok((build, _)) if !cancelled => rt.block_on(adopt(&ctx, st, dir, build, lease)),
-            answer => {
-                if let Err(e) = &answer {
-                    // Lost, unless the hub had it dropped (a known cause).
-                    if !told {
-                        ctx.lost.lock().unwrap().extend(st.run);
-                    }
-                    let e = chain(e);
-                    let why = "its agent answered at last, without the build";
-                    tracing::warn!(id = st.build_id, "{why}: {e}");
-                }
-                let build = answer.ok().map(|(build, _)| (st, build));
-                Ending(Some(key), dir, Some(lease), tail).end(&ctx, build);
-            }
-        }
-    });
-}
-
-/// Remove `dir`'s state.json, which a restarted worker adopts its build
-/// from; the rest of the dir can go later. False if it is still there.
-pub(super) fn unrecord(dir: &Path) -> bool {
-    // Whatever fails here fails the removal of the rest, which warns.
-    let gone = fs::remove_file(dir.join("state.json"));
-    gone.map_or_else(|e| e.kind() == io::ErrorKind::NotFound, |()| true)
-}
-
-/// If the hub cancelled the held build keyed `key`, fail it to the hub
-/// under its build id, once: the hub's supervision of it ends and its
-/// slot no longer counts as freeing there. It stays held, its key
-/// offered, so its run is not started again beside it.
-fn fail_cancelled(ctx: &WorkerCtx, key: &str) {
-    let failed = {
-        let map = ctx.resumable.lock().unwrap();
-        let Some(e) = map.get(key) else { return };
-        if !ctx.cancelled.lock().unwrap().remove(key) {
-            return;
-        }
-        e.out_tx.clone().map(|tx| (tx, e.build_id.clone(), e.run))
-    };
-    tracing::info!(
-        key,
-        "the hub cancelled a build held for its agent; it is killed once the agent answers"
-    );
-    if let Some((tx, build_id, run)) = failed {
-        let result = BuildResult {
-            build_id,
-            run,
-            exit_code: 1,
-            error: CANCELLED.into(),
-            ..Default::default()
-        };
-        // A session gone meanwhile needs no verdict.
-        let _ = tx.blocking_send(msg(worker_message::Msg::Result(result)));
-    }
-}
-
-/// Clean up agent builds without an on-disk record, left by a Start
-/// that raced the previous worker's shutdown. They fail every later
-/// Start on their agent with Busy. Runs after adoption, so adopted
-/// agents are already out of the pool. The query activates every agent,
-/// so idle ones are told to exit again. `sockets` are idle or down;
-/// those that answer join the free list, the others are marked down.
+/// Clean up builds agents still hold: one with no on-disk record, left by
+/// a Start that raced the previous worker's shutdown, or with a finished
+/// record, left by a worker stopped before its Cleanup. They fail every
+/// later Start on their agent with Busy. Runs after adoption, so adopted
+/// agents are out of the pool. The query activates every agent, so idle
+/// ones are told to exit again. `sockets` are idle or down; those that
+/// answer join the free list, the others are marked down.
 pub(super) fn sweep_orphaned_agent_builds(ctx: &Arc<WorkerCtx>, sockets: Vec<PathBuf>) {
     for socket in sockets {
         let id = match agents::current_build(&socket) {
@@ -357,17 +279,24 @@ pub(super) fn sweep_orphaned_agent_builds(ctx: &Arc<WorkerCtx>, sockets: Vec<Pat
         // Cleanup is slow. Run it in the background, with the agent
         // reserved, so the hub connection is not delayed.
         let lease = ctx.agents.lease_this(&socket);
+        let within = orphan_cleanup_time(ctx.build_timeout);
         tokio::task::spawn_blocking(move || {
             let _ = agents::kill(&socket, &id);
-            agents::retire(&socket, &id, "orphaned build cleanup");
-            drop(lease);
+            // As after a build: an agent lost in a bounded Cleanup goes
+            // to the rescan, not to the next build.
+            if agents::retire(&socket, &id, within, "orphaned build cleanup") {
+                lease.end_down();
+            } else {
+                drop(lease);
+            }
         });
     }
 }
 
 /// Every 10 s, probe the agents marked down and the sockets new in
 /// agent-sockets-dir. Those that answer join the pool, so neither a
-/// restarted nor an added socket unit is missed.
+/// restarted nor an added socket unit is missed. On Linux the free
+/// agents whose socket nothing listens on are marked down first.
 pub(super) fn spawn_agent_rescan(ctx: Arc<WorkerCtx>, dir: Option<PathBuf>) {
     tokio::spawn(async move {
         loop {
@@ -381,7 +310,7 @@ pub(super) fn spawn_agent_rescan(ctx: Arc<WorkerCtx>, dir: Option<PathBuf>) {
     });
 }
 
-pub(super) fn rescan_agents(ctx: &Arc<WorkerCtx>, dir: Option<&Path>) {
+fn rescan_agents(ctx: &Arc<WorkerCtx>, dir: Option<&Path>) {
     if let Some(dir) = dir {
         match agent_sockets_in(dir) {
             Ok(found) => ctx.agents.discover(found),
@@ -389,7 +318,9 @@ pub(super) fn rescan_agents(ctx: &Arc<WorkerCtx>, dir: Option<&Path>) {
         }
     }
     #[cfg(target_os = "linux")]
-    set_aside_unlistened(ctx);
+    if let Ok(table) = fs::read_to_string("/proc/net/unix") {
+        listening::set_aside(ctx, &table);
+    }
     sweep_orphaned_agent_builds(ctx, ctx.agents.down_sockets());
 }
 
@@ -442,7 +373,7 @@ pub(super) enum BuildState {
         run: Option<RunId>,
         exit_code: i32,
         #[serde(default)]
-        usage: Usage,
+        usage: Box<Usage>,
         error: String,
         outputs: Vec<PackedOutput>,
         /// Absent from a state persisted before it.
@@ -468,7 +399,9 @@ pub(super) struct ResumeState {
     /// oldest build leads; absent from a state persisted before it, 0.
     #[serde(default)]
     pub(super) started_unix: u64,
-    pub(super) deadline_unix: u64,
+    /// When the build runs out its time; none where neither the worker
+    /// nor its client set a limit.
+    pub(super) deadline_unix: Option<u64>,
     /// The client's max-silent-time (BuildAssignment's); absent from a
     /// state persisted before it, 0.
     #[serde(default)]
@@ -500,95 +433,103 @@ impl ResumeState {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc;
+    use std::thread;
+
+    use sandbox_proto::agent::{ExitNotice, StatusReply, call, reply};
+    use sandbox_proto::framing;
+
     use super::*;
+    use crate::errors::Result;
     use crate::proto::{BuildProfile, BuildUsage};
+    use crate::sockpath;
+    use crate::worker::agents::tests::spawn_agent;
 
-    mod lifecycle;
+    mod state;
+    mod sweep;
 
+    /// The startup sweep sets a stopped socket unit's file aside, so
+    /// it counts neither for the hub nor for slots, and a rescan
+    /// returns it once its agent answers again.
     #[test]
-    fn a_finished_state_written_before_usage_existed_still_loads() {
-        let old = r#"{"phase":"finished","dedupe_key":"k","build_id":"b","exit_code":0,"error":"","outputs":[]}"#;
-        let Ok(BuildState::Finished {
-            usage,
-            exit_code,
-            run,
-            ..
-        }) = serde_json::from_str(old)
-        else {
-            panic!("old finished state did not load");
-        };
-        assert_eq!((exit_code, usage, run), (0, Usage::default(), None));
+    fn unreachable_agents_do_not_count_until_they_answer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (live, stale) = (dir.path().join("1.sock"), dir.path().join("2.sock"));
+        spawn_agent(&live, dir.path().join("a1"))?;
+        drop(sockpath::bind(&stale)?);
+        let ctx = WorkerCtx::for_test(dir.path(), 4, vec![live, stale.clone()])?;
+        sweep_orphaned_agent_builds(&ctx, ctx.agents.idle_sockets());
+        assert_eq!(ctx.agents.room().capacity, 1);
+        let _lease = ctx.agents.lease().unwrap();
+        assert!(ctx.agents.lease().is_none());
+
+        fs::remove_file(&stale)?;
+        spawn_agent(&stale, dir.path().join("a2"))?;
+        rescan_agents(&ctx, None);
+        let room = ctx.agents.room();
+        assert_eq!((room.capacity, room.free), (2, 1));
+        Ok(())
     }
 
+    /// A down agent that accepts a connection and never answers holds up
+    /// no rescan: each call to it gives up after AGENT_ANSWER, so the
+    /// rescan still returns another agent that answers again, and the
+    /// next one runs.
     #[test]
-    fn a_finished_state_keeps_its_usage() {
-        let u = Usage {
-            wall_ms: 1500,
-            cpu_usec: 2_000_000,
-            peak_memory_bytes: 1 << 30,
-            oom_killed: true,
-            frozen_ms: 500,
-            profile: Some(
-                BuildProfile {
-                    running_usec: vec![200_000],
-                    cpu_usec: vec![450_000],
-                    runnable_milli: vec![2500],
-                    memory_bytes: vec![1 << 30],
+    fn a_silent_agent_does_not_stop_the_rescan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (silent, back) = (dir.path().join("1.sock"), dir.path().join("2.sock"));
+        let _silent = sockpath::bind(&silent)?;
+        let ctx = WorkerCtx::for_test(dir.path(), 4, vec![silent.clone(), back.clone()])?;
+        ctx.agents.mark_down(&silent);
+        ctx.agents.mark_down(&back);
+        spawn_agent(&back, dir.path().join("a2"))?;
+        let (done, finished) = mpsc::channel();
+        let task_ctx = ctx.clone();
+        thread::spawn(move || {
+            rescan_agents(&task_ctx, None);
+            done.send(()).unwrap();
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(30)).is_ok(),
+            "the rescan still waits on the silent agent after 30 s"
+        );
+        assert_eq!(ctx.agents.down_sockets(), vec![silent]);
+        assert_eq!(ctx.agents.room().capacity, 1);
+        Ok(())
+    }
+
+    /// An agent that answers Status, then never answers Shutdown, holds
+    /// up no rescan either: Shutdown gives up after AGENT_ANSWER too, and
+    /// the agent still joins the pool.
+    #[test]
+    fn an_agent_silent_on_shutdown_does_not_stop_the_rescan() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("1.sock");
+        let listener = sockpath::bind(&socket)?;
+        thread::spawn(move || {
+            let mut unanswered = Vec::new();
+            for conn in listener.incoming().flatten() {
+                if let Ok((call::Call::Status(_), _)) = framing::recv_call(&conn) {
+                    let status = reply::Reply::Status(StatusReply { current: None });
+                    let _ = framing::send_reply(&conn, status, &[]);
                 }
-                .into(),
-            ),
-        };
-        let st = BuildState::Finished {
-            dedupe_key: "k".into(),
-            build_id: "b".into(),
-            run: Some(RunId { epoch: 1, seq: 2 }),
-            exit_code: 1,
-            usage: u.clone(),
-            error: String::new(),
-            outputs: vec![],
-            handoff_expired: true,
-        };
-        let json = serde_json::to_string(&st).unwrap();
-        let Ok(BuildState::Finished {
-            usage,
-            run,
-            handoff_expired,
-            ..
-        }) = serde_json::from_str(&json)
-        else {
-            panic!("finished state did not round trip");
-        };
-        assert_eq!((usage, run), (u.clone(), Some(RunId { epoch: 1, seq: 2 })));
-        assert!(handoff_expired, "a handoff expiry did not round trip");
-        // persist_finished writes it, for a restarted worker to deliver.
-        let dir = tempfile::tempdir().unwrap();
-        let fin = FinishedBuild {
-            exit_code: 1,
-            usage: Usage::default(),
-            error: String::new(),
-            outputs: vec![],
-            dir: dir.path().to_owned(),
-            finished_at: Instant::now(),
-            handoff_expired: true,
-        };
-        persist_finished("k", ("b", None), &fin);
-        let json = fs::read_to_string(dir.path().join("state.json")).unwrap();
-        let Ok(BuildState::Finished {
-            handoff_expired, ..
-        }) = serde_json::from_str(&json)
-        else {
-            panic!("no finished state persisted");
-        };
-        assert!(handoff_expired, "persisted without its handoff expiry");
-        // And the usage report carries the profile to the hub.
-        let sent = BuildUsage::from(u).profile.unwrap();
-        assert_eq!(
-            (sent.running_usec, sent.cpu_usec),
-            (vec![200_000], vec![450_000])
+                unanswered.push(conn);
+            }
+        });
+        let ctx = WorkerCtx::for_test(dir.path(), 4, vec![socket.clone()])?;
+        ctx.agents.mark_down(&socket);
+        let (done, finished) = mpsc::channel();
+        let task_ctx = ctx.clone();
+        thread::spawn(move || {
+            rescan_agents(&task_ctx, None);
+            let _ = done.send(());
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(30)).is_ok(),
+            "the rescan still waits on Shutdown after 30 s"
         );
-        assert_eq!(
-            (sent.runnable_milli, sent.memory_bytes),
-            (vec![2500], vec![1 << 30])
-        );
+        assert_eq!(ctx.agents.room().capacity, 1);
+        Ok(())
     }
 }

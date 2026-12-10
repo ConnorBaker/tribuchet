@@ -86,6 +86,8 @@
               "--network=host"
               "--add-host=hub:${nodes.hub.networking.primaryIPAddress}"
               "--cgroupns=private"
+              # below the VM's memory: the worker reports it, not MemTotal
+              "--memory=2147483648"
               "--security-opt=seccomp=${seccompProfile}"
               # a masked /proc breaks proc mounts in the build's namespaces
               "--security-opt=unmask=ALL"
@@ -115,46 +117,45 @@
         hub.succeed("systemctl start tribuchet-hub.socket")
         hub.succeed("systemctl start tribuchet-hub")
         worker.succeed("systemctl start podman-worker")
-        # Journal checks count with `grep -c`, which reads the whole stream:
-        # `grep -q` exits at its first match, and while journalctl still
-        # writes, it gets SIGPIPE, which the driver's `set -o pipefail`
-        # turns into the check's failure though the line is there.
         hub.wait_until_succeeds(
-            "[ $(journalctl -u tribuchet-hub | grep -c 'worker registered') -gt 0 ]"
+            "journalctl -u tribuchet-hub | grep -q 'worker registered'"
+        )
+
+    with subtest("the worker reports its cores and the container's memory limit"):
+        hub.succeed("journalctl -u tribuchet-hub | grep 'worker registered' | grep -cw 'cores=1'")
+        hub.succeed(
+            "journalctl -u tribuchet-hub | grep 'worker registered' | grep -cw 'build_memory=2147483648'"
         )
 
     with subtest("agents run under their own uids"):
         worker.wait_until_succeeds(
-            "[ $(journalctl -u podman-worker | grep 'spawned build agents' | grep -c 'uid_isolation=true') -gt 0 ]"
+            "journalctl -u podman-worker | grep 'spawned build agents' | grep -q 'uid_isolation=true'"
         )
 
     with subtest("single-uid build"):
         hub.succeed("nix-build /etc/tt/singleuid.nix --no-out-link")
 
-    # podman gives the container no /dev/net/tun: the worker would refuse
-    # a build with network, so it advertises no `tribuchet-network`. No
-    # worker the hub knows serves one, so the hub refuses it once none is
-    # expected (L11), its client told why; it would hold it while a known
-    # worker that serves it is away.
+    # podman gives the container no /dev/net/tun: the worker gives a build
+    # with network no network of its own, so it advertises no
+    # `tribuchet-network`. No worker serves one, so the hub declines it to
+    # the client's Nix as it declines any build no worker serves; the
+    # worker, which would refuse it, never sees it.
     with subtest("a build with network is not sent to a worker without network"):
         worker.succeed(
-            "[ $(journalctl -u podman-worker | grep 'resolved sandbox defaults' | grep -c 'fod_isolation=false') -gt 0 ]"
+            "j=$(journalctl -u podman-worker) && grep 'resolved sandbox defaults' <<<\"$j\" | grep -q 'fod_isolation=false'"
         )
         hub.succeed(
             "systemd-run --unit=fod -p StandardOutput=append:/root/fod.log"
             " -p StandardError=append:/root/fod.log nix-build /etc/tt/fod.nix --no-out-link"
         )
         hub.wait_until_succeeds("! systemctl is-active --quiet fod", timeout=120)
-        # No refusal line: the journal read whole first, so that neither
-        # SIGPIPE (as `fail` of a `grep -q` pipeline could) nor journalctl
-        # failing passes the check.
+        # The journals read whole first, so that neither SIGPIPE nor
+        # journalctl failing passes a check.
         worker.succeed(
             "j=$(journalctl -u podman-worker) && ! grep -q 'refusing a build with network' <<<\"$j\""
         )
         hub.succeed(
-            "grep -qF 'no worker this hub knows builds x86_64-linux [tribuchet-network]'"
-            " /root/fod.log"
+            "j=$(journalctl -u tribuchet-hub) && grep -q 'no capable worker; declining' <<<\"$j\""
         )
-        hub.succeed("systemctl is-failed --quiet fod")
   '';
 }

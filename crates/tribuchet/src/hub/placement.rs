@@ -1,517 +1,600 @@
-//! What placement knows of each worker session: its admission, which the
-//! clientless decider reads, its size, and what the builds handed to it
-//! are expected to use; what builds used, learned from their runs
-//! (history.rs), the fold of the build record (record.rs); and the
-//! dispatch's log line and record row. A queued build goes to the worker that asks for it unless
-//! another with an idle agent ranks better for it (rank.rs).
+//! Which session a queued build is left to: one with a build slot
+//! free takes it before a worker with every slot busy stages it ahead,
+//! and of those with a free slot the one where it would finish first:
+//! its seconds by its name's runs and the worker's speed, times one
+//! plus how full the worker would be; where those are not known, the
+//! least full. Full is what its builds, by the cores and the memory
+//! builds of their names used, weigh on its cores or on its memory,
+//! whichever they fill more. A short build goes to the slowest workers
+//! it fits on. A session whose worker declared a running-time limit
+//! takes only builds it has the memory for (DESIGN.md, Scale & state).
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-use rusqlite::types::Value;
-
-use super::Admission;
-use super::naming::drv_name;
-use super::record::{
-    Recorder, Rest, Row, int, now_ms, profile_row, result_row, source_row, taught_row, val,
-};
-use super::state::{HubState, Job, Replay};
-use crate::proto::{BuildUsage, Register};
-
-#[path = "placement/downstream.rs"]
-mod downstream;
-#[path = "placement/history.rs"]
-mod history;
-#[path = "placement/objective.rs"]
-pub(super) mod objective;
-#[path = "placement/rank.rs"]
-mod rank;
-#[path = "placement/reserve.rs"]
-mod reserve;
-#[path = "placement/speed.rs"]
+mod dispatch_line;
+mod follows;
+mod order;
+mod share;
 mod speed;
-pub(super) use downstream::Downstream;
-#[cfg(test)]
-pub(super) use history::Level;
-pub(super) use history::{Build, Demand, Expected, History, On, Read};
-#[cfg(test)]
-pub(super) use history::{Entry, key};
-use objective::{Charges, Priority};
-#[cfg(test)]
-pub(super) use rank::GRACE;
-pub(super) use rank::{Room, Rooms, Size};
-#[cfg(test)]
-pub(super) use reserve::AGE;
+mod used;
+pub(super) use dispatch_line::log_dispatch;
+pub(super) use order::{Priority, enqueue};
+pub(super) use share::share;
 #[cfg(test)]
 pub(super) use speed::BOUND;
-pub(super) use speed::{QUIET, Teaching, quiet};
+pub(super) use speed::quiet;
+#[cfg(test)]
+pub(super) use used::key;
+pub(super) use used::{Expected, Used, declared, name_of};
 
-/// The history key of `job`, if its name could be read.
-fn key_of(job: &Job) -> Option<String> {
-    drv_name(&job.req).map(|n| history::key(&job.req.system, n))
+use std::cmp;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::poll_fn;
+use std::mem;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+use tokio::sync::Notify;
+
+use super::state::Replay;
+use super::{Admission, Job, Router, WorkerCaps};
+
+/// The seconds at factor 1 under which a build is short: it is left
+/// to the slowest workers it fits on, which keeps the faster ones'
+/// slots for longer builds. In one deployment the slower kind of
+/// worker took, under 10 s, 0.67 to 1.01 times one faster worker's
+/// time and 1.08 to 1.44 times another's.
+const SHORT: f64 = 10.0;
+/// Workers whose factor is at most this many times the slowest are
+/// one tier. In that deployment the factors of one kind of machine
+/// differed by about 1 %, those of its two kinds by 20 % or more.
+const TIER: f64 = 1.1;
+/// How long a build waits for memory before a worker is kept for it
+/// (Scan::keeps). Not measured here.
+pub(super) const AGE: Duration = Duration::from_mins(50);
+
+/// What a scan by another session reads of one worker session.
+pub(super) struct Room {
+    admission: Arc<Mutex<Admission>>,
+    caps: WorkerCaps,
+    /// Holds the builds the session runs or is being sent.
+    pub(super) router: Router,
+    /// The cores its worker registered, else its max_jobs (a worker
+    /// predating the field), at least one.
+    pub(super) cores: u32,
+    /// What its worker registered, where that is a number of bytes its
+    /// builds may use: 0 is full by memory.
+    memory: Option<u64>,
+    /// Its hand-over waits on a client: it takes nothing meanwhile.
+    handing: AtomicBool,
+    /// Stored, so that a wake sent while its loop is busy is not lost.
+    pub(super) wake: Notify,
+    /// The builds with a client a scan left away from it, or kept from
+    /// it, only for its builds with no client, by id, until the
+    /// clientless decider takes them.
+    wants: Mutex<HashMap<String, Arc<Replay>>>,
 }
 
-/// What history knows `job` by.
-pub(super) fn build_of(job: &Job) -> Build<'_> {
-    Build {
-        system: &job.req.system,
-        name: drv_name(&job.req),
-        declared: declares(&job.features),
-        sources: job.sources.as_deref(),
-    }
-}
+/// The connected sessions by id: the oldest comes first.
+pub(super) type Rooms = Mutex<BTreeMap<u64, Arc<Room>>>;
 
-/// Whether a build declares big-parallel, as nixpkgs' builds that use
-/// every core do: the class whose runs, or prior, an unseen key takes.
-pub(super) fn declares(features: &[String]) -> bool {
-    features.iter().any(|f| f == "big-parallel")
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn as_f64(v: u64) -> f64 {
-    v as f64
-}
-
-/// A worker's size as it registered: its cores, else its agents (a
-/// worker predating the field), at least one, and the memory its builds
-/// may use. A worker can register 0 (no agents yet, an old one) and have
-/// idle agents later: as 0 cores it would be infinitely full, or NaN.
-pub(super) fn size_of(register: &Register) -> Size {
-    Size {
-        cores: f64::from(register.cores.unwrap_or(register.max_jobs).max(1)),
-        memory: register.build_memory.map(as_f64),
-    }
-}
-
-/// A build handed to a session and not yet settled: what it is expected
-/// to use, the clients it holds a share for, those waiting for it as it
-/// was placed (objective.rs), and its history key, which holds the key's
-/// other builds while the key has no run of its own
-/// (Placement::held_for_key).
-#[derive(Clone, Debug)]
-pub(super) struct Placed {
-    pub(super) demand: Demand,
-    pub(super) owners: Vec<Option<Arc<str>>>,
-    pub(super) key: Option<String>,
-    /// When it is expected to end: its dispatch and its expected seconds.
-    pub(super) ends: Option<Instant>,
-}
-
-/// A worker session as placement sees it.
-pub(super) struct Session {
-    pub(super) admission: Arc<Mutex<Admission>>,
-    pub(super) size: Size,
-    /// The builds handed to it and not yet settled, by build id.
-    pub(super) committed: HashMap<String, Placed>,
-    /// The builds, by id, that placement left elsewhere or to the asker
-    /// only for the load of this session's clientless builds (Rooms's
-    /// wants) since the clientless decider last read them.
-    pub(super) wants: HashMap<String, Arc<Replay>>,
-    /// Its CPU arbiter's leader and the builds it keeps frozen, by key,
-    /// as its latest heartbeat said (hub/state/clientless.rs).
-    pub(super) frozen_by: Option<(String, Vec<String>)>,
-    /// The build of a lost key it runs, alone (D4, state/take.rs).
-    pub(super) alone: Option<String>,
-}
-
-impl Session {
-    pub(super) fn load(&self) -> Demand {
-        (self.committed.values()).fold(Demand::default(), |sum, c| sum.plus(c.demand))
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Placement {
-    /// Each worker session, by session id.
-    pub(super) sessions: HashMap<u64, Session>,
-    /// What builds used, by key: the record's fold.
-    pub(super) history: History,
-    /// What follows builds of each key, learned from their dependants.
-    pub(super) downstream: Downstream,
-    /// Where the record's rows go; None where the hub holds no record.
-    pub(super) record: Option<Recorder>,
-    /// The session taking no new build until it is empty, for a lost key
-    /// waiting to run alone (D4, state/take.rs).
-    pub(super) drain: Option<u64>,
-    /// What the placed builds hold for each client.
-    pub(super) charges: Charges,
-}
-
-/// What a build placed on `s` holds of the farm: a worker that reports no
-/// memory counts none, in the total or a share.
-fn counted(s: &Session, d: Demand) -> Demand {
-    Demand {
-        memory: s.size.memory.map_or(0.0, |_| d.memory),
-        ..d
-    }
-}
-
-impl Placement {
-    pub(super) fn open(&mut self, id: u64, admission: Arc<Mutex<Admission>>, size: Size) {
-        let (committed, wants) = (HashMap::new(), HashMap::new());
-        let session = Session {
+impl Room {
+    pub(super) fn new(
+        admission: Arc<Mutex<Admission>>,
+        caps: WorkerCaps,
+        router: &Router,
+        cores: Option<u32>,
+        memory: Option<u64>,
+    ) -> Self {
+        let cores = cores.unwrap_or(caps.max_jobs).max(1);
+        Self {
             admission,
-            size,
-            committed,
-            wants,
-            frozen_by: None,
-            alone: None,
-        };
-        self.sessions.insert(id, session);
-    }
-
-    pub(super) fn close(&mut self, id: u64) {
-        if let Some(s) = self.sessions.remove(&id) {
-            for p in s.committed.values() {
-                self.charges.release(&p.owners, counted(&s, p.demand));
-            }
-        }
-        if self.drain == Some(id) {
-            self.drain = None;
+            caps,
+            router: router.clone(),
+            cores,
+            memory,
+            handing: AtomicBool::new(false),
+            wake: Notify::new(),
+            wants: Mutex::default(),
         }
     }
 
-    pub(super) fn expect(&self, job: &Job) -> Expected {
-        self.with_below(job, self.history.expect(&build_of(job)))
+    /// Whether its worker's last declaration left it a build to take.
+    pub(super) fn has_free(&self) -> bool {
+        self.admission.lock().unwrap().free > 0
     }
 
-    /// `e`, the history's expectation of `job`, with the running seconds
-    /// learned to follow `job` (downstream.rs), which the queue's order
-    /// reads (objective.rs).
-    fn with_below(&self, job: &Job, e: Expected) -> Expected {
-        let below = key_of(job).map_or(0.0, |k| self.downstream.below(&k));
-        Expected { below, ..e }
-    }
-
-    /// The least dominant share of the farm among the clients waiting for
-    /// `job` (objective.rs), as they held it while `job` waited: the charge
-    /// `job` holds from its take (state/take.rs) is not in it, as a build
-    /// resumed by key (take_job_by_key) holds none before its dispatch.
-    pub(super) fn share(&self, job: &Job) -> f64 {
-        let total = (self.sessions.values()).fold(Demand::default(), |t, s| {
-            t.plus(Demand {
-                cores: s.size.cores,
-                memory: s.size.memory.unwrap_or(0.0),
-            })
-        });
-        let own = (self.sessions.values()).find_map(|s| {
-            let p = s.committed.get(&job.id)?;
-            Some((p.owners.as_slice(), counted(s, p.demand)))
-        });
-        self.charges.least(job, total, own)
-    }
-
-    /// Whether `job` waits for its key: no run of the key has succeeded
-    /// with its usage measured, so `job`'s expectation is a guess (prefix,
-    /// class, prior, or no lower than a failed run's peak), and another
-    /// build of the key is taken and not settled. The end of that run ends
-    /// the wait, and a measured success ends the hold (History::ran). On
-    /// 2026-11-18 a batch guessed at 2-9 GiB used 29-44 GiB each, together.
-    pub(super) fn held_for_key(&self, job: &Job) -> bool {
-        let build = build_of(job);
-        let key = History::key_of(&build).filter(|_| !self.history.ran(&build));
-        let of_key = |c: &Placed| c.key.is_some() && c.key == key;
-        key.is_some() && (self.sessions.values()).any(|s| s.committed.values().any(of_key))
-    }
-
-    /// What `job` is expected to use: as a scan last read it, before it
-    /// asks (Placement::refresh), or afresh if it was never read.
-    pub(super) fn expected(&self, job: &Job) -> Expected {
-        match &job.expected_at {
-            Some(_) => job.expected,
-            None => self.expect(job),
-        }
-    }
-
-    /// Mark `job`'s expectation as read from the history now, as a
-    /// submit does, keeping it.
-    #[cfg(test)]
-    pub(super) fn stamp(&self, job: &mut Job) {
-        job.expected_at = Some(self.history.read(&build_of(job)).1);
-    }
-
-    /// Read `job`'s expectation afresh where what it read learned since.
-    /// Its path (`below`) is the one it was first read with, as it was
-    /// queued: the queue is kept in order by it (objective.rs, enqueue),
-    /// and a build is not moved in it.
-    pub(super) fn refresh(&self, job: &mut Job) {
-        if !job
-            .expected_at
-            .as_ref()
-            .is_some_and(|r| self.history.fresh(r))
-        {
-            let (e, r) = self.history.read(&build_of(job));
-            let e = match job.expected_at {
-                Some(_) => Expected {
-                    below: job.expected.below,
-                    ..e
-                },
-                None => self.with_below(job, e),
-            };
-            (job.expected, job.expected_at) = (e, Some(r));
-        }
-    }
-
-    /// `job`'s expected running seconds on worker `worker` (by name),
-    /// read from the history now (History::secs_on), not from the
-    /// expectation the job keeps: a refit since that was read counts. For
-    /// the dispatch log line.
-    pub(super) fn secs_on(&self, job: &Job, worker: &str) -> Option<f64> {
-        self.history.secs_on(&build_of(job), worker)
-    }
-
-    /// `job`'s seconds on a worker of factor 1 from its own runs, read
-    /// now (History::own_secs): the take's, for finish and short (rank.rs).
-    pub(super) fn own_secs(&self, job: &Job) -> Option<f64> {
-        self.history.own_secs(&build_of(job))
-    }
-
-    /// Worker `worker`'s speed factor, None if never compared
-    /// (History::measured_speed).
-    pub(super) fn measured_speed(&self, worker: &str) -> Option<f64> {
-        self.history.measured_speed(worker)
-    }
-
-    /// Learn from a finished run of `job`, and append it to the record,
-    /// in one step: the history stays the record's fold. The send never
-    /// waits. The run teaches speed as its dispatch decided (Teaching),
-    /// which the record keeps beside its row; its result, taught and
-    /// profile rows are committed together (record::taught_row).
-    pub(super) fn learn(&mut self, job: &Job, exit_code: i32, u: &BuildUsage, rest: Rest) {
-        let build = build_of(job);
-        let taught = rest.placed.quiet;
-        let on = (rest.worker.as_deref()).map(|worker| On { worker, taught });
-        self.history.record(&build, exit_code, u, on);
-        if let Some(key) = key_of(job).filter(|_| exit_code == 0 && !u.oom_killed) {
-            // A path's seconds are the build's, on a worker of factor 1,
-            // not those of the workers its runs happened to take.
-            let secs = self.history.unit_secs(&build).unwrap_or(0.0);
-            let outputs = job.req.outputs.values().cloned();
-            (self.downstream).learn(&key, secs, outputs, &job.req.input_paths);
-        }
-        let profile = (u.profile.as_ref()).map(|p| profile_row(rest.at_ms, &rest.id, p));
-        let source = (build.sources).map(|s| source_row(rest.at_ms, &rest.id, s));
-        let mut rows = vec![result_row(&build, exit_code, u, rest), taught_row(taught)];
-        rows.extend(profile.into_iter().chain(source));
-        self.append(rows);
-    }
-
-    /// Hand `rows` to the record's writer as one, if there is one.
-    pub(super) fn append(&self, rows: Vec<Row>) {
-        if let Some(record) = &self.record {
-            record.send_all(rows);
-        }
-    }
-
-    /// `job` went to `session`, `alone` if its key is lost: its expected
-    /// demand counts there until it settles. The session's room with it.
-    pub(super) fn dispatched(&mut self, session: u64, job: &Job, alone: bool) -> Option<Room> {
-        let key = History::key_of(&build_of(job));
-        let s = self.sessions.get_mut(&session)?;
-        // A take commits a build to its session (state/take.rs) and its
-        // dispatch (dispatch, below) again: the second replaces the first,
-        // whose charge goes, so a build holds one charge until it settles.
-        if let Some(old) = s.committed.remove(&job.id) {
-            self.charges.release(&old.owners, counted(s, old.demand));
-        }
-        let (demand, owners) = (job.expected.demand, objective::owners(job));
-        self.charges.charge(&owners, counted(s, demand));
-        let ends = (job.expected.secs).map(|s| Instant::now() + Duration::from_secs_f64(s));
-        let placed = Placed {
-            demand,
-            owners,
-            key,
-            ends,
-        };
-        s.committed.insert(job.id.clone(), placed);
-        if alone {
-            s.alone = Some(job.id.clone());
-        }
-        Some(room(session, s))
-    }
-
-    /// The build left its worker: finished, failed, requeued or given up.
-    pub(super) fn settled(&mut self, session: u64, build_id: &str) {
-        if let Some(s) = self.sessions.get_mut(&session) {
-            if let Some(p) = s.committed.remove(build_id) {
-                self.charges.release(&p.owners, counted(s, p.demand));
-            }
-            if s.alone.as_deref() == Some(build_id) {
-                s.alone = None;
-            }
-        }
-    }
-
-    /// Session `id` asked for work: a lost key it serves waits for room
-    /// (`wants`), or none does. With no session draining, it drains: it
-    /// takes no new build until it is empty, and then the lost key's. It
-    /// drains no longer once no lost key it serves waits.
-    pub(super) fn drain_for(&mut self, id: u64, wants: bool) {
-        match self.drain {
-            None if wants => self.drain = Some(id),
-            Some(d) if d == id && !wants => self.drain = None,
-            _ => {}
-        }
-    }
-
-    /// Of session `id`: whether it holds a build, and one alone (D4).
-    pub(super) fn residence(&self, id: u64) -> (bool, bool) {
-        let s = self.sessions.get(&id);
-        let busy = s.is_some_and(|s| !s.committed.is_empty());
-        (busy, s.is_some_and(|s| s.alone.is_some()))
-    }
-
-    pub(super) fn rooms(&self) -> Vec<Room> {
-        (self.sessions.iter()).map(|(id, s)| room(*id, s)).collect()
-    }
-
-    /// Every session's room as session `asker` asks for work, with what
-    /// its builds of `clientless`, those the clientless rule may give
-    /// up, hold of its load.
-    pub(super) fn rooms_for(&self, asker: u64, clientless: &HashSet<String>) -> Rooms {
-        let rooms = self.sessions.iter().map(|(id, s)| {
-            let theirs = s.committed.iter().filter(|(b, _)| clientless.contains(*b));
-            let only_clientless =
-                !s.committed.is_empty() && theirs.clone().count() == s.committed.len();
-            Room {
-                clientless: theirs.fold(Demand::default(), |sum, (_, c)| sum.plus(c.demand)),
-                only_clientless,
-                ..room(*id, s)
-            }
-        });
-        Rooms::new(asker, rooms.collect())
+    /// The builds with a client that its builds with no client kept from
+    /// it since the last call.
+    pub(super) fn take_wants(&self) -> HashMap<String, Arc<Replay>> {
+        mem::take(&mut *self.wants.lock().unwrap())
     }
 }
 
-fn room(id: u64, s: &Session) -> Room {
-    Room {
-        id,
-        idle: s.admission.lock().unwrap().idle(),
-        size: s.size,
-        load: s.load(),
-        clientless: Demand::default(),
-        empty: s.committed.is_empty(),
-        only_clientless: false,
+/// How builds of `a` on a size of `a_size` compare with builds of `b`
+/// on `b_size`: milli-cores on milli-cores, or bytes on bytes. Builds
+/// on a size of 0 are the fullest, unless there are none.
+pub(super) fn fuller((a, a_size): (u64, u64), (b, b_size): (u64, u64)) -> cmp::Ordering {
+    if a == 0 || b == 0 {
+        return a.cmp(&b);
     }
+    let on = |builds: u64, size: u64| u128::from(builds) * u128::from(size);
+    on(a, b_size).cmp(&on(b, a_size))
 }
 
-/// Count `job`'s expected demand against worker session `to` (id and
-/// name); log the dispatch and append its record row: the declaration,
-/// features, other serving workers with an idle agent, expected use, and
-/// the worker's size and load with it (the line adds the worker's speed
-/// and the build's seconds there). Over-memory is logged: a build larger
-/// than every worker serving it goes to the largest once it is empty
-/// (Room::admits). Returns whether its run teaches speed (Teaching).
-pub(super) fn dispatch(
-    state: &HubState,
-    to: (u64, &str),
+/// What session `to` taking `job`, taken to use `e`, finds: how many
+/// other sessions that serve it have an idle slot, its own load with
+/// it in milli-cores and bytes, its memory and its cores.
+pub(super) fn placed(
+    rooms: &Rooms,
+    to: u64,
     job: &Job,
-    resumed: bool,
-    admission: &Mutex<Admission>,
-) -> Teaching {
-    let (capacity, assignments, free, sent) = {
-        let a = admission.lock().unwrap();
-        (a.capacity, a.assignments, a.free, a.sent)
+    e: &Expected,
+) -> (u64, (u64, u64), Option<u64>, Option<u32>) {
+    let rooms = rooms.lock().unwrap();
+    let idle = |r: &Room| r.admission.lock().unwrap().idle().unwrap_or(0) > 0;
+    let serves = |r: &Room| r.caps.serves(&job.req.system, &job.features);
+    let others = rooms.iter().filter(|(id, _)| **id != to);
+    let others = others.filter(|(_, r)| idle(r) && serves(r)).count();
+    let elsewhere = u64::try_from(others).unwrap_or(u64::MAX);
+    let Some(room) = rooms.get(&to) else {
+        return (elsewhere, (e.milli, e.bytes), None, None);
     };
-    let e = job.expected;
-    let (idle_elsewhere, room, record, p, secs_on, speed) = {
-        let workers = state.worker_caps.lock().unwrap();
-        let mut placement = state.placement.lock().unwrap();
-        let p = Priority::of(job, placement.share(job), Instant::now());
-        let room = placement.dispatched(to.0, job, state.lost.has(&job.key));
-        let serves = |r: &&Room| {
-            (workers.get(&r.id)).is_some_and(|c| c.serves(&job.req.system, &job.features))
-        };
-        let rooms = placement.rooms();
-        let idle = rooms.iter().filter(|r| r.id != to.0 && r.idle > 0);
-        let idle = idle.filter(serves).count();
-        let (secs_on, speed) = (placement.secs_on(job, to.1), placement.history.speed(to.1));
-        (idle, room, placement.record.clone(), p, secs_on, speed)
-    };
-    let load = room.as_ref().map(|r| r.load);
-    let memory = room.as_ref().and_then(|r| r.size.memory);
-    let placed = Teaching {
-        quiet: !resumed
-            && (room.as_ref()).is_some_and(|r| quiet(r.load.cores, e.demand.cores, r.size.cores)),
-    };
-    if let Some(record) = record {
-        let values = vec![
-            Value::Integer(now_ms()),
-            job.id.clone().into(),
-            job.key.clone().into(),
-            to.1.to_owned().into(),
-            val(drv_name(&job.req).map(str::to_owned)),
-            resumed.into(),
-            capacity.into(),
-            assignments.map_or(Value::Null, int),
-            free.into(),
-            int(sent),
-            job.features.join(",").into(),
-            int(u64::try_from(idle_elsewhere).unwrap_or(u64::MAX)),
-            e.level.name().to_owned().into(),
-            int(bytes(e.demand.memory)),
-            e.demand.cores.into(),
-            val(e.secs),
-            e.oom.into(),
-            load.map_or(Value::Null, |l| int(bytes(l.memory))),
-            val(load.map(|l| l.cores)),
-            memory.map_or(Value::Null, |m| int(bytes(m))),
-            val(room.as_ref().map(|r| r.size.cores)),
-        ];
-        record.send(Row {
-            table: "dispatch",
-            values,
-        });
-    }
-    tracing::info!(
-        id = job.id,
-        worker = to.1,
-        drv = drv_name(&job.req).unwrap_or_default(),
-        resumed,
-        capacity,
-        assignments,
-        free,
-        sent,
-        features = job.features.join(","),
-        idle_elsewhere,
-        learned = e.level.name(),
-        expect_mem = bytes(e.demand.memory),
-        expect_cores = round3(e.demand.cores),
-        expect_secs = e.secs.map(round3),
-        expect_below = round3(e.below),
-        share = round3(p.share),
-        path = round3(p.path),
-        waited = round3(p.wait),
-        speed = round3(speed),
-        expect_secs_on = secs_on.map(round3),
-        oom_runs = e.oom,
-        load_mem = load.map(|l| bytes(l.memory)),
-        load_cores = load.map(|l| round3(l.cores)),
-        memory = memory.map(bytes),
-        cores = room.as_ref().map(|r| r.size.cores),
-        "dispatching build"
+    let builds = room.router.builds.lock().unwrap();
+    let milli = builds.values().map(|b| b.weight);
+    let bytes = builds.values().map(|b| b.bytes);
+    let load = (
+        milli.fold(e.milli, u64::saturating_add),
+        bytes.fold(e.bytes, u64::saturating_add),
     );
-    if let (Some(load), Some(memory)) = (load, memory)
-        && load.memory > memory
-    {
-        tracing::info!(
-            id = job.id,
-            worker = to.1,
-            load_mem = bytes(load.memory),
-            memory = bytes(memory),
-            "placed over predicted memory"
-        );
+    (elsewhere, load, room.memory, Some(room.cores))
+}
+
+/// Every session looks at the queue again.
+pub(super) fn wake_all(rooms: &Rooms) {
+    let rooms = rooms.lock().unwrap();
+    for room in rooms.values() {
+        room.wake.notify_one();
     }
-    placed
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-pub(super) fn bytes(memory: f64) -> u64 {
-    memory.max(0.0) as u64
+/// Tell the clients of a build its session just took. While that
+/// waits on a stalled client the session takes no further build, so
+/// none is left to it and the others look again.
+pub(super) async fn hand_over(rooms: &Rooms, room: &Room, publish: impl Future<Output = ()>) {
+    let mut publish = pin!(publish);
+    let first = poll_fn(|cx| Poll::Ready(publish.as_mut().poll(cx))).await;
+    if first.is_pending() {
+        room.handing.store(true, Ordering::SeqCst);
+        wake_all(rooms);
+        publish.await;
+        room.handing.store(false, Ordering::SeqCst);
+    }
 }
 
-/// `x` to three decimals, for a log line.
-pub(super) fn round3(x: f64) -> f64 {
-    (x * 1000.0).round() / 1000.0
+/// A session as one scan counts it: its idle slots and what its
+/// builds weigh in milli-cores and in bytes, with the builds this
+/// scan left it.
+#[derive(Clone)]
+struct Seat {
+    id: u64,
+    room: Arc<Room>,
+    asks: bool,
+    idle: u32,
+    builds: u64,
+    bytes: u64,
+    /// Its worker's speed factor, where it was compared with another.
+    speed: Option<f64>,
+    /// Of its builds' milli-cores and bytes, what those the clientless
+    /// decider may give up weigh.
+    clientless: u64,
+    clientless_bytes: u64,
+    /// Its worker declared a running-time limit: it admits by memory.
+    limited: bool,
+    /// It holds a build, routed or left it by this scan.
+    holds: bool,
+    /// Each routed build's expected end and bytes.
+    ends: Vec<(Option<Instant>, u64)>,
+    /// Each routed build's id and bytes.
+    ids: Vec<(String, u64)>,
+}
+
+/// How long a build of `unit` seconds at factor 1 takes on a worker
+/// of factor `speed` that its builds with it fill as `full` says (a
+/// load on a size, of cores or of memory): its seconds there, times
+/// one plus that fullness.
+#[allow(clippy::cast_precision_loss)]
+fn finish(unit: f64, speed: f64, (load, size): (u64, u64)) -> f64 {
+    unit / speed * (1.0 + load as f64 / size as f64)
+}
+
+impl Seat {
+    /// Whether it admits a build of `bytes`: its builds' bytes and these
+    /// fit its memory, or it holds nothing and is the largest of the
+    /// limited seats serving the build. One with no limit or no memory
+    /// reported admits any.
+    fn admits(&self, bytes: u64, largest: Option<u64>) -> bool {
+        let fits = |m: u64| self.bytes.saturating_add(bytes) <= m;
+        let alone = |m: u64| !self.holds && largest.is_none_or(|l| m >= l);
+        !self.limited || self.room.memory.is_none_or(|m| fits(m) || alone(m))
+    }
+
+    /// The seat with the builds the clientless decider may give up given
+    /// up (integration's Room::freed): their milli-cores and bytes off.
+    fn without_clientless(&self) -> Self {
+        Self {
+            room: self.room.clone(),
+            builds: self.builds.saturating_sub(self.clientless),
+            bytes: self.bytes.saturating_sub(self.clientless_bytes),
+            clientless: 0,
+            clientless_bytes: 0,
+            ends: Vec::new(),
+            ids: Vec::new(),
+            ..*self
+        }
+    }
+
+    /// The seat with its routed builds in `open` given up (the clientless
+    /// rule's): their bytes off, and empty if they were all it routed.
+    fn freed(&self, open: &HashSet<String>) -> Self {
+        let given_up = |(id, _): &&(String, u64)| open.contains(id);
+        let off = (self.ids.iter().filter(given_up)).map(|(_, b)| *b);
+        Self {
+            bytes: self.bytes.saturating_sub(off.fold(0, u64::saturating_add)),
+            holds: !self.ids.iter().all(|b| given_up(&b)),
+            ..self.clone()
+        }
+    }
+
+    /// When it is expected to have room for `bytes`, from `now`: as its
+    /// builds end, by their expected ends, enough of them (all, for a
+    /// build larger than it), and the bytes left beside it then. None
+    /// where a build that must end has no expected end.
+    fn frees(&self, bytes: u64, now: Instant) -> Option<(Instant, i128)> {
+        let m = self.room.memory?;
+        let routed: u64 = self.ends.iter().map(|e| e.1).sum();
+        let mut need = i128::from(routed) + i128::from(bytes) - i128::from(m);
+        let mut ends = self.ends.clone();
+        ends.sort_by_key(|(end, _)| (end.is_none(), *end));
+        let mut at = now;
+        for (end, b) in ends {
+            if need <= 0 {
+                break;
+            }
+            at = at.max(end?);
+            need -= i128::from(b);
+        }
+        Some((at, -need))
+    }
+}
+
+/// A seat kept for a build that waited AGE: its shadow start
+/// (Seat::frees; None, unknown) and the bytes left beside it then.
+struct Kept {
+    shadow: Option<Instant>,
+    beside: i128,
+}
+
+impl Kept {
+    /// Whether a later build of `bytes` expected to run `secs` may go
+    /// first (EASY's backfill): only before the shadow start, and only if
+    /// it ends by then or fits beside the kept build.
+    fn backfills(&self, bytes: u64, secs: Option<f64>, now: Instant) -> bool {
+        let ends = |s: Instant| secs.is_some_and(|x| now + Duration::from_secs_f64(x) <= s);
+        (self.shadow.filter(|s| *s > now))
+            .is_some_and(|s| ends(s) || i128::from(bytes) <= self.beside)
+    }
+}
+
+/// One session's look at the queue. A session whose slots are all busy leaves a build to one with
+/// an idle slot, and one with an idle slot to one where it would finish sooner or whose builds
+/// weigh less per core, or less on its memory if that is the more (`keeps`), memory where all with
+/// an idle slot registered theirs. One whose worker does not tell its idle slots is full.
+pub(super) struct Scan<'a> {
+    /// Keys the asking session holds: those builds are its own.
+    own: Option<&'a HashSet<String>>,
+    used: &'a Used,
+    /// Empty unless the asking session tells its idle slots.
+    seats: Vec<Seat>,
+    /// Why the last build it left was left, as its log line says.
+    pub(super) why: &'static str,
+    /// The builds it left at their first pass: id, to whom and why.
+    pub(super) left: Vec<(String, String, &'static str)>,
+    /// The keys of the builds sessions with a limit take or route.
+    held: HashSet<String>,
+    now: Instant,
+    /// Seats kept by this scan, by index, for the builds that waited AGE.
+    kept: HashMap<usize, Kept>,
+    /// Set by `takes`: the build's GRACE since its first pass is over
+    /// (it is left no more); whether `keeps` left it to another seat.
+    graced: bool,
+    left_it: bool,
+}
+
+impl<'a> Scan<'a> {
+    /// `open`: the builds the clientless decider may give up now.
+    /// `limits`: each session's declared running-time limit.
+    pub(super) fn new(
+        rooms: &Rooms,
+        used: &'a Used,
+        asker: u64,
+        own: Option<&'a HashSet<String>>,
+        open: &HashSet<String>,
+        limits: &HashMap<u64, Option<Duration>>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            own,
+            ..Self::read(rooms, used, Some(asker), open, limits, now)
+        }
+    }
+
+    /// Every session, as the clientless rule reads them (state/clientless.rs).
+    pub(super) fn all(
+        rooms: &Rooms,
+        used: &'a Used,
+        limits: &HashMap<u64, Option<Duration>>,
+        now: Instant,
+    ) -> Self {
+        Self::read(rooms, used, None, &HashSet::new(), limits, now)
+    }
+
+    fn read(
+        rooms: &Rooms,
+        used: &'a Used,
+        asker: Option<u64>,
+        open: &HashSet<String>,
+        limits: &HashMap<u64, Option<Duration>>,
+        now: Instant,
+    ) -> Self {
+        let rooms = rooms.lock().unwrap();
+        let idle_of = |r: &Room| r.admission.lock().unwrap().idle();
+        let mut seats = Vec::new();
+        if asker.is_none_or(|a| rooms.get(&a).is_some_and(|a| idle_of(a).is_some())) {
+            for (id, room) in &*rooms {
+                if !room.handing.load(Ordering::SeqCst) {
+                    let builds = room.router.builds.lock().unwrap();
+                    let bytes = builds.values().map(|b| b.bytes);
+                    let open = builds.iter().filter(|(b, _)| open.contains(*b));
+                    let (clientless, clientless_bytes) = open.fold((0, 0), |(w, m), (_, b)| {
+                        (w + b.weight, u64::saturating_add(m, b.bytes))
+                    });
+                    seats.push(Seat {
+                        id: *id,
+                        room: room.clone(),
+                        asks: Some(*id) == asker,
+                        idle: idle_of(room).unwrap_or(0),
+                        builds: builds.values().map(|b| b.weight).sum(),
+                        bytes: bytes.fold(0, u64::saturating_add),
+                        speed: used.speed(&room.caps.name),
+                        clientless,
+                        clientless_bytes,
+                        limited: limits.get(id).is_some_and(Option::is_some),
+                        holds: !builds.is_empty(),
+                        ends: builds.values().map(|b| (b.ends, b.bytes)).collect(),
+                        ids: builds.iter().map(|(id, b)| (id.clone(), b.bytes)).collect(),
+                    });
+                }
+            }
+        }
+        let mut held = HashSet::new();
+        let limited = |id: &u64| limits.get(id).is_some_and(Option::is_some);
+        for room in rooms.iter().filter_map(|(id, r)| limited(id).then_some(r)) {
+            let builds = room.router.builds.lock().unwrap();
+            held.extend(builds.values().filter_map(|b| b.key.clone()));
+            held.extend(room.router.taking.lock().unwrap().clone());
+        }
+        Self {
+            own: None,
+            used,
+            seats,
+            why: "",
+            left: Vec::new(),
+            held,
+            now,
+            kept: HashMap::new(),
+            graced: false,
+            left_it: false,
+        }
+    }
+
+    /// Whether the asking session takes `job` if it comes to it; if not,
+    /// the session it is left to has a slot less and a build more, and is
+    /// woken and the leave told in `left` if `first`. A session with an
+    /// idle slot that would take it bar its clientless builds wants it.
+    /// With no idle seat admitting it (Seat::admits) nor the asker, it
+    /// waits; past AGE the limited seat with room soonest keeps it, one
+    /// build a seat, later ones only as EASY backfill (Mu'alem, Feitelson).
+    pub(super) fn keeps(&mut self, job: &Job, first: bool) -> bool {
+        if self.own.is_some_and(|keys| keys.contains(&job.key)) {
+            return true;
+        }
+        if self.held_for_key(job) {
+            return false;
+        }
+        let e = self.used.expected_of(&job.req, job.sources.as_deref());
+        let (more, bytes, secs) = (e.milli, e.bytes, e.secs);
+        let serves = |s: &Seat| s.room.caps.serves(&job.req.system, &job.features);
+        let largest = self.largest(job);
+        let asker = self.seats.iter().position(|s| s.asks);
+        let kept = asker.and_then(|i| self.kept.get(&i));
+        if kept.is_some_and(|k| !k.backfills(bytes, secs, self.now)) {
+            return false;
+        }
+        let free = |s: &Seat| s.idle > 0 && serves(s) && s.admits(bytes, largest);
+        let sized = |s: &Seat| !free(s) || s.room.memory.is_some();
+        let by_memory = self.seats.iter().all(sized);
+        // With the build: milli-cores on those of its cores, or its
+        // bytes on its memory where they are the larger part of it.
+        let full = |s: &Seat| {
+            let on_cores = (s.builds + more, u64::from(s.room.cores) * 1000);
+            let memory = s.room.memory.filter(|_| by_memory);
+            let on_memory = memory.map(|m| (s.bytes.saturating_add(bytes), m));
+            let larger = |m| cmp::max_by(on_cores, m, |a, b| fuller(*a, *b));
+            on_memory.map_or(on_cores, larger)
+        };
+        // The build's seconds, where every free session's worker has a
+        // factor: the order is then by where it would finish first.
+        let timed = |s: &Seat| !free(s) || s.speed.is_some();
+        let unit = self.used.secs(&job.req);
+        let unit = unit.filter(|_| self.seats.iter().all(timed));
+        let factor = |s: &Seat| s.speed.filter(|_| free(s));
+        let slowest = self.seats.iter().filter_map(factor);
+        let slowest = slowest.fold(f64::INFINITY, f64::min);
+        // A short build: not where the worker's builds with it exceed
+        // its cores or its memory, not on a worker faster than the
+        // slowest tier.
+        let avoid = |speed: f64, (load, size): (u64, u64)| (load > size, speed > slowest * TIER);
+        let order = |a: &Seat, b: &Seat| {
+            let (a_full, b_full) = (full(a), full(b));
+            match (unit, a.speed, b.speed) {
+                (Some(unit), Some(a_speed), Some(b_speed)) if unit < SHORT => {
+                    let a_avoid = avoid(a_speed, a_full);
+                    let b_avoid = avoid(b_speed, b_full);
+                    a_avoid.cmp(&b_avoid).then(fuller(a_full, b_full))
+                }
+                (Some(unit), Some(a_speed), Some(b_speed)) => {
+                    finish(unit, a_speed, a_full).total_cmp(&finish(unit, b_speed, b_full))
+                }
+                _ => fuller(a_full, b_full),
+            }
+        };
+        // Of equals the asker, then the first, which is the oldest.
+        let seats = self.seats.iter().enumerate().filter(|(_, s)| free(s));
+        let least = seats.min_by(|(_, a), (_, b)| order(a, b).then(b.asks.cmp(&a.asks)));
+        // A seat with an idle slot that would take the build were its
+        // builds with no client given up, and does not, wants them given
+        // up (as integration's Rooms::passes, rank.rs lost_only_to_them).
+        if let Some((won, win)) = least {
+            for (i, s) in self.seats.iter().enumerate().filter(|(_, s)| free(s)) {
+                let freed = s.without_clientless();
+                if i != won && order(&freed, win).is_lt() && !order(s, win).is_lt() {
+                    let mut wants = s.room.wants.lock().unwrap();
+                    wants.insert(job.id.clone(), job.replay.clone());
+                }
+            }
+        }
+        let Some((at, seat)) = least.filter(|(_, s)| !s.asks) else {
+            if asker.is_none_or(|i| self.seats[i].admits(bytes, largest)) {
+                return true;
+            }
+            self.keep_aged(job, bytes, largest);
+            return false;
+        };
+        // Past its GRACE a build is left no more: the asker takes it
+        // where its seat admits it. A wait for room is no pass (takes).
+        if self.graced && asker.is_some_and(|i| self.seats[i].admits(bytes, largest)) {
+            return true;
+        }
+        self.left_it = true;
+        // What of the order put it before the asker's own seat.
+        self.why = match self.seats.iter().find(|s| s.asks).filter(|s| free(s)) {
+            None => "an idle agent",
+            Some(mine) => match (unit, seat.speed, mine.speed) {
+                (Some(unit), Some(its), Some(my)) if unit < SHORT => {
+                    let it = avoid(its, full(seat));
+                    let me = avoid(my, full(mine));
+                    if it.0 != me.0 {
+                        "it fits"
+                    } else if it.1 != me.1 {
+                        "a slower worker's tier"
+                    } else {
+                        "less full"
+                    }
+                }
+                (Some(_), Some(_), Some(_)) => "it finishes first",
+                _ => "less full",
+            },
+        };
+        if first {
+            let to = seat.room.caps.name.clone();
+            self.left.push((job.id.clone(), to, self.why));
+        }
+        let seat = &mut self.seats[at];
+        seat.idle -= 1;
+        seat.builds += more;
+        seat.bytes = seat.bytes.saturating_add(bytes);
+        seat.holds = true;
+        if first {
+            seat.room.wake.notify_one();
+        }
+        false
+    }
+
+    /// Past AGE, `job` of `bytes`, which no seat admits, keeps the
+    /// limited seat serving it with room for it soonest (Seat::frees; a
+    /// tie, the first) that keeps no build yet, as integration's waits.
+    fn keep_aged(&mut self, job: &Job, bytes: u64, largest: Option<u64>) {
+        let serves = |s: &Seat| s.room.caps.serves(&job.req.system, &job.features);
+        let aged = self.now.saturating_duration_since(job.queued_at) >= AGE;
+        if aged {
+            let fit = |m: u64| bytes <= m || Some(m) == largest;
+            let fits = |s: &Seat| s.limited && serves(s) && s.room.memory.is_some_and(fit);
+            let soonest = (self.seats.iter().enumerate())
+                .filter(|(i, s)| fits(s) && !self.kept.contains_key(i))
+                .map(|(i, s)| (s.frees(bytes, self.now), i))
+                .min_by_key(|(start, i)| (start.is_none(), start.map(|s| s.0), *i));
+            if let Some((start, i)) = soonest {
+                let (shadow, beside) = start.map_or((None, 0), |(s, b)| (Some(s), b));
+                self.kept.insert(i, Kept { shadow, beside });
+            }
+        }
+    }
+
+    /// A key with no measured success goes one build at a time: whether
+    /// `job`'s is taken or routed by a session with a limit.
+    fn held_for_key(&self, job: &Job) -> bool {
+        let key = Used::key(&job.req).filter(|_| !self.used.succeeded(&job.req));
+        key.is_some_and(|k| self.held.contains(&k))
+    }
+
+    /// The most memory of the seats serving `job` that admit by memory.
+    fn largest(&self, job: &Job) -> Option<u64> {
+        let serves = |s: &Seat| s.room.caps.serves(&job.req.system, &job.features);
+        let serving = self.seats.iter().filter(|s| s.limited && serves(s));
+        serving.filter_map(|s| s.room.memory).max()
+    }
+
+    /// Whether session `id` would take `job` were a slot free there: it
+    /// is not held for its key, and the session admits it by memory
+    /// (Seat::admits); one this scan did not read admits any.
+    pub(super) fn would_take(&self, job: &Job, id: u64) -> bool {
+        let (bytes, largest) = (self.used.peak(&job.req), self.largest(job));
+        let seat = self.seats.iter().find(|s| s.id == id);
+        !self.held_for_key(job) && seat.is_none_or(|s| s.admits(bytes, largest))
+    }
+
+    /// Whether session `at` would admit `job` were its builds in `open`
+    /// given up (Seat::freed). Not one held for its key.
+    pub(super) fn wants_memory(&self, job: &Job, at: u64, open: &HashSet<String>) -> bool {
+        let (bytes, largest) = (self.used.peak(&job.req), self.largest(job));
+        let seat = self.seats.iter().find(|s| s.id == at);
+        seat.is_some_and(|s| s.freed(open).admits(bytes, largest)) && !self.held_for_key(job)
+    }
+}
+
+/// How long after it was first passed over a build may be passed over
+/// again: the woken session's time to take it, not a wait for room.
+pub(super) const GRACE: Duration = Duration::from_secs(2);
+
+impl Scan<'_> {
+    /// Whether the asking session takes `job`: as `keeps` says, but a
+    /// build first left to another session since it queued is left
+    /// again only within GRACE of that pass; after, the asker takes it
+    /// where its seat admits it. A build left keeps when that first was;
+    /// only that first pass is told in `left` and wakes the session it is
+    /// left to. A build that waits for room is not passed over.
+    pub(super) fn takes(&mut self, job: &mut Job) -> bool {
+        let now = tokio::time::Instant::now().into_std();
+        self.graced = job
+            .deferred
+            .is_some_and(|at| now.duration_since(at) >= GRACE);
+        self.left_it = false;
+        let keeps = self.keeps(job, job.deferred.is_none());
+        if self.left_it {
+            job.deferred.get_or_insert(now);
+        }
+        keeps
+    }
 }

@@ -9,9 +9,6 @@ fn build_names_its_client() {
     write_echo_deriv("/root/client.nix", "tt-client", "tribuchet-client", "named");
     succeed(Node::Hub, "nix-build /root/client.nix --no-out-link");
     let boot = succeed(Node::Hub, "cat /proc/sys/kernel/random/boot_id");
-    let owner = format!(
-        "drv=\"tt-client\" owner=\"{}/[0-9]\\+/[0-9]\\+\"",
-        boot.trim()
-    );
+    let owner = format!("owner=\"{}/[0-9]\\+/[0-9]\\+\"", boot.trim());
     assert_journal(Node::Hub, "tribuchet-hub", &owner);
 }

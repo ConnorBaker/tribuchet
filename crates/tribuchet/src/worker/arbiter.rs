@@ -2,23 +2,20 @@
 //! The oldest parallel build (by its persisted start; ties by key) leads;
 //! while it keeps every CPU busy, the other parallel builds are frozen,
 //! thawing at the first 200 ms sample it leaves slack or ends, however
-//! long that is: no bound on a build's frozen time. Always on,
-//! with no way to turn it off, wherever the kernel counts each cgroup's
-//! frozen time (cgroup.stat.local frozen_usec, Linux 6.18), which the
-//! builds' running time needs: on a host
-//! without that count it is off, and the worker says so at start. Every
-//! build with a cgroup of its own takes part, whatever it declares.
-//! Builds are not held frozen that together pin more than the
-//! memory caps above them, or the host, leave room for ([`memory`]).
-//! Frozen time counts toward neither a build's timeout nor its
-//! max-silent-time ([`Tracking::frozen`]), its client's or the worker's
-//! own. The worker freezes and thaws a build only through the
-//! write-only handle on its cgroup.freeze that the build's agent sends
-//! with the lease, and opens none itself (the module's worker, not root,
-//! cannot). A build whose agent sends none is not frozen. The agent thaws
-//! the build when the lease ends, so no freeze outlives the worker that
-//! made it, and the worker unit's ExecStopPost thaws every build as root
-//! once the worker has exited, should an agent not.
+//! long that is: no bound on a build's frozen time. Always on, with no
+//! way to turn it off, wherever the kernel counts each cgroup's frozen
+//! time (cgroup.stat.local frozen_usec, Linux 6.18), which the builds'
+//! running time needs ([`super::frozen`]): on a host without that count
+//! it is off, and the worker says so at start. Every build with a cgroup
+//! of its own takes part, whatever it declares. Builds are not held
+//! frozen that together pin more than the memory caps above them, or the
+//! host, leave room for ([`memory`]). The worker freezes and thaws a
+//! build only through the write-only handle on its cgroup.freeze that
+//! the build's agent sends with the lease, and opens none itself (a
+//! worker that is not root cannot). A build whose agent sends none is
+//! not frozen. The agent thaws the build when the lease ends, so no
+//! freeze outlives the worker that made it; and should the sampling
+//! thread end, it thaws every build and the arbiter is off from then on.
 
 mod memory;
 mod policy;
@@ -31,27 +28,28 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::errors::chain;
+use crate::errors::{Result, chain};
 use crate::proto::{BuildProfile, Heartbeat};
+use crate::worker::frozen::{build_cgroup, frozen_usec};
 use crate::worker::resume::ResumeState;
 use policy::{Action, Policy};
-
-pub(crate) use sample::{frozen_usec, subgroups};
 
 const SAMPLE_EVERY: Duration = Duration::from_millis(200);
 /// Samples in the demand mean: one second.
 const WINDOW: usize = 5;
-/// A throttled build took 1.05 s to reach frozen in one measurement;
-/// uninterruptible sleep can take longer.
+/// How long a freeze asked for may take to be reached before it is
+/// undone; uninterruptible sleep can delay it.
 const FREEZE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct Arbiter {
-    enabled: bool,
+    /// Samples and freezes; false on a host that counts no frozen time,
+    /// and once the sampling thread has ended.
+    enabled: AtomicBool,
     /// A build with a cgroup came without a handle, which is said once.
     unhandled: AtomicBool,
     state: Mutex<State>,
@@ -123,29 +121,12 @@ impl Tracked {
 }
 
 /// Untracks its build when its supervision ends.
-pub(super) struct Tracking {
+pub(super) struct Untrack {
     arbiter: Arc<Arbiter>,
     key: String,
-    /// The most frozen time read so far, in µs.
-    most_usec: AtomicU64,
 }
 
-impl Tracking {
-    /// The build's frozen time so far, by its cgroup's own count (zero
-    /// where none is kept): not running time, which alone counts toward
-    /// its build timeout and max-silent-time. The count never falls: one
-    /// that cannot be read now is what it was.
-    pub(super) fn frozen(&self) -> Duration {
-        let cgroup = self
-            .arbiter
-            .lock()
-            .builds
-            .get(&self.key)
-            .and_then(|t| t.cgroup.clone());
-        let us = cgroup.as_deref().and_then(frozen_usec).unwrap_or(0);
-        Duration::from_micros(self.most_usec.fetch_max(us, Ordering::Relaxed).max(us))
-    }
-
+impl Untrack {
     /// The build's profile, for its usage report once it has exited: a
     /// last sample takes it to now, so that its CPU times sum to its
     /// cgroup's.
@@ -162,9 +143,29 @@ impl Tracking {
     }
 }
 
-impl Drop for Tracking {
+impl Drop for Untrack {
     fn drop(&mut self) {
         self.arbiter.lock().builds.remove(&self.key);
+    }
+}
+
+/// Stops the arbiter when the sampling ends, however it ends: the
+/// sampling thread is the only thawer while the worker lives.
+struct StopAtEnd<'a>(&'a Arbiter);
+
+impl Drop for StopAtEnd<'_> {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Sample and decide at each time `wait` returns, for good; if that
+/// ends (a panic), no build is left frozen and the arbiter is off.
+fn run(arbiter: &Arbiter, mut wait: impl FnMut() -> Instant) {
+    let _stop = StopAtEnd(arbiter);
+    loop {
+        let now = wait();
+        arbiter.tick(now);
     }
 }
 
@@ -179,23 +180,32 @@ impl Arbiter {
             .release()
             .to_string_lossy()
             .into_owned();
-        if let Err(e) = sample::require_frozen_time(&cgroup, &release) {
-            tracing::warn!("CPU arbiter off on this host: {}", chain(&e));
-            return Self::off();
-        }
+        let counted = sample::require_frozen_time(&cgroup, &release).map_err(|e| *e);
         let ncpus = thread::available_parallelism()
             .ok()
             .and_then(|n| u32::try_from(n.get()).ok())
             .unwrap_or(1);
+        Self::start(counted, ncpus, || {
+            thread::sleep(SAMPLE_EVERY);
+            Instant::now()
+        })
+    }
+
+    /// An arbiter for `ncpus` CPUs sampling at each time `wait` returns,
+    /// on its own thread; off, saying why, unless frozen time is `counted`.
+    fn start(
+        counted: Result<()>,
+        ncpus: u32,
+        wait: impl FnMut() -> Instant + Send + 'static,
+    ) -> Arc<Self> {
+        if let Err(e) = counted {
+            tracing::warn!("CPU arbiter off on this host: {}", chain(&e));
+            return Self::off();
+        }
         let arbiter = Self::with_cpus(true, ncpus);
         tracing::info!(ncpus, "CPU arbiter on");
         let a = arbiter.clone();
-        thread::spawn(move || {
-            loop {
-                thread::sleep(SAMPLE_EVERY);
-                a.tick(Instant::now());
-            }
-        });
+        thread::spawn(move || run(&a, wait));
         arbiter
     }
 
@@ -207,7 +217,7 @@ impl Arbiter {
 
     fn with_cpus(enabled: bool, ncpus: u32) -> Arc<Self> {
         Arc::new(Self {
-            enabled,
+            enabled: AtomicBool::new(enabled),
             unhandled: AtomicBool::new(false),
             state: Mutex::new(State {
                 builds: HashMap::new(),
@@ -218,26 +228,55 @@ impl Arbiter {
     }
 
     /// The state, also after a panic elsewhere left the lock poisoned:
-    /// the arbiter is the only thawer and must keep going.
+    /// the arbiter must still thaw.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Turn the arbiter off and thaw every build that has a handle,
+    /// whether or not a freeze of it was asked for.
+    fn stop(&self) {
+        self.enabled.store(false, Ordering::Relaxed);
+        tracing::error!("the CPU arbiter's sampling ended: thawing every build; off");
+        for t in self.lock().builds.values_mut() {
+            t.thaw();
+        }
+    }
+
     /// Track a build with `freeze`, its cgroup.freeze as its agent sent it.
-    pub(super) fn track(self: &Arc<Self>, st: &ResumeState, freeze: Option<File>) -> Tracking {
-        let cgroup = sample::build_cgroup(st.pid, &st.build_id);
+    pub(super) fn track(self: &Arc<Self>, st: &ResumeState, freeze: Option<File>) -> Untrack {
+        let cgroup = build_cgroup(st.pid, &st.build_id);
         let id = &st.build_id;
         self.insert(&st.dedupe_key, id, st.started_unix, cgroup, freeze);
-        Tracking {
+        Untrack {
             arbiter: self.clone(),
             key: st.dedupe_key.clone(),
-            most_usec: AtomicU64::new(0),
         }
+    }
+
+    /// Whether the build keyed `key` is tracked, and with a handle.
+    #[cfg(test)]
+    pub(super) fn tracks(&self, key: &str) -> Option<bool> {
+        let state = self.lock();
+        state.builds.get(key).map(|t| t.freeze.is_some())
+    }
+
+    /// Give the build keyed `key` a sample of `cpu` µs, as a tick would;
+    /// whether it is tracked.
+    #[cfg(test)]
+    pub(super) fn sampled(&self, key: &str, cpu: u64) -> bool {
+        let mut state = self.lock();
+        let Some(t) = state.builds.get_mut(key) else {
+            return false;
+        };
+        let at = t.last.0;
+        t.sample(at, 0, cpu, Some(1), 0);
+        true
     }
 
     /// An adopted build an earlier worker froze was thawed by its agent as
     /// that worker's lease ended; one still frozen (as root may leave it) is
-    /// thawed here.
+    /// thawed here, whether the arbiter is on or off.
     fn insert(
         &self,
         key: &str,
@@ -248,7 +287,7 @@ impl Arbiter {
     ) {
         let t = Tracked {
             build_id: id.to_owned(),
-            eligible: self.enabled && cgroup.is_some() && freeze.is_some(),
+            eligible: cgroup.is_some() && freeze.is_some(),
             cgroup,
             freeze,
             order,
@@ -261,7 +300,7 @@ impl Arbiter {
             unreached: None,
         };
         let cg = t.cgroup.as_deref();
-        if self.enabled
+        if self.enabled.load(Ordering::Relaxed)
             && cg.is_some()
             && t.freeze.is_none()
             && !self.unhandled.swap(true, Ordering::Relaxed)
@@ -277,8 +316,8 @@ impl Arbiter {
         self.lock().builds.insert(key.to_owned(), t);
     }
 
-    /// The keys of the builds held frozen, and of their leader (running,
-    /// with one frozen), as the worker's heartbeat tells the hub.
+    /// The keys of the builds held frozen, and of their leader, running
+    /// while any is, as the worker's heartbeat tells the hub.
     pub(super) fn frozen_by(&self) -> Heartbeat {
         let state = self.lock();
         let frozen = state.builds.iter().filter(|(_, t)| t.frozen);
@@ -296,8 +335,11 @@ impl Arbiter {
     }
 
     /// One sample: read every build's demand without the lock, then decide
-    /// and write each build's cgroup.freeze under it.
+    /// and write each build's cgroup.freeze under it. Nothing once off.
     fn tick(&self, now: Instant) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
         let dirs: Vec<(String, PathBuf)> = self
             .lock()
             .builds

@@ -9,7 +9,7 @@ use super::{Shadow, key};
 
 #[cfg(test)]
 impl Shadow {
-    /// Whether the core runs `k` alone (D4), if a build of it waits.
+    /// Whether the core runs `k` alone, its run lost, if a build of it waits.
     pub(in crate::hub) fn isolated(&self, k: &str) -> Option<bool> {
         let mut lost = None;
         let of = |m: &Mirror, k| {
@@ -20,6 +20,24 @@ impl Shadow {
         };
         self.with(|m| lost = key(k).and_then(|k| of(m, k)));
         lost
+    }
+
+    /// Whether a run of `k` answers its build, if a build of it waits.
+    pub(in crate::hub) fn live(&self, k: &str) -> Option<bool> {
+        let mut live = None;
+        let of = |m: &Mirror, k| m.hub.builds.get(&k).map(|b| b.live.is_some());
+        self.with(|m| live = key(k).and_then(|k| of(m, k)));
+        live
+    }
+
+    /// Whether the core counts `worker` among the known workers.
+    pub(in crate::hub) fn knows(&self, worker: &str) -> bool {
+        let mut known = false;
+        self.with(|m| {
+            let w = m.names.get(worker);
+            known = w.is_some_and(|w| m.hub.workers.contains_key(w));
+        });
+        known
     }
 
     /// Whether its lock is held.

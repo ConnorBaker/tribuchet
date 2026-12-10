@@ -14,15 +14,9 @@ mod proto;
 mod report;
 mod rt;
 mod sd;
-#[cfg(test)]
-mod slowlink;
 mod sockpath;
-#[cfg(test)]
-mod stalltest;
 mod store;
 mod tailscale;
-#[cfg(test)]
-mod testlog;
 mod tmpdir;
 mod worker;
 
@@ -32,12 +26,14 @@ use std::env;
 #[cfg(test)]
 use std::error;
 use std::fs;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal as _};
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(test)]
 use std::slice;
+#[cfg(test)]
+use std::thread;
 
 use clap::{Parser, Subcommand};
 use errors::{Error, err_ctx, err_msg};
@@ -67,8 +63,7 @@ enum Command {
         handoff_socket: Option<PathBuf>,
     },
     /// Retire a worker that is not connected: the hub no longer knows it,
-    /// and refuses a build only it served to a client whose Nix cannot
-    /// build it.
+    /// awaits it, or lists its systems in the nix.conf fragment.
     Decommission {
         /// The worker's registered name.
         worker: String,
@@ -125,6 +120,9 @@ enum Command {
         /// Exactly this many agents instead of one per CPU and a spare.
         #[arg(long)]
         count: Option<usize>,
+        /// Upper bound on the count.
+        #[arg(long)]
+        max: Option<usize>,
         /// Agent i's user and group is <user-prefix>i ...
         #[arg(long)]
         user_prefix: String,
@@ -163,14 +161,15 @@ fn run() -> Result<(), Error> {
     if env::args().nth(1).as_deref() == Some(worker::USERNS_HOLD_ARG) {
         worker::userns_hold_stage();
     }
-    // Colour only on a terminal: the hub's journal is read back by
-    // anyone grepping it.
-    tracing_subscriber::fmt()
-        .with_ansi(io::stdout().is_terminal())
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
+    let log = tracing_subscriber::fmt().with_env_filter(
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+    );
+    // A journal, a pipe or a file would keep the colour escapes.
+    if io::stdout().is_terminal() {
+        log.init();
+    } else {
+        log.with_ansi(false).init();
+    }
 
     let cli = Cli::parse();
     match cli.command {
@@ -179,7 +178,9 @@ fn run() -> Result<(), Error> {
             socket,
             handoff_socket,
         } => attach::run(&build_json, &socket, handoff_socket.as_deref()),
-        Command::Decommission { worker, socket } => hub::decommission(&socket, &worker),
+        Command::Decommission { worker, socket } => {
+            hub::decommission(&socket, &worker).map_err(|e| *e)
+        }
         Command::Hub { config } => {
             let cfg: config::HubConfig = config::load(&config)?;
             hub::run(cfg)
@@ -210,11 +211,15 @@ fn run() -> Result<(), Error> {
             worker_unit,
             template,
             count,
+            max,
             user_prefix,
             uid_base,
             dirs,
         } => {
-            let n = count.unwrap_or_else(config::auto_agents);
+            let mut n = count.unwrap_or_else(config::auto_agents);
+            if let Some(max) = max {
+                n = n.min(max);
+            }
             agent_units_and_users(
                 &worker_unit,
                 &template,
@@ -224,17 +229,20 @@ fn run() -> Result<(), Error> {
                 &user_prefix,
                 uid_base,
             )
-            .inspect_err(|e| {
-                // systemd logs only a generator's exit status; its
-                // messages go to the kernel log (systemd.generator(7))
-                let line = format!("<3>tribuchet agent-generator: {}\n", errors::chain(e));
-                let _ = fs::OpenOptions::new()
-                    .write(true)
-                    .open("/dev/kmsg")
-                    .and_then(|mut kmsg| io::Write::write_all(&mut kmsg, line.as_bytes()));
-            })
+            .inspect_err(|e| kmsg_error(Path::new("/dev/kmsg"), e))
+            .map_err(|e| *e)
         }
     }
+}
+
+/// systemd logs only a generator's exit status; its messages go to the
+/// kernel log (systemd.generator(7)).
+fn kmsg_error(kmsg: &Path, e: &Error) {
+    let line = format!("<3>tribuchet agent-generator: {}\n", errors::chain(e));
+    let _ = fs::OpenOptions::new()
+        .write(true)
+        .open(kmsg)
+        .and_then(|mut kmsg| io::Write::write_all(&mut kmsg, line.as_bytes()));
 }
 
 /// The units first, then the users, each whether or not the other
@@ -247,17 +255,16 @@ fn agent_units_and_users(
     userdb: &Path,
     user_prefix: &str,
     uid_base: u32,
-) -> Result<(), Error> {
-    let units = agent_generator(worker_unit, template, n, dirs);
+) -> Result<(), Box<Error>> {
+    let units = agent_generator(worker_unit, template, n, dirs).map_err(Box::new);
     let users = agent_users(userdb, user_prefix, uid_base, n);
     units.and(users)
 }
 
 /// Each agent's own user and group, as systemd userdb drop-ins
-/// (resolved through nss-systemd) instead of DynamicUser=, which forces
-/// RestrictSUIDSGID= and so narrows the builds' system calls below
-/// Nix's. The uid follows from the name, the same at every start.
-fn agent_users(dir: &Path, prefix: &str, uid_base: u32, n: usize) -> Result<(), Error> {
+/// (resolved through nss-systemd). The uid follows from the name, the
+/// same at every start.
+fn agent_users(dir: &Path, prefix: &str, uid_base: u32, n: usize) -> Result<(), Box<Error>> {
     fs::create_dir_all(dir).map_err(err_ctx(format!("mkdir {}", dir.display())))?;
     // record file -> its contents, and the link for lookups by id -> file
     let mut files = HashMap::new();
@@ -343,14 +350,6 @@ fn agent_generator(
     Ok(())
 }
 
-/// The doc comment above Cli is the description --help prints.
-#[test]
-fn help_describes_the_program() {
-    let cli = <Cli as clap::CommandFactory>::command();
-    let about = cli.get_about().map(ToString::to_string);
-    assert!(about.is_some_and(|a| a.starts_with("RBE-style")));
-}
-
 /// The userdb records are those of the last configuration only, beside
 /// others' records left alone.
 #[test]
@@ -397,6 +396,25 @@ fn agent_users_follow_the_configuration() -> Result<(), Box<dyn error::Error>> {
         record("a-1.group")?,
         serde_json::json!({ "groupName": "a-1", "gid": 100, "disposition": "system" })
     );
+    // agent 3's uid would be below 0
+    assert!(agent_users(&dir.join("low"), "a-", 2, 3).is_err());
+    Ok(())
+}
+
+/// A record is replaced by a rename, never rewritten in place: a lookup
+/// that opened the old one reads it whole.
+#[test]
+fn an_agent_record_is_replaced_not_rewritten() -> Result<(), Box<dyn error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("userdb");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("a-1.user"), "old")?;
+    // the old record's inode, as a reader that opened it holds it
+    fs::hard_link(dir.join("a-1.user"), tmp.path().join("held"))?;
+    agent_users(&dir, "a-", 100, 1)?;
+    assert_eq!(fs::read_to_string(tmp.path().join("held"))?, "old");
+    let new = fs::read_to_string(dir.join("a-1.user"))?;
+    assert!(new.contains("\"uid\":99"), "{new}");
     Ok(())
 }
 
@@ -420,9 +438,45 @@ fn agent_sockets_survive_a_failed_userdb() -> Result<(), Box<dyn error::Error>> 
     assert!(r.is_err());
     for wants in ["sockets.target.wants", "w.service.wants"] {
         assert_eq!(
-            fs::read_link(out.join(wants).join("a@2.socket"))?,
-            Path::new("../a@.socket")
+            fs::read_link(out.join(wants).join("a@2.socket")).ok(),
+            Some(PathBuf::from("../a@.socket"))
         );
     }
     Ok(())
+}
+
+/// A generator's error reaches the kernel log, at error level.
+#[test]
+fn a_generator_error_goes_to_the_kernel_log() -> Result<(), Box<dyn error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let kmsg = tmp.path().join("kmsg");
+    fs::write(&kmsg, "")?;
+    kmsg_error(&kmsg, &err_msg("agent uid below 0"));
+    assert_eq!(
+        fs::read_to_string(&kmsg)?,
+        "<3>tribuchet agent-generator: agent uid below 0\n"
+    );
+    Ok(())
+}
+
+/// The generator wants one agent socket per CPU, and a spare.
+#[test]
+fn generator_wants_an_agent_per_cpu_and_a_spare() -> Result<(), Box<dyn error::Error>> {
+    let out = tempfile::tempdir()?;
+    let n = config::auto_agents();
+    agent_generator("w.service", "a@.socket", n, &[out.path().to_path_buf()])?;
+    let cpus = thread::available_parallelism()?.get();
+    for wants in ["sockets.target.wants", "w.service.wants"] {
+        let n = fs::read_dir(out.path().join(wants))?.count();
+        assert_eq!(n, cpus + 1, "agent sockets {wants} wants");
+    }
+    Ok(())
+}
+
+/// The doc comment above Cli is the description --help prints.
+#[test]
+fn help_describes_the_program() {
+    let cli = <Cli as clap::CommandFactory>::command();
+    let about = cli.get_about().map(ToString::to_string);
+    assert!(about.is_some_and(|a| a.starts_with("RBE-style")));
 }

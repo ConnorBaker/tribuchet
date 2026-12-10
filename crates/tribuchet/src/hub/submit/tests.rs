@@ -1,11 +1,7 @@
-//! The attach service: request validation, dedupe keys, admission.
-
 use super::*;
+use crate::hub::testlog;
 use std::collections::BTreeMap;
 use std::time::Duration;
-
-use crate::hub::state::WorkerCaps;
-use crate::hub::tests::{submit, try_submit};
 
 /// 32-char base32 hash part for synthetic store paths.
 const H: &str = "00000000000000000000000000000000";
@@ -83,180 +79,263 @@ fn dedupe_key_binds_full_request() {
     let req = BuildRequest {
         timeout_secs: 600,
         max_silent_secs: 60,
-        can_local: Some(true),
-        client: Some("boot/1/2".into()),
         ..base_request()
     };
     assert_eq!(a, dedupe_key(&req, b""));
+    for can_local in [Some(true), Some(false)] {
+        let req = BuildRequest {
+            can_local,
+            ..base_request()
+        };
+        assert_eq!(a, dedupe_key(&req, b""), "can_local {can_local:?}");
+    }
 }
 
-/// A hub with one x86_64-linux worker registered.
-fn hub() -> Arc<HubState> {
-    let state = Arc::new(HubState::for_test(Duration::ZERO));
-    let caps = WorkerCaps {
-        name: "w".into(),
-        connected_at: Instant::now(),
-        systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
-        max_jobs: 1,
-    };
-    state.worker_caps.lock().unwrap().insert(1, caps);
-    state
-}
-
-/// A submitted build's replay carries the id the build is queued
-/// with, which the replay's warnings log.
-#[tokio::test]
-async fn a_submitted_builds_replay_carries_its_id() {
-    let state = hub();
-    let _events = submit(&state, base_request()).await;
-    let queue = state.queue.lock().await;
-    assert_eq!(queue[0].replay.id(), queue[0].id);
-}
-
-/// The same request submitted again while its build is in flight
-/// joins that build (a chain of bounded clients).
-/// So does one asking other limits: the build keeps those of the
-/// request that dispatched it.
-#[tokio::test]
-async fn a_resubmission_joins_the_build_in_flight() {
-    let state = hub();
-    let limited = BuildRequest {
-        timeout_secs: 600,
-        max_silent_secs: 60,
+/// Who asked is not the build: a client of another name joins it.
+#[test]
+fn the_client_is_not_in_the_dedupe_key() {
+    let named = BuildRequest {
+        client: Some("boot/1/2".into()),
         ..base_request()
     };
-    let _first = submit(&state, limited).await;
-    let second =
-        tokio::time::timeout(Duration::from_secs(10), submit(&state, base_request())).await;
-    assert!(second.is_ok(), "the resubmission did not join the build");
-    assert_eq!(state.queue.lock().await.len(), 1, "queued twice");
+    assert_eq!(dedupe_key(&base_request(), b""), dedupe_key(&named, b""));
+}
+
+/// R1: build.json's drvPath is recorded only; it is not the build.
+#[test]
+fn the_drv_path_is_not_in_the_dedupe_key() {
+    let with = BuildRequest {
+        drv_path: Some("/nix/store/00000000000000000000000000000000-p.drv".into()),
+        ..base_request()
+    };
+    assert_eq!(dedupe_key(&base_request(), b""), dedupe_key(&with, b""));
+}
+
+/// A client's limit makes the build one for workers that apply
+/// limits; a build without one is for any worker of its system.
+#[test]
+fn a_limit_requires_a_worker_that_applies_it() {
+    assert!(job_features(&base_request()).is_empty());
+    let mut req = base_request();
+    req.timeout_secs = 600;
+    assert_eq!(job_features(&req), [CLIENT_LIMITS]);
+    let mut req = base_request();
+    req.max_silent_secs = 60;
+    assert_eq!(job_features(&req), [CLIENT_LIMITS]);
+}
+
+/// A worker for `base_request`'s system advertising `features`.
+fn worker(features: &[&str]) -> WorkerCaps {
+    let features = features.iter().map(|f| (*f).to_owned()).collect();
+    WorkerCaps {
+        name: "w".into(),
+        connected_at: Instant::now(),
+        systems: [("x86_64-linux".to_owned(), features)].into(),
+        max_jobs: 1,
+    }
+}
+
+/// A hub past its startup window with `workers` connected, ids from 1.
+fn hub(workers: &[&WorkerCaps]) -> AttachSvc {
+    let state = Arc::new(HubState::for_test(Duration::ZERO));
+    let ids = (1..).zip(workers.iter().map(|w| (*w).clone()));
+    state.worker_caps.lock().unwrap().extend(ids);
+    AttachSvc { state }
+}
+
+fn limited() -> BuildRequest {
+    BuildRequest {
+        timeout_secs: 600,
+        ..base_request()
+    }
+}
+
+/// With only a worker predating the limits, a submission that carries
+/// one is declined, so that Nix counts it in its own build; one without
+/// is queued as before. The decline is this hub's, and says so.
+#[tokio::test]
+async fn a_limit_is_declined_where_no_worker_applies_it() {
+    let svc = hub(&[&worker(&[])]);
+    let declined = svc.admit(limited(), Vec::new()).await.unwrap();
+    assert!(
+        svc.state.queue.lock().await.is_empty(),
+        "queued for a worker that ignores its limit"
+    );
+    assert!(declined.metadata().contains_key(CLIENT_LIMITS));
+    let mut events = declined.into_inner().into_inner();
+    let code = attach_event::Event::ExitCode(DECLINE_EXIT_CODE);
+    // The decline's note for the build's log comes first (decline_note).
+    let note = events.try_recv().unwrap().unwrap().event;
+    assert!(
+        matches!(note, Some(attach_event::Event::Log(_))),
+        "{note:?}"
+    );
+    assert_eq!(events.try_recv().unwrap().unwrap().event, Some(code));
+    let _client = svc.queued(base_request()).await;
+    assert!(svc.state.queue.lock().await[0].features.is_empty());
 }
 
 /// canLocal is each client's: clients whose Nix can and cannot build a
-/// request share its build, and each is recorded as it said, or by
-/// today's rule (no network) if unsaid; a client gone counts no more.
-#[tokio::test]
+/// request share its build, each declined or not as it said, or by the
+/// rule before canLocal (a build without network) if unsaid.
+#[tokio::test(start_paused = true)]
 async fn each_client_of_a_build_says_whether_its_nix_builds_it() {
-    let state = hub();
-    let asks = [Some(true), Some(false), None].map(|can_local| BuildRequest {
-        can_local,
-        ..base_request()
-    });
+    let svc = hub(&[&worker(&[])]);
     let mut clients = Vec::new();
-    for req in asks {
-        clients.push(tokio::time::timeout(Duration::from_secs(10), submit(&state, req)).await);
-    }
-    assert_eq!(state.queue.lock().await.len(), 1, "not one build");
-    let replay = state.queue.lock().await[0].replay.clone();
-    assert_eq!(replay.can_local(), [true, false, true]);
-    drop(clients.remove(0));
-    for _ in (0..1000).take_while(|_| replay.can_local().len() > 2) {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(replay.can_local(), [false, true]);
-}
-
-/// With no worker for its system connected (L11), a client whose Nix
-/// can build the request is declined. One whose Nix cannot (a build
-/// with network, or one that says so) is never declined: refused while
-/// no known worker serves it, else queued, told why it waits.
-#[tokio::test]
-async fn with_no_worker_only_a_client_whose_nix_builds_it_is_declined() {
-    let state = Arc::new(HubState::for_test(Duration::ZERO));
-    let first = |mut events: tonic::Streaming<AttachEvent>| async move {
-        let ev = tokio::time::timeout(Duration::from_secs(10), events.message()).await;
-        ev.unwrap().unwrap().unwrap().event.unwrap()
-    };
-    let declined = first(submit(&state, base_request()).await).await;
-    assert_eq!(declined, attach_event::Event::ExitCode(DECLINE_EXIT_CODE));
-    let cannot = [
-        BuildRequest {
-            fixed_output: true,
+    for can_local in [Some(true), Some(false), None] {
+        let req = BuildRequest {
+            can_local,
             ..base_request()
-        },
-        BuildRequest {
-            can_local: Some(false),
-            ..base_request()
-        },
-    ];
-    // A hub each: both requests have one output path.
-    for req in cannot {
-        let state = Arc::new(HubState::for_test(Duration::ZERO));
-        let Err(refused) = try_submit(&state, req.clone()).await else {
-            panic!("not refused");
         };
-        assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-        assert!(refused.message().contains("x86_64-linux"), "{refused}");
-        state.known.learn(&WorkerCaps {
-            name: "away".into(),
-            connected_at: Instant::now(),
-            systems: [("x86_64-linux".to_owned(), [NETWORK.to_owned()].into())].into(),
-            max_jobs: 1,
-        });
-        let attach_event::Event::Log(told) = first(submit(&state, req).await).await else {
-            panic!("not told it waits");
-        };
-        let told = String::from_utf8(told).unwrap();
-        assert!(told.contains("waiting for one"), "{told}");
-        assert_eq!(state.queue.lock().await.len(), 1);
+        // A client kept from the build in flight waits for it to end.
+        let admitted = tokio::time::timeout(Duration::from_secs(10), svc.admit(req, Vec::new()));
+        clients.push(admitted.await.expect("joined no build").unwrap());
     }
-}
-
-/// A build with network goes only to a worker that gives it a network
-/// of its own, as it advertises: one that does not, though it serves
-/// the build's system, would refuse it, failing its clients.
-#[tokio::test]
-async fn a_build_with_network_goes_only_to_a_worker_that_gives_it_one() {
-    let state = hub();
-    let without = state.worker_caps.lock().unwrap()[&1].clone();
-    let with = WorkerCaps {
-        systems: [("x86_64-linux".to_owned(), [NETWORK.to_owned()].into())].into(),
-        ..without.clone()
-    };
-    // Known, so the build waits for it (L11).
-    state.known.learn(&with);
-    let fod = BuildRequest {
-        fixed_output: true,
-        ..base_request()
-    };
-    let _events = submit(&state, fod).await;
-    assert!(
-        state.take_job(&without, None).await.is_none(),
-        "handed to a worker without network"
-    );
-    assert!(
-        state.take_job(&with, None).await.is_some(),
-        "not handed to one with"
+    // The first client's build is pushed by its own task (admit_from).
+    pushed_past(&svc.state, 0).await;
+    assert_eq!(svc.state.queue.lock().await.len(), 1, "not one build");
+    let replay = svc.state.queue.lock().await[0].replay.clone();
+    let decline = vec![attach_event::Event::ExitCode(DECLINE_EXIT_CODE)];
+    assert_eq!(
+        replay.decide(decline, true, true, |_, _| {}).await,
+        (2, 1),
+        "declined, waiting"
     );
 }
 
-/// A build that requires recursive-nix, which no worker serves,
-/// though one serves its system. With network it fails at submit,
-/// naming why: queued, it would wait forever, and declined, Nix
-/// would build it on the hub's host. Without, it is declined, as any
-/// build no worker serves, and Nix builds it locally.
+/// The number after `client=` in a log line.
+fn client_in(line: &str) -> u32 {
+    let n = line.split("client=").nth(1).expect("no client=");
+    let digits: String = n.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().unwrap()
+}
+
+/// Each client of a build is logged with its number and the build's key
+/// as it is queued or joins, and with the same number as it leaves.
 #[tokio::test]
-async fn a_build_requiring_recursive_nix_fails_with_network_and_is_declined_without() {
-    let state = hub();
-    let fod = BuildRequest {
-        fixed_output: true,
-        required_features: vec!["recursive-nix".into()],
+async fn each_client_is_logged_with_its_number_as_it_comes_and_leaves() {
+    testlog::capture();
+    let svc = hub(&[&worker(&[])]);
+    let first = svc.queued(base_request()).await;
+    let queued = testlog::line("queueing build");
+    let key = dedupe_key(&base_request(), b"");
+    assert!(queued.contains(&key), "{queued}");
+    let second = svc.admit(base_request(), Vec::new()).await.unwrap();
+    let joined = testlog::line("deduplicating build submission");
+    let (one, two) = (client_in(&queued), client_in(&joined));
+    assert_ne!(one, two, "{queued}\n{joined}");
+    drop(first);
+    let left = testlog::line("client left");
+    assert_eq!(client_in(&left), one, "{left}");
+    assert!(left.contains(&format!("key={}", &key[..8])), "{left}");
+    testlog::capture(); // Only the lines from here on.
+    drop(second);
+    assert_eq!(testlog::count("client left"), 1, "the client that joined");
+    let left = testlog::line("client left");
+    assert_eq!(client_in(&left), two, "{left}");
+}
+
+/// A client declined for want of a capable worker is deferred in the
+/// core: lawful for one whose Nix builds the request, a divergence the
+/// shadow logs, with the Defer it was fed, for one whose Nix does not.
+#[tokio::test]
+async fn a_decline_for_want_of_a_worker_is_a_defer_in_the_core() {
+    testlog::capture();
+    let svc = hub(&[]);
+    let req = |can_local| BuildRequest {
+        can_local: Some(can_local),
         ..base_request()
     };
-    let Err(failed) = try_submit(&state, fod.clone()).await else {
-        panic!("the build was taken");
+    let _declined = svc.admit(req(true), Vec::new()).await.unwrap();
+    assert_eq!(testlog::count("shadow divergence"), 0, "its Nix builds it");
+    let _declined = svc.admit(req(false), Vec::new()).await.unwrap();
+    let line = testlog::line("shadow divergence");
+    assert!(line.contains("no capable worker: Defer {"), "{line}");
+}
+
+/// With a worker that applies limits, the submission is queued for such
+/// a worker and the response says that this hub passes the limits on.
+#[tokio::test]
+async fn a_limit_is_admitted_for_a_worker_that_applies_it() {
+    let svc = hub(&[&worker(&[CLIENT_LIMITS])]);
+    let admitted = svc.queued(limited()).await;
+    assert_eq!(svc.state.queue.lock().await[0].features, [CLIENT_LIMITS]);
+    assert!(admitted.metadata().contains_key(CLIENT_LIMITS));
+}
+
+/// A worker predating the limits whose key the hub still lists is not
+/// handed a resubmission that carries one, and does not keep it from a
+/// worker that applies limits.
+#[tokio::test]
+async fn a_held_key_hands_no_limit_to_a_worker_predating_limits() {
+    let (old, new) = (worker(&["kvm"]), worker(&[CLIENT_LIMITS, "kvm"]));
+    let svc = hub(&[&old, &new]);
+    let state = &svc.state;
+    let req = BuildRequest {
+        required_features: vec!["kvm".into()],
+        ..limited()
     };
-    assert_eq!(failed.code(), tonic::Code::FailedPrecondition);
-    assert!(failed.message().contains("recursive-nix"), "{failed}");
-    assert_eq!(state.queue.lock().await.len(), 0);
-    let local = BuildRequest {
-        fixed_output: false,
-        ..fod
+    let _client = svc.queued(req.clone()).await;
+    let key = dedupe_key(&req, b"");
+    state.held.lock().unwrap().insert(1, [key].into());
+    assert!(
+        state.take_job_by_key(&old, 1).await.is_none(),
+        "handed by key to a worker that ignores its limit"
+    );
+    assert!(
+        state.take_job(&new, 2).await.is_some(),
+        "kept for a worker that is not handed it"
+    );
+}
+
+/// A build without a limit is its holder's by key whatever the holder
+/// advertises now, as before the limits: a worker that registered again
+/// without a feature the build requires resumes it, and no other takes it.
+#[tokio::test]
+async fn a_held_key_without_a_limit_stays_with_its_holder() {
+    let (holder, other) = (worker(&[]), worker(&["kvm"]));
+    let svc = hub(&[&holder, &other]);
+    let state = &svc.state;
+    let req = BuildRequest {
+        required_features: vec!["kvm".into()],
+        ..base_request()
     };
-    let mut events = try_submit(&state, local).await.expect("not declined");
-    let first = tokio::time::timeout(Duration::from_secs(10), events.message()).await;
-    let first = first.unwrap().unwrap().unwrap().event.unwrap();
-    assert_eq!(first, attach_event::Event::ExitCode(DECLINE_EXIT_CODE));
+    let _client = svc.queued(req.clone()).await;
+    let key = dedupe_key(&req, b"");
+    state.held.lock().unwrap().insert(1, [key].into());
+    assert!(
+        state.take_job(&other, 2).await.is_none(),
+        "taken from the worker that holds its key"
+    );
+    assert!(
+        state.take_job_by_key(&holder, 1).await.is_some(),
+        "not resumed by the worker that holds its key"
+    );
+}
+
+/// A build that carries a limit stays its holder's by key too where the
+/// holder applies limits: no other such worker takes it, and its holder
+/// resumes it.
+#[tokio::test]
+async fn a_held_key_with_a_limit_stays_with_a_holder_that_applies_it() {
+    let (holder, other) = (worker(&[CLIENT_LIMITS]), worker(&[CLIENT_LIMITS, "kvm"]));
+    let svc = hub(&[&holder, &other]);
+    let state = &svc.state;
+    let req = BuildRequest {
+        required_features: vec!["kvm".into()],
+        ..limited()
+    };
+    let _client = svc.queued(req.clone()).await;
+    let key = dedupe_key(&req, b"");
+    state.held.lock().unwrap().insert(1, [key].into());
+    assert!(
+        state.take_job(&other, 2).await.is_none(),
+        "taken from the worker that holds its key"
+    );
+    assert!(
+        state.take_job_by_key(&holder, 1).await.is_some(),
+        "not resumed by the worker that holds its key"
+    );
 }
 
 /// Strings shifted between adjacent sections must not collide:
@@ -273,5 +352,36 @@ fn dedupe_key_separates_sections() {
     assert_ne!(dedupe_key(&a, b""), dedupe_key(&b, b""));
 }
 
-#[path = "landing_tests.rs"]
-mod landing;
+/// A build with network goes only to a worker that gives it a network
+/// of its own, as it advertises: one that does not, though it serves
+/// the build's system, is not handed it. A build without network goes
+/// to either.
+#[test]
+fn a_build_with_network_goes_only_to_a_worker_that_gives_it_one() {
+    let worker = |features: &[&str]| WorkerCaps {
+        name: "w".into(),
+        connected_at: Instant::now(),
+        systems: [(
+            "x86_64-linux".to_owned(),
+            features.iter().map(|f| (*f).to_owned()).collect(),
+        )]
+        .into(),
+        max_jobs: 1,
+    };
+    let fod = BuildRequest {
+        fixed_output: true,
+        ..base_request()
+    };
+    let served = |w: &WorkerCaps, req: &BuildRequest| w.serves(&req.system, &job_features(req));
+    let (without, with) = (worker(&[]), worker(&[NETWORK]));
+    assert!(
+        !served(&without, &fod),
+        "handed to a worker without network"
+    );
+    assert!(served(&with, &fod), "not handed to one with");
+    let plain = base_request();
+    assert!(
+        served(&without, &plain) && served(&with, &plain),
+        "a build without network"
+    );
+}

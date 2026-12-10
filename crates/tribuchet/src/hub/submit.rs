@@ -1,27 +1,36 @@
 //! Build submission: request validation, dedupe keys, the AttachHub service.
 
+#[cfg(test)]
+mod decline_note;
+#[cfg(test)]
+mod landing_tests;
+#[cfg(test)]
+mod stream_tests;
+
 use std::collections::HashSet;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::time::Duration;
 use std::time::Instant;
 
 use prost::Message;
 use sha2::{Digest, Sha256};
-use tokio::sync::oneshot;
-use tokio_stream::wrappers::ReceiverStream;
+use tonic::metadata::MetadataValue;
 use tonic::{Request, Response, Status, Streaming};
 
-use super::known::refusal;
 use super::metrics::Metrics;
-use super::naming::drv_name;
-use super::placement::Expected;
-use super::placement::objective::enqueue;
+use super::placement::enqueue;
 use super::producer;
+use super::record::Of;
+#[cfg(test)]
+use super::relay::DAEMON_ANSWER;
+use super::shadow::{Attached, Client};
 use super::sources;
-use super::state::{HubState, Inflight, Job, Replay, Servability, unserved};
+use super::state::{HubState, Inflight, Job, Replay, Servability, WorkerCaps};
 use crate::proto::{
-    AttachEvent, BuildMessage, BuildRequest, DECLINE_EXIT_CODE, HostOutputs, NETWORK, ROOT,
-    attach_event, attach_hub_server, build_message,
+    AttachEvent, BuildMessage, BuildRequest, CLIENT_LIMITS, DECLINE_EXIT_CODE, HostOutputs,
+    NETWORK, ROOT, attach_event, attach_hub_server, build_message,
 };
 use crate::store::{STORE_DIR, valid_store_path};
 
@@ -134,15 +143,34 @@ fn validate_landing(req: &BuildRequest, landing: &HostOutputs) -> Result<(), Sta
     Ok(())
 }
 
-/// Hash of the whole request but its client's limits and name, canLocal, a
-/// producer's relay_started and drvPath (none part of the build), plus the
-/// tmp dir pack. A producer's attach_id is in it (DD9). prost maps are
+/// What declines a submission before anything is looked up, in order.
+fn check_submission(req: &BuildRequest, landing: Option<&HostOutputs>) -> Result<(), Status> {
+    if req.outputs.is_empty() {
+        return Err(Status::invalid_argument("build request without outputs"));
+    }
+    validate_request(req)?;
+    if let Some(landing) = landing {
+        validate_landing(req, landing)?;
+    }
+    if producer::is_request(req) && req.attach_id.is_empty() {
+        return Err(Status::failed_precondition(producer::NO_ATTACH_ID));
+    }
+    if req.relay_started && !producer::is_request(req) {
+        return Err(Status::invalid_argument(producer::NOT_RELAYED));
+    }
+    Ok(())
+}
+
+/// Hash of the whole request but its client's limits, canLocal, name, a
+/// producer's relay_started and drvPath, plus the tmp dir pack. prost maps are
 /// BTreeMaps, so the encoding is deterministic.
 pub(super) fn dedupe_key(req: &BuildRequest, tmp_dir_pack: &[u8]) -> String {
     // The build, not its client's limits: a client asking other limits joins
     // the build in flight, which keeps those of the request that dispatched
-    // it, as Nix's own path locks do; and a client of another name. Zero
-    // fields are not encoded, so keys are those from before these were sent.
+    // it, as Nix's own path locks do. Zero fields are not encoded, so keys
+    // are those from before the limits were sent. canLocal is each client's
+    // (Replay::subscribe_named); unset, it is not encoded either. Nor is who
+    // asked: a client of another name joins the build.
     let req = BuildRequest {
         timeout_secs: 0,
         max_silent_secs: 0,
@@ -181,30 +209,91 @@ pub(super) fn submission_key(
     hex::encode(h.finalize())
 }
 
+/// The features a worker must advertise to be handed `req`: the
+/// derivation's own; CLIENT_LIMITS for a client's limit (a worker
+/// predating the limits would ignore them, and the Nix that sent them no
+/// longer counts them); and NETWORK for a build with network, which goes
+/// only to a worker that gives it a network of its own.
+fn job_features(req: &BuildRequest) -> Vec<String> {
+    let mut features = req.required_features.clone();
+    if req.timeout_secs > 0 || req.max_silent_secs > 0 {
+        features.push(CLIENT_LIMITS.to_owned());
+    }
+    if req.fixed_output {
+        features.push(NETWORK.to_owned());
+    }
+    features
+}
+
+/// Whether a worker with `caps` is handed `job` by a key it holds: always,
+/// as before the limits, but a build that carries a client's limit only
+/// where the worker applies limits.
+pub(super) fn resumes(caps: &WorkerCaps, job: &Job) -> bool {
+    let limited = job.features.iter().any(|f| f == CLIENT_LIMITS);
+    !limited || caps.serves(&job.req.system, &[CLIENT_LIMITS.to_owned()])
+}
+
+/// A response to a submission, marked: the mark tells attach that this hub
+/// passes a client's limits on. A hub predating them drops them, its
+/// responses carry no mark, and attach then declines.
+fn marked(events: BuildStream) -> Response<BuildStream> {
+    let mut response = Response::new(events);
+    response
+        .metadata_mut()
+        .insert(CLIENT_LIMITS, MetadataValue::from_static("1"));
+    response
+}
+
 fn new_id() -> String {
     let mut buf = [0u8; 16];
     getrandom::fill(&mut buf).expect("read system randomness");
     hex::encode(buf)
 }
 
+/// A queued build's first line. A build that is never dispatched has no
+/// other that could say which derivation it is.
+pub(super) fn log_queued(job: &Job, client: u32) {
+    tracing::info!(
+        id = job.id,
+        key = job.key,
+        client,
+        system = job.req.system,
+        drv = super::naming::drv_name(&job.req).unwrap_or_default(),
+        owner = job.req.client.as_deref().unwrap_or_default(),
+        drv_path = job.req.drv_path.as_deref().unwrap_or_default(),
+        "queueing build"
+    );
+}
+
 pub(super) struct AttachSvc {
     pub(super) state: Arc<HubState>,
 }
 
-type BuildStream = ReceiverStream<Result<AttachEvent, Status>>;
+type BuildStream = Attached;
+
+/// What a declined client reads in its build's log. Without it a
+/// client whose Nix cannot build the derivation either is left with a
+/// bare exit code; the reason was in the hub's journal alone.
+fn decline_note(system: &str, features: &[String]) -> String {
+    let mut what = format!("system {system}");
+    if !features.is_empty() {
+        what = format!("{what} with the required features {}", features.join(", "));
+    }
+    format!("tribuchet: no connected worker builds for {what}; the hub declines the build\n")
+}
 
 impl AttachSvc {
-    /// Block until a worker can serve `system`+`features` (`None`), unless
-    /// none is connected or expected back (L11). Then a client whose Nix
-    /// can build the request is declined (a single exit-code event, so a
-    /// patched Nix builds it locally). One whose Nix cannot is refused if
-    /// no known worker serves it, and else waits for one, queued (`None`).
+    /// Block until a worker can serve `system`+`features`, or return a
+    /// decline stream (a note for the build's log, then the exit code,
+    /// so a patched Nix falls back to a local build). `None` means a
+    /// worker is now available.
+    /// Platforms we never expect to see decline without any wait.
     async fn await_capable_worker(
         &self,
         (key, system): (&str, &str),
         features: &[String],
         can_local: bool,
-    ) -> Option<Result<Response<BuildStream>, Status>> {
+    ) -> Option<Response<BuildStream>> {
         let decline = || {
             tracing::info!(
                 system,
@@ -216,16 +305,15 @@ impl AttachSvc {
                 .shadow
                 .declined(key, (system, features), can_local);
             Metrics::inc(&self.state.metrics.declined);
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            let (tx, rx) = tokio::sync::mpsc::channel(2);
+            let note = decline_note(system, features).into_bytes();
+            let _ = tx.try_send(Ok(AttachEvent {
+                event: Some(attach_event::Event::Log(note)),
+            }));
             let _ = tx.try_send(Ok(AttachEvent {
                 event: Some(attach_event::Event::ExitCode(DECLINE_EXIT_CODE)),
             }));
-            Response::new(ReceiverStream::new(rx))
-        };
-        let refuse = || {
-            tracing::info!(system, "no known worker; refusing");
-            self.state.shadow.declined(key, (system, features), false);
-            Status::failed_precondition(refusal(system, features))
+            marked(Attached::new(rx, Client::untracked()))
         };
         loop {
             // Arm the wakeup before checking, else a worker registering
@@ -234,11 +322,8 @@ impl AttachSvc {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let deadline = match self.state.servability(system, features) {
-                Servability::Never if can_local => return Some(Ok(decline())),
-                Servability::Never if !self.state.known.serves(system, features) => {
-                    return Some(Err(refuse()));
-                }
-                Servability::Now | Servability::Never => return None,
+                Servability::Now => return None,
+                Servability::Never => return Some(decline()),
                 Servability::ExpectedBy(at) => at,
             };
             tracing::info!(system, "no capable worker yet; waiting");
@@ -252,7 +337,7 @@ impl AttachSvc {
 
 #[tonic::async_trait]
 impl attach_hub_server::AttachHub for AttachSvc {
-    type BuildStream = ReceiverStream<Result<AttachEvent, Status>>;
+    type BuildStream = Attached;
 
     async fn build(
         &self,
@@ -260,65 +345,69 @@ impl attach_hub_server::AttachHub for AttachSvc {
     ) -> Result<Response<Self::BuildStream>, Status> {
         let mut inbound = request.into_inner();
         let (req, landing, tmp_dir_pack) = read_submission(&mut inbound).await?;
-        if req.outputs.is_empty() {
-            return Err(Status::invalid_argument("build request without outputs"));
-        }
-        validate_request(&req)?;
-        if let Some(landing) = &landing {
-            validate_landing(&req, landing)?;
-        }
-        if producer::is_request(&req) && req.attach_id.is_empty() {
-            return Err(Status::failed_precondition(producer::NO_ATTACH_ID));
-        }
-        if req.relay_started && !producer::is_request(&req) {
-            return Err(Status::invalid_argument(producer::NOT_RELAYED));
-        }
-        // Queued, a build with network that no worker serves would wait
-        // forever; declined, it would run on this host's own network.
-        if req.fixed_output && unserved(&req.required_features) {
-            return Err(Status::failed_precondition(
-                "no worker builds a fixed-output derivation that requires recursive-nix, and \
-                 the hub's host builds none with network",
-            ));
-        }
+        self.admit_from((req, landing), tmp_dir_pack, Some(inbound))
+            .await
+    }
+}
+
+impl AttachSvc {
+    /// `admit_from` a submission with nothing sent after it.
+    #[cfg(test)]
+    pub(super) async fn admit(
+        &self,
+        req: BuildRequest,
+        tmp_dir_pack: Vec<u8>,
+    ) -> Result<Response<BuildStream>, Status> {
+        self.admit_from((req, None), tmp_dir_pack, None).await
+    }
+
+    /// `req` admitted, once its build is queued: the push follows the
+    /// sources lookup, which `sources::of` ends by DAEMON_ANSWER.
+    #[cfg(test)]
+    pub(super) async fn queued(&self, req: BuildRequest) -> Response<BuildStream> {
+        let before = self.state.queue.lock().await.len();
+        let admitted = self.admit(req, Vec::new()).await.unwrap();
+        pushed_past(&self.state, before).await;
+        admitted
+    }
+
+    /// Admit a submission read off its stream: decline it, join the build
+    /// in flight with its key, or queue it. What a producer's attach sends
+    /// after it (`inbound`) goes to `producer::relay_reader`.
+    async fn admit_from(
+        &self,
+        (req, landing): (BuildRequest, Option<HostOutputs>),
+        tmp_dir_pack: Vec<u8>,
+        inbound: Option<Streaming<BuildMessage>>,
+    ) -> Result<Response<BuildStream>, Status> {
+        check_submission(&req, landing.as_ref())?;
         let tmp_dir_pack = Arc::new(tmp_dir_pack);
         let key = submission_key(&req, landing.as_ref(), &tmp_dir_pack);
+        let relayed = inbound.filter(|_| producer::is_request(&req));
         let key_for_reader = key.clone();
-        // Unsaid (a Nix or attach predating canLocal): today's rule, a
-        // build without network. Never one with: declined, it would run on
-        // this host's own daemon, in its network, outside every
-        // fod-network policy (§1). A producer's too, until its run reached
-        // the client, as a resubmission says (OQ1's fallback (a)).
-        let is_producer = producer::is_request(&req);
+        // Unsaid (a Nix or attach predating canLocal): the rule before it,
+        // any build without network; a producer's only until its run
+        // reached the client, as a resubmission says.
         let can_local = producer::can_local(&req, req.relay_started);
+        // What it is once a run reached it (Replay::reached_when).
+        let once_relayed = producer::can_local(&req, true);
+        let reached = req.relay_started;
 
-        // A build with network goes only to a worker that gives it a
-        // network of its own; one that does not would refuse it.
-        let mut features = req.required_features.clone();
-        if req.fixed_output {
-            features.push(NETWORK.to_owned());
-        }
+        let mut features = job_features(&req);
         // A build that says where its outputs land, whatever it says, is
         // told scratch paths other derivations are told too: it goes only
         // to a worker each of whose builds has a root of its own.
         if landing.is_some() {
             features.push(ROOT.to_owned());
         }
-        if let Some(answer) =
-            (self.await_capable_worker((&key, &req.system), &features, can_local)).await
-        {
-            return answer;
+        let declined = self.await_capable_worker((&key, &req.system), &features, can_local);
+        if let Some(declined) = declined.await {
+            return Ok(declined);
         }
 
         let paths = producer::claims(&req, landing.as_ref());
         let owner: Option<Arc<str>> = req.client.as_deref().map(Arc::from);
-        let once_relayed = producer::can_local(&req, true);
-        let asks = |sys| {
-            let client = self.state.shadow.submit(&key, sys, can_local);
-            client.owned(owner.as_ref()).relayed(once_relayed)
-        };
-        let relayed = req.relay_started;
-        let rx = loop {
+        let (rx, client, replay) = loop {
             // Registered before the checks so a release in between
             // is not missed.
             let released = self.state.inflight.lock().unwrap().released.clone();
@@ -336,27 +425,25 @@ impl attach_hub_server::AttachHub for AttachSvc {
                 .cloned();
             if let Some(replay) = existing {
                 // Its relay_started is this build's already: only the
-                // attach that listed it joins it (DD9), and it says so
-                // only after this hub acknowledged RelayStarted (DD8a).
+                // attach that listed it joins it, and says so only after
+                // this hub acknowledged its RelayStarted.
                 let sys = (req.system.as_str(), features.as_slice());
-                let client = || {
-                    let client = asks(sys);
+                let client = || self.state.shadow.submit(&key, sys, can_local);
+                let client = || client().relayed(once_relayed);
+                if let Some((rx, client)) = replay.join(can_local, owner.clone(), client).await {
                     tracing::info!(key, client = client.id, "deduplicating build submission");
-                    client
-                };
-                // Answered before this client came, and so unlisted: anew.
-                let Some(rx) = replay.join(client).await else {
-                    continue;
-                };
-                // A build held for an input this client brought is free.
-                self.state.notify.notify_waiters();
-                break (rx, replay);
+                    break (rx, client, replay);
+                }
+                // Its answer was decided before this client came: once it
+                // is unlisted, this client starts a build of its own.
+                notified.await;
+                continue;
             }
             let id = new_id();
             let replay = Arc::new(Replay::new(id.clone()));
             // A resubmission after a hub restart carries what the hub
-            // before acknowledged (DD8a), before any take can see it.
-            if relayed {
+            // before acknowledged, before any take can see it.
+            if reached {
                 replay.relay_started();
             }
             // A different submission claiming a place an in-flight build's
@@ -372,56 +459,40 @@ impl attach_hub_server::AttachHub for AttachSvc {
                 continue;
             };
             let sys = (req.system.as_str(), features.as_slice());
-            let client = asks(sys);
-            let first = client.id;
-            let joined = replay.clone();
+            let client = || self.state.shadow.submit(&key, sys, can_local);
+            let client = || client().relayed(once_relayed);
+            let joined = replay.join(can_local, owner.clone(), client).await;
+            let (rx, client) = joined.expect("a build answered before it was listed");
             // Listed, the build is queued whatever becomes of this handler,
             // as a client may join it from now on: the lookup and the push
             // are a task, begun before this handler next yields, that no
-            // cancelled submission drops. It waits for this handler's
-            // subscription (or its end), so its push's check cannot end the
-            // build as clientless first. A joining submission looks nothing up.
-            let (subscribed, on_subscribed) = oneshot::channel::<()>();
-            let state = self.state.clone();
-            let listing = Arc::new(Mutex::new(Some(listing)));
+            // cancelled submission drops. This handler's client joined
+            // first, so the push's sweep cannot end the build before it.
+            // A joining submission looks nothing up.
+            let (state, joined, client_id) = (self.state.clone(), replay.clone(), client.id);
             tokio::spawn(async move {
                 let unqueued = Unqueued(Some((id.clone(), replay.clone())));
-                let _ = on_subscribed.await;
                 let sources = sources::of(&state.daemon_pool, &req).await;
-                let mut job = Job {
+                let path = state.used.path(&req);
+                let job = Job {
                     id,
                     key,
                     req,
                     tmp_dir_pack,
                     features,
+                    path,
+                    sources,
                     replay,
-                    listing,
+                    listing: Mutex::new(Some(listing)),
                     attempts: 0,
                     transport_losses: 0,
                     queued_at: Instant::now(),
                     loss: None,
                     deferred: None,
-                    expected: Expected::prior(false),
-                    expected_at: None,
-                    sources,
-                    placed: Default::default(),
                 };
-                state.placement.lock().unwrap().refresh(&mut job);
-                tracing::info!(
-                    id = job.id,
-                    key = job.key,
-                    client = first,
-                    system = job.req.system,
-                    drv = drv_name(&job.req).unwrap_or_default(),
-                    owner = job.req.client.as_deref().unwrap_or_default(),
-                    drv_path = job.req.drv_path.as_deref().unwrap_or_default(),
-                    "queueing build"
-                );
-                if let Some(row) = producer::drv_path_row(&job)
-                    && let Some(record) = &state.placement.lock().unwrap().record
-                {
-                    record.send(row);
-                }
+                log_queued(&job, client_id);
+                let of = Of::new(&job);
+                state.record.drv_path(&of, job.req.drv_path.as_deref());
                 Metrics::inc(&state.metrics.submitted);
                 enqueue(&mut *state.queue.lock().await, job);
                 unqueued.queued();
@@ -429,18 +500,30 @@ impl attach_hub_server::AttachHub for AttachSvc {
                 // Close the check-then-queue race: the last capable worker
                 // may have disconnected (and swept the queue) between the
                 // capability check above and this push.
-                state.hold_unservable().await;
+                state.fail_unservable().await;
             });
-            let rx = joined.subscribe_as(client).await;
-            let _ = subscribed.send(());
-            break (rx, joined);
+            break (rx, client, joined);
         };
-        let (rx, replay) = rx;
-        if is_producer {
+        if let Some(inbound) = relayed {
             tokio::spawn(producer::relay_reader(inbound, replay, key_for_reader));
         }
-        Ok(Response::new(ReceiverStream::new(rx)))
+        Ok(marked(Attached::new(rx, client)))
     }
+}
+
+/// Once `state`'s queue holds more than `before` builds: an answered
+/// submission's push is a task of its own (`admit_from`) that may not
+/// have run yet. Polled by the clock, so that a paused one advances,
+/// and bounded by DAEMON_ANSWER, the latest its lookup ends.
+#[cfg(test)]
+pub(super) async fn pushed_past(state: &HubState, before: usize) {
+    let pushed = async {
+        while state.queue.lock().await.len() <= before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let bound = tokio::time::timeout(DAEMON_ANSWER, pushed);
+    assert!(bound.await.is_ok(), "not queued");
 }
 
 /// A listed build's replay, until its build is queued: should the task

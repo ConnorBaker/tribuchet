@@ -23,13 +23,14 @@ and owns transfer, scheduling and execution itself.
 - Workers dial the hub over gRPC with mutual TLS, so they can sit
   behind NAT. They register the systems and features they serve.
 - Hub scheduling with per-system queues and capability matching
-  (`kvm`, `uid-range`, `big-parallel`, …). Identical submissions share
-  one build.
+  (`kvm`, `uid-range`, `big-parallel`, …). Submissions identical but
+  for their client's timeouts share one build.
 - Inputs and outputs travel as content-defined chunks, and only the
   chunks the other side lacks. No store-path rewriting.
 - Builds survive hub and worker restarts and reloads, so deploys don't
-  kill in-flight builds. A build is cancelled when its `nix build`
-  goes away.
+  kill in-flight builds. A build whose `nix build` goes away is
+  cancelled once another build waits for its slot; a client that asks
+  again before that joins it.
 - Sandboxing equivalent to Nix's own: Linux namespaces with per-build
   cgroup limits, macOS Seatbelt under per-build users. Adds
   `uid-range` builds and cross-system user-mode emulation.
@@ -42,17 +43,15 @@ and owns transfer, scheduling and execution itself.
 - A CPU arbiter, always on where the kernel counts each cgroup's frozen
   time (Linux 6.18 or later): while the oldest parallel build keeps
   every CPU busy, younger parallel builds are frozen until it no longer
-  does, and only while what they pin together fits their memory
-  caps and the host's available memory; frozen time counts toward
-  neither `build-timeout-secs` and `max-silent-time-secs` (both off by
-  default) nor a client's `timeout` and `max-silent-time`. There is no setting to
-  turn it off;
-  DESIGN.md (CPU arbitration) says why.
+  does, and only while what they pin together fits their memory caps
+  and the host's available memory; frozen time counts toward neither
+  `build-timeout-secs` and `max-silent-time-secs` nor a client's
+  `timeout` and `max-silent-time`. There is no setting to turn it off;
+  DESIGN.md (CPU arbitration) describes it.
 - NixOS and nix-darwin modules for both services, and an OCI worker
   image for hosts without Nix.
 
 [presto-pasta]: https://github.com/Mic92/presto-pasta
-[pasta]: https://passt.top/
 
 ## Getting started
 
@@ -184,19 +183,16 @@ deploys. Upgrade workers before or with the hub: a hub sends a
 fixed-output build only to a worker advertising `tribuchet-network`,
 which older workers never do, even with `/dev/net/tun`, so until an
 upgraded worker with `/dev/net/tun` registers every fixed-output build
-waits. A hub also sends a build whose outputs land elsewhere than its
-scratch paths (a floating content-addressed derivation under build.json
-version 2) only to a worker advertising `tribuchet-root`, which older
-workers never do, nor any macOS worker. Move the hub's Nix to one that
-writes version 2 last, once every worker is upgraded and `/workers`
-lists the feature on every worker for each system it serves that is not
-a Darwin one: until a worker lists it, such a build is declined to the
-client's Nix, which builds it on the hub's host without a word, up to
-its `max-jobs` at once, or refused where that Nix cannot build it. The
-build agents and their builds run in
-`system-tribuchet\x2dagent.slice`, and no agent is ever an OOM victim:
-cap the slice (`systemd.slices."system-tribuchet\\x2dagent"`) to keep
-memory for the rest of the host.
+is declined to the client's Nix. A hub also sends a build whose outputs
+land elsewhere than its scratch paths (a floating content-addressed
+derivation under build.json version 2) only to a worker advertising
+`tribuchet-root`, which older workers never do, nor any macOS worker.
+Move the hub's Nix to one that writes version 2 last, once every worker
+is upgraded and `/workers` lists the feature on every worker for each
+system it serves that is not a Darwin one: until a worker lists it, such
+a build is declined to the client's Nix, which builds it on the hub's
+host without a word, up to its `max-jobs` at once, or refused where that
+Nix cannot build it.
 
 ### macOS (nix-darwin)
 
@@ -228,25 +224,30 @@ $ podman run -d --name tribuchet-worker \
 
 The one extra syscall rule the sandbox needs is also available on its
 own in [`nix/seccomp-additions.json`](nix/seccomp-additions.json), to
-append to a base profile of your choice.
+append to a base profile of your choice. The base profile must also
+let a build load a seccomp filter of its own, as podman's default does
+(the `seccomp` call, or `prctl` where that call is refused): each build
+loads Nix's system-call filter for itself.
 
 For docker replace `unmask=ALL` with `systempaths=unconfined`. On
 Kubernetes ship the profile as a `Localhost` seccomp profile, or fall
 back to `Unconfined`, and set `procMount: Unmasked`.
 
 Compared to the NixOS module the agents get no delegated cgroup, so
-`build-memory-max` and uid-range builds are unavailable. The `/nix`
+`build-memory-max` and uid-range builds are unavailable and the CPU
+arbiter (DESIGN.md, "CPU arbitration") freezes no build. The `/nix`
 volume is only a cache. The daemon garbage-collects it via the
 `min-free` and `max-free` settings baked into the image.
 
 A worker must share its build agents' network namespace and see their
 sockets at the paths they were bound by, or at symlinks to those: every
 10 s it sets aside an idle agent whose socket has no listening entry in
-its own /proc/net/unix, matched by resolving both paths. The image's
-spawned agents share it. A worker in a container of its own, given
-agents outside it (`agent-sockets`, `agent-sockets-dir`), would see none
-of their sockets listen; nor does it match a bind mount of their
-directory at another path, which resolving does not see through.
+its own /proc/net/unix, matched by resolving both paths (an entry bound
+by a relative path matches by its file name alone). The image's spawned
+agents share it. A worker in a container of its own, given agents
+outside it (`agent-sockets`, `agent-sockets-dir`), would see none of
+their sockets listen; nor does it match a bind mount of their directory
+at another path, which resolving does not see through.
 
 ## Prometheus metrics
 
@@ -256,7 +257,7 @@ Set `metrics-listen = "127.0.0.1:7438"` in `hub.toml` and the hub serves
 | metric | type | labels | meaning |
 |---|---|---|---|
 | `tribuchet_builds_submitted_total` | counter | | builds accepted for scheduling |
-| `tribuchet_builds_declined_total` | counter | | builds declined because no capable worker registered in time |
+| `tribuchet_builds_declined_total` | counter | | builds declined: no capable worker in time, lost too often, or the hub could not carry them |
 | `tribuchet_builds_requeued_total` | counter | | builds requeued after a worker session was lost |
 | `tribuchet_builds_failed_total` | counter | | builds that ended in failure |
 | `tribuchet_builds_succeeded_total` | counter | | builds that completed |
@@ -264,67 +265,51 @@ Set `metrics-listen = "127.0.0.1:7438"` in `hub.toml` and the hub serves
 | `tribuchet_system_slots` | gauge | system | build slots of connected workers. A worker serving several systems counts in each. Free slots are `slots - running` |
 | `tribuchet_workers_connected` | gauge | | workers with an open session |
 | `tribuchet_workers_for_system` | gauge | system | connected workers advertising a system |
-| `tribuchet_workers_without_agents` | gauge | | connected workers that reach no build agent (no slot): the hub places them no new build, and their builds not started wait for an agent |
+| `tribuchet_workers_without_agents` | gauge | | connected workers with no build slot (`max_jobs` 0 on `/workers`): a worker that reaches none of its build agents. It stays connected and starts no build until it reaches one again |
 | `tribuchet_queue_seconds` | histogram | system | time a build waited for a worker, per attempt. Its `_count` is the number of dispatches |
 | `tribuchet_build_seconds` | histogram | system | wall time of a build on its worker |
 | `tribuchet_build_cpu_seconds` | histogram | system | CPU time of a build |
 | `tribuchet_build_peak_memory_bytes` | histogram | system | peak memory of a build |
 | `tribuchet_worker_messages_total` | counter | type | messages received from workers |
 | `tribuchet_worker_message_bytes_total` | counter | type | encoded bytes of those messages |
+| `tribuchet_hub_record_writing` | gauge | | 1 while the hub writes its build record |
+| `tribuchet_hub_record_uncommitted_rows` | gauge | | rows handed to the build record and not yet committed |
+| `tribuchet_hub_record_failed_commits_total` | counter | | commits of the build record that failed (their rows are kept) |
 
 `GET /workers` on the same port lists the connected workers as indented
 JSON, sorted by name, with `name`, `systems` and their features, `max_jobs`
-(as the worker's last heartbeat said: a slot per build agent it reaches,
-at most its max-jobs; 0 when it reaches none) and `connected_seconds`.
+(as the worker's registration or last heartbeat said: a slot per build
+agent it reaches, at most its max-jobs; 0 when it reaches none) and
+`connected_seconds`.
 
 ## Fixed-output network policy
 
 On Linux workers with `/dev/net/tun`, fixed-output builds run in a
 private network namespace and reach the outside through the embedded
-[presto-pasta] user-mode NAT. A Linux worker without it refuses them
-instead of running them in its own network, and does not advertise
-`tribuchet-network`, which the hub requires for them, so it is sent
-none. A worker gives a build a network of its own only on Linux with
-`/dev/net/tun`, so no current macOS worker advertises
-`tribuchet-network`: a darwin fixed-output build waits, its clients
-told, until such a worker registers or the client gives up. The
-worker's loopback services and abstract sockets are never reachable
-from there: the worker refuses connections to loopback and unspecified
-addresses, and to every address on its own interfaces, whatever
-`fod-network` says.
-Nor are other non-public destinations (LAN and tailnet hosts, cloud
-metadata services) unless a `fod-network` rule allows them. The sandbox gets IPv6
-only where the worker has an IPv6 default route its connects can use:
-when the first IPv6 default route of the worker's main routing table
-leaves through an interface with a global or ULA address that is
-neither deprecated nor tentative. Elsewhere it gets none. That is
-Tribuchet's choice, not [pasta]'s, whose guest still gets IPv6 there:
-routes copied from an interface with a link-local address, or a
-default route via fe80::1 in its local mode. presto-pasta can give the
-sandbox only a default route, and one the worker cannot serve would
-make the guest try IPv6 first (RFC 6724 rule 2) and wait out UDP
-timeouts there. So a worker whose only IPv6 is a tailnet's, as with
-Tailscale (its own /128 address in the main table, the tailnet's
-prefix in a table of its own), gives the sandbox none, as do a worker
-with only link-local IPv6 and one whose default route's interface has
-no usable address. A connection the worker cannot make
-fails in the sandbox at once with the worker's error: network or host
-unreachable, permission denied when a firewall refuses it (host
-unreachable over IPv4, which has no ICMP code for it), or refused. Only
-a worker short of ports, memory or file descriptors leaves the sandbox
-to retry. On top of that the optional `fod-network` setting filters
-which destinations such builds may connect to. It lives in the worker's
-freeform settings, so with the NixOS module it is plain Nix:
+[presto-pasta] user-mode NAT; a Linux worker without it refuses them
+rather than run them in the host's network. Only a worker with it
+advertises `tribuchet-network`, which the hub requires for them, so a
+Linux worker without it and every macOS worker are sent none: with no
+worker that advertises it, the hub declines a fixed-output build to the
+client's Nix, as it declines any build no worker serves.
+The worker's loopback services, its
+abstract sockets and the addresses of its own interfaces are never
+reachable from there. A destination that is not public, or that is on
+a network one of the worker's interfaces is on, is reachable only where
+a rule allows it. The optional `fod-network` setting holds the rules
+and filters which destinations such builds may connect to. It lives in
+the worker's freeform settings, so with
+the NixOS module it is plain Nix:
 
 ```nix
 services.tribuchet-worker.settings.fod-network = {
-  # action when no rule matches a public destination (default:
-  # "allow"); a non-public one no rule matches is always refused
+  # action when no rule matches a public destination (default: "allow")
   default = "allow";
 
   # ordered rules, first match wins
   rules = [
     {
+      # a private destination needs a rule
       action = "allow";
       dst = "10.20.0.15"; # single IP or CIDR, IPv4 or IPv6
       ports = [ "443" ];
@@ -349,9 +334,11 @@ Without the module the same structure goes into worker.toml as a
 
 Each rule matches on the destination of a new outbound connection:
 
-- `dst`: `"any"`, `"private"` (everything non-public: loopback,
-  RFC 1918, link-local, ULA, CGNAT, multicast), a single IP, or a CIDR
-  like `"192.0.2.0/24"` or `"2001:db8::/32"`.
+- `dst`: `"any"`, `"private"` (everything non-public: RFC 1918,
+  link-local, ULA, CGNAT, multicast, and any host on a network the
+  worker is on), a single IP, or a CIDR
+  like `"192.0.2.0/24"` or `"2001:db8::/32"`. No rule opens loopback
+  or an address of the worker itself.
 - `proto`: `"tcp"`, `"udp"` or `"any"`.
 - `ports`: destination ports, single (`"443"`) or inclusive ranges
   (`"8000-8999"`). Empty or omitted means any port.

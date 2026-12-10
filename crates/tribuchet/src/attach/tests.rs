@@ -1,4 +1,4 @@
-//! attach: requests, output delivery, declines, and producers' relays.
+//! Tests of attach's output delivery and its declines.
 
 use std::sync::{Arc, Mutex};
 use std::vec::IntoIter;
@@ -8,21 +8,9 @@ use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
 
 use super::*;
-use crate::build_json::tests::{HASH, INPUT_ADDRESSED, SRI, doc};
+use crate::build_json::tests::doc;
 use crate::proto::AttachEvent;
 use crate::proto::attach_hub_server::{AttachHub, AttachHubServer};
-
-/// A request names the client build.json names, else the nix-daemon
-/// connection running attach.
-#[test]
-fn a_request_names_its_client() {
-    let mut build = doc(&serde_json::json!({}));
-    build.client = Some("asked".into());
-    let (req, _) = request(build);
-    assert_eq!(req.client.as_deref(), Some("asked"), "build.json's client");
-    let (req, _) = request(doc(&serde_json::json!({})));
-    assert_eq!(req.client, daemon_connection(), "the daemon connection");
-}
 
 /// zstd-compressed NAR of a single regular file, as the hub streams it.
 fn zstd_nar_of_file(dir: &Path, body: &[u8]) -> Vec<u8> {
@@ -189,15 +177,16 @@ fn paths(dir: &Path, sub: &str, names: &[&str]) -> serde_json::Value {
     serde_json::Value::Object(names.iter().map(at).collect())
 }
 
-/// A build declined after one output was delivered and another in
-/// part (OutputRestart for both, then exit 222) leaves neither tree,
-/// nor one written in part to a hub gone before: Nix builds it next,
-/// in place on Darwin or without a sandbox. What it did not write stays.
-/// The hub goes away once, and run_async sends the same submission
-/// again. So under version 1, and under 2 at the places it names.
+/// A build declined after one output was delivered and another in part
+/// (OutputRestart for both, then exit 222) leaves neither tree, nor one
+/// written in part to a hub gone before: Nix builds it next, in place on
+/// Darwin or without a sandbox. What it did not write stays, and (#261) a
+/// tree at an output's place that attach did not write fails the decline,
+/// naming that place. The hub goes away once, and run_async sends the same
+/// submission again. So under version 1, and under 2 at the places it names.
 #[tokio::test]
 async fn a_decline_leaves_no_output_tree_attach_wrote() {
-    for version in [1, 2] {
+    for (version, unsent) in [(1, false), (2, false), (1, true), (2, true)] {
         let dir = tempfile::tempdir().unwrap();
         let names = ["earlier", "whole", "part", "unsent"];
         // Version 2's scratch paths lie in a directory never made.
@@ -209,7 +198,10 @@ async fn a_decline_leaves_no_output_tree_attach_wrote() {
             ),
         };
         let [earlier, whole, part, _] = names.map(|n| told[n].as_str().unwrap());
-        fs::write(dir.path().join("unsent"), b"not attach's").unwrap();
+        let not_attachs = dir.path().join("unsent");
+        if unsent {
+            fs::write(&not_attachs, b"not attach's").unwrap();
+        }
         let chunk = zstd_nar_of_file(dir.path(), b"output");
         let gone = vec![output(earlier, &chunk, false)];
         let declining = vec![
@@ -222,16 +214,21 @@ async fn a_decline_leaves_no_output_tree_attach_wrote() {
         ];
         let (socket, hub) = hub(dir.path(), vec![Ok(gone), Ok(declining)]);
         let build = document(dir.path(), version, &told, &host);
-        let code = run_async(build, socket, None).await.unwrap();
-        assert_eq!(code, DECLINE_EXIT_CODE);
+        let code = run_async(build, socket, None).await;
+        let at = format!("version {version}, unsent {unsent}");
+        if unsent {
+            let said = code.expect_err("a decline over a tree passed on");
+            let place = not_attachs.display();
+            let want = format!("hub declined after {place} was unpacked");
+            assert_eq!(said.to_string(), want, "{at}");
+        } else {
+            assert_eq!(code.unwrap(), DECLINE_EXIT_CODE, "{at}");
+        }
         let left = names.map(|n| fs::symlink_metadata(dir.path().join(n)).is_ok());
-        assert_eq!(left, [false, false, false, true], "version {version}: left");
+        assert_eq!(left, [false, false, false, unsent], "{at}: left");
         let got = hub.got.lock().unwrap();
-        assert_eq!(got.len(), 2, "version {version}: submissions");
-        assert_eq!(
-            got[0], got[1],
-            "version {version}: the resubmission differs"
-        );
+        assert_eq!(got.len(), 2, "{at}: submissions");
+        assert_eq!(got[0], got[1], "{at}: the resubmission differs");
     }
 }
 
@@ -249,7 +246,9 @@ async fn delivered(
     let names = ["out", "dev"];
     let told = paths(dir, ["", "told"][usize::from(version == 2)], &names);
     let host = host_outputs.map(|sub| paths(dir, sub, &names));
+    // Both exist, so an output left at the wrong one is found there.
     fs::create_dir_all(dir.join("host")).unwrap();
+    fs::create_dir_all(dir.join("told")).unwrap();
     let chunk = zstd_nar_of_file(dir, b"output");
     let stream = |n: &str| {
         let path = told[n].as_str().unwrap();
@@ -262,8 +261,9 @@ async fn delivered(
     let build = document(dir, version, &told, &host.unwrap_or_default());
     let code = run_async(build, socket, None).await.unwrap();
     assert_eq!(code, 0);
-    assert!(!dir.join("told").exists(), "written at a scratch path");
     let has = |sub: &str, n: &&str| fs::read(dir.join(sub).join(n)).is_ok_and(|b| b == b"output");
+    let scratch = names.iter().any(|n| has("told", n));
+    assert!(!scratch, "written at a scratch path");
     let other = ["host", ""][usize::from(at == "host")];
     assert!(
         !names.iter().any(|n| has(other, n)),
@@ -385,40 +385,22 @@ async fn only_a_landing_refused_as_invalid_is_hinted_as_an_old_hub() {
     }
 }
 
-/// Attach sends fixed_output as build_json tells it, true for an output
-/// at the path of the hash it declares; and can_local false for any
-/// declaring a hash, which the client's Nix would build in its host's
-/// network, whatever Nix wrote; for any other, what Nix wrote.
-#[test]
-fn attach_sends_fixed_output_only_for_an_output_at_its_hash() {
-    let hash = serde_json::json!({"outputHash": HASH});
-    let cases = [
-        (&hash, SRI, Some(true)),
-        (&hash, INPUT_ADDRESSED, Some(true)),
-        (&hash, INPUT_ADDRESSED, None),
-        (&serde_json::json!({}), INPUT_ADDRESSED, Some(true)),
-        (&serde_json::json!({}), INPUT_ADDRESSED, None),
-    ];
-    let sent = cases.map(|(env, out, can)| {
-        let mut build = doc(env);
-        build.outputs = [("out".to_owned(), out.to_owned())].into();
-        build.can_build_locally = can;
-        let (req, _) = request(build);
-        (req.fixed_output, req.can_local)
+/// A dynamic-derivation producer is declined (222) before attach
+/// connects to a hub, and Nix builds it itself.
+#[tokio::test]
+async fn a_producer_is_declined_before_any_hub() {
+    let dir = tempfile::tempdir().unwrap();
+    let build = serde_json::json!({
+        "version": 1, "builder": "", "args": [], "inputPaths": [],
+        "env": {
+            "requiredSystemFeatures": "builder-rpc-v0",
+            "NIX_REMOTE": "unix:///build/.nix-socket",
+        },
+        "topTmpDir": dir.path(), "tmpDirInSandbox": "/build", "storeDir": "/nix/store",
+        "system": "x86_64-linux", "outputs": {"out": "/nix/store/x-out"},
     });
-    let want = [
-        (true, Some(false)),
-        (false, Some(false)),
-        (false, Some(false)),
-        (false, Some(true)),
-        (false, None),
-    ];
-    assert_eq!(sent, want);
-}
-
-/// Only a build declaring a hash it is not at gets the line.
-#[test]
-fn the_untold_hint_is_for_a_hash_at_another_path_only() {
-    let got = [None, Some(true), Some(false)].map(|told| untold_hint(told).is_some());
-    assert_eq!(got, [false, false, true]);
+    let build = serde_json::from_value(build).unwrap();
+    let no_hub = dir.path().join("no-hub.sock");
+    let code = run_async(build, no_hub, None).await;
+    assert_eq!(code.map_err(|e| e.to_string()), Ok(DECLINE_EXIT_CODE));
 }

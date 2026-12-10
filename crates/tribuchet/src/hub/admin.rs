@@ -1,5 +1,5 @@
 //! The operator's commands, on the hub's local socket (proto HubAdmin):
-//! retiring a worker for good (SEMANTICS-7 U4).
+//! retiring a worker for good.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -8,7 +8,7 @@ use tonic::{Request, Response, Status};
 
 use super::known::Forget;
 use super::state::HubState;
-use crate::errors::{Result, err_ctx};
+use crate::errors::{Error, Result, err_ctx};
 use crate::proto::hub_admin_client::HubAdminClient;
 use crate::proto::hub_admin_server::HubAdmin;
 use crate::proto::{DecommissionReply, DecommissionRequest};
@@ -20,10 +20,10 @@ pub(super) struct AdminSvc {
 
 #[tonic::async_trait]
 impl HubAdmin for AdminSvc {
-    /// The worker leaves the known set and is no longer awaited; the queue
-    /// is answered anew (L11′). Whether it is connected is asked under the
-    /// known set's lock, which a registration holds to connect, so a
-    /// connected worker is never forgotten.
+    /// The worker leaves the known set and the fragment, and is no longer
+    /// awaited; the queue is answered anew. Whether it is connected is
+    /// asked under the known set's lock, which a registration holds to
+    /// connect, so a connected worker is never forgotten.
     async fn decommission(
         &self,
         request: Request<DecommissionRequest>,
@@ -49,7 +49,7 @@ impl HubAdmin for AdminSvc {
         state.regen_nix_config();
         state.shadow.decommissioned(&name);
         tracing::warn!(worker = name, "decommissioned");
-        state.hold_unservable().await;
+        state.fail_unservable().await;
         Ok(Response::new(DecommissionReply {}))
     }
 }
@@ -59,7 +59,7 @@ impl HubAdmin for AdminSvc {
 mod tests;
 
 /// `tribuchet decommission`: ask the hub at `socket` to retire `worker`.
-pub fn decommission(socket: &Path, worker: &str) -> Result<()> {
+pub fn decommission(socket: &Path, worker: &str) -> Result<(), Box<Error>> {
     let rt = rt::runtime("trib-admin").map_err(err_ctx("creating the tokio runtime"))?;
     rt.block_on(async {
         let mut client = HubAdminClient::new(attach::connect(socket).await?);

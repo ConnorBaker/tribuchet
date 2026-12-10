@@ -5,13 +5,13 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use sandbox_proto::agent::StartRequest;
 use tokio::sync::Notify;
 
-use super::agents::{AgentBuild, unreachable};
-use super::resume::CANCELLED;
-use crate::errors::{Result, chain, err_msg};
+use super::agents::{AgentBuild, silent, unreachable};
+use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::proto::RequestJob;
 
 /// The agent sockets and the leases on them.
@@ -30,7 +30,8 @@ pub(super) struct Pool {
 struct Agents {
     all: Vec<PathBuf>,
     free: Vec<PathBuf>,
-    /// Agents nothing answered on, until a probe reaches them again.
+    /// Agents nothing answered or listens on, until a probe reaches them
+    /// again.
     down: Vec<PathBuf>,
     /// Every lease, also one on an agent outside `all` (an adopted build's,
     /// no longer configured) and one waiting for an agent.
@@ -39,6 +40,9 @@ struct Agents {
     /// leaves one outside `all` out until its lease ends (a sweep of it,
     /// down, would kill its build).
     running: Vec<PathBuf>,
+    /// Leased agents lost in a bounded Finish or Cleanup (`down_at_end`):
+    /// set down, not free, when their lease ends.
+    lost: Vec<PathBuf>,
 }
 
 /// The slots, read together.
@@ -102,6 +106,7 @@ impl Pool {
             down: Vec::new(),
             leases: 0,
             running: Vec::new(),
+            lost: Vec::new(),
         };
         Arc::new(Self {
             agents: Mutex::new(agents),
@@ -151,11 +156,18 @@ impl Pool {
         Lease { pool, socket }
     }
 
-    /// Set a free agent aside until a probe reaches it again. False if it
-    /// is not free.
+    /// Set a free agent aside until a probe reaches it again. False, and
+    /// nothing changes, if it is not free: a leased agent stays leased.
     pub(super) fn mark_down(&self, socket: &Path) -> bool {
         let agents = &mut *self.lock();
         shift(&mut agents.free, &mut agents.down, socket)
+    }
+
+    /// Set the leased agent `socket` down when its lease ends, not free:
+    /// lost in a bounded Finish or Cleanup, it may still be in that call.
+    /// The rescan returns it once it answers.
+    pub(super) fn down_at_end(&self, socket: &Path) {
+        self.lock().lost.push(socket.to_path_buf());
     }
 
     /// A probe reached `socket`: free again if it was down.
@@ -200,48 +212,61 @@ pub(super) struct Lease {
 
 impl Lease {
     /// Start the build on the lease's agent, or on the next one free if
-    /// nothing answers there (`next_agent`).
+    /// nothing answers there (`next_agent`). The agent's answer is waited
+    /// for the build's limit `within`: one silent that long may still
+    /// start the build, so it is set down at the lease's end (the rescan
+    /// that reaches it cleans up) and the build fails.
     pub(super) fn start(
         &mut self,
         req: &StartRequest,
         tmp_pack: &fs::File,
         log: &fs::File,
+        within: Option<Duration>,
         cancelled: impl Fn() -> bool,
         waiting: impl FnOnce(),
-    ) -> Result<(PathBuf, AgentBuild)> {
+    ) -> Result<(PathBuf, AgentBuild), Box<Error>> {
         let mut waiting = Some(waiting);
         loop {
             if let Some(socket) = self.socket.clone() {
-                match AgentBuild::start(&socket, req, tmp_pack, log) {
+                match AgentBuild::start(&socket, req, tmp_pack, log, within) {
+                    Err(e @ Error::Framing(_)) if silent(&e) => {
+                        self.pool.down_at_end(&socket);
+                        let why = err_ctx("build timed out while its agent started it")(e);
+                        return Err(Box::new(why));
+                    }
                     Err(e) if unreachable(&e) => {
                         tracing::warn!(id = req.build_id, "{}; trying another agent", chain(&e));
                     }
-                    started => return started.map(|build| (socket, build)),
+                    started => return started.map(|build| (socket, build)).map_err(Box::new),
                 }
             }
-            self.next_agent(&cancelled, &mut waiting)?;
+            if !self.next_agent(&cancelled, &mut waiting) {
+                return Err(Box::new(err_msg("build cancelled")));
+            }
         }
     }
 
     /// Its agent did not answer: set it down and take a free one, in one
     /// step. With none free the lease, still counted, waits for one,
     /// calling `waiting` once, until `cancelled`, which runs under the
-    /// pool's lock (a panic in it would poison the pool).
-    /// Only a lease from `lease()` starts, so its agent is in the pool.
+    /// pool's lock (a panic in it would poison the pool). The wait ends
+    /// at a wake: a lease given back, an agent up or a cancel. False if
+    /// cancelled. Only a lease from `lease()` starts, so its agent is in
+    /// the pool.
     fn next_agent(
         &mut self,
         cancelled: &impl Fn() -> bool,
         waiting: &mut Option<impl FnOnce()>,
-    ) -> Result<()> {
+    ) -> bool {
         let mut agents = self.pool.lock();
         agents.down.extend(self.socket.take());
         loop {
             self.socket = agents.free.pop();
             if self.socket.is_some() {
-                return Ok(());
+                return true;
             }
             if cancelled() {
-                return Err(err_msg(CANCELLED));
+                return false;
             }
             if let Some(waiting) = waiting.take() {
                 drop(agents);
@@ -252,6 +277,28 @@ impl Lease {
             }
         }
     }
+
+    /// End the lease with its agent set down, not free: the agent did not
+    /// answer and may still run the build, which the probe that reaches it
+    /// again cleans up. An agent another running build leases stays leased.
+    pub(super) fn end_down(mut self) {
+        if let Some(socket) = self.socket.take() {
+            let agents = &mut *self.pool.lock();
+            let others = unlease(agents, &socket);
+            if agents.all.contains(&socket) && !others {
+                agents.down.push(socket);
+            }
+        }
+    }
+}
+
+/// `socket`'s lease out of `running`; whether another running build still
+/// leases it.
+fn unlease(agents: &mut Agents, socket: &Path) -> bool {
+    if let Some(i) = agents.running.iter().position(|s| s == socket) {
+        agents.running.swap_remove(i);
+    }
+    agents.running.iter().any(|s| s == socket)
 }
 
 impl Drop for Lease {
@@ -262,11 +309,15 @@ impl Drop for Lease {
         let mut agents = self.pool.lock();
         agents.leases -= 1;
         if let Some(socket) = self.socket.take() {
-            if let Some(i) = agents.running.iter().position(|s| *s == socket) {
-                agents.running.swap_remove(i);
-            }
-            if agents.all.contains(&socket) && !agents.running.contains(&socket) {
-                agents.free.push(socket);
+            let others = unlease(&mut agents, &socket);
+            let lost = agents.lost.iter().position(|s| *s == socket);
+            let lost = lost.filter(|_| !others).map(|i| agents.lost.swap_remove(i));
+            if agents.all.contains(&socket) && !others {
+                if lost.is_some() {
+                    agents.down.push(socket);
+                } else {
+                    agents.free.push(socket);
+                }
             }
         }
         drop(agents);

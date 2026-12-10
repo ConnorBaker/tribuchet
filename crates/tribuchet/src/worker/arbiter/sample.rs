@@ -1,35 +1,24 @@
-//! What the arbiter reads of a build: where its cgroup is, how many of
-//! its threads are runnable, and how long it was frozen.
+//! What the arbiter reads of a build: how many of its threads are
+//! runnable, and whether it is frozen.
 
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::errors::Error;
 use crate::errors::{Result, err_msg};
 use crate::fsutil::stat_field;
-use crate::worker::caps::cgroup_path;
+use crate::worker::frozen::frozen_usec;
 
-/// The build cgroup holding `pid`, from `/proc/<pid>/cgroup` cut at
-/// `build-<build_id>` (the payload may have moved the pid into a
-/// subgroup of its own). None when builds run without a cgroup.
-pub(super) fn build_cgroup(pid: i32, build_id: &str) -> Option<PathBuf> {
-    cgroup_dir(
-        &fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?,
-        build_id,
-    )
-}
-
-/// The first from the root: the payload may name a subgroup alike.
-fn cgroup_dir(proc_cgroup: &str, build_id: &str) -> Option<PathBuf> {
-    let leaf = format!("build-{build_id}");
-    let dirs = cgroup_path(proc_cgroup)?;
-    let first = dirs.ancestors().filter(|d| d.ends_with(&leaf)).last();
-    first.map(Path::to_path_buf)
+/// The cgroup v2 dir a `/proc/<pid>/cgroup` text names.
+fn cgroup_path(proc_cgroup: &str) -> Option<PathBuf> {
+    let path = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?;
+    Some(PathBuf::from(format!("/sys/fs/cgroup{}", path.trim())))
 }
 
 /// The cgroups directly below cgroup `dir`.
-pub(crate) fn subgroups(dir: &Path) -> io::Result<Vec<PathBuf>> {
+fn subgroups(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let dirs = fs::read_dir(dir)?.flatten();
     Ok(dirs
         .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
@@ -65,25 +54,6 @@ fn stat_state(stat: &str) -> Option<char> {
     stat.rsplit_once(") ")?.1.chars().next()
 }
 
-/// `usage_usec` of a cgroup's cpu.stat: the CPU time it has used; None
-/// when it cannot be read (gone).
-pub(super) fn cpu_usec(dir: &Path) -> Option<u64> {
-    stat_field(
-        &fs::read_to_string(dir.join("cpu.stat")).ok()?,
-        "usage_usec",
-    )
-}
-
-/// `frozen_usec` of a cgroup's cgroup.stat.local: the time it spent
-/// between a freeze and the thaw. None when it cannot be read (the
-/// cgroup is gone).
-pub(crate) fn frozen_usec(dir: &Path) -> Option<u64> {
-    stat_field(
-        &fs::read_to_string(dir.join("cgroup.stat.local")).ok()?,
-        "frozen_usec",
-    )
-}
-
 /// The kernel counts each cgroup's frozen time (cgroup.stat.local's
 /// frozen_usec, which Linux 6.18 added: cgroup-v2.rst there, "exists in
 /// non-root cgroups"), checked on this process's own cgroup, which
@@ -91,13 +61,13 @@ pub(crate) fn frozen_usec(dir: &Path) -> Option<u64> {
 /// arbiter relies on it to keep freezes out of a build's running time;
 /// without it that fails and nothing says so, so the arbiter is off on
 /// such a host instead.
-pub(super) fn require_frozen_time(proc_cgroup: &str, release: &str) -> Result<()> {
+pub(super) fn require_frozen_time(proc_cgroup: &str, release: &str) -> Result<(), Box<Error>> {
     counts_frozen_time(cgroup_path(proc_cgroup).as_deref(), release)
 }
 
 /// Whether `own`, a non-root cgroup, counts frozen time on kernel
 /// `release`; an error naming both if not.
-fn counts_frozen_time(own: Option<&Path>, release: &str) -> Result<()> {
+fn counts_frozen_time(own: Option<&Path>, release: &str) -> Result<(), Box<Error>> {
     if own.and_then(frozen_usec).is_some() {
         return Ok(());
     }
@@ -105,11 +75,11 @@ fn counts_frozen_time(own: Option<&Path>, release: &str) -> Result<()> {
         || "no cgroup v2 of its own".to_owned(),
         |cg| format!("none in {}", cg.join("cgroup.stat.local").display()),
     );
-    Err(err_msg(format!(
+    Err(Box::new(err_msg(format!(
         "the CPU arbiter needs Linux 6.18 or later, whose cgroups count their frozen time \
          (cgroup.stat.local frozen_usec); this kernel, {release}, does not ({place}). \
          Run the worker on Linux 6.18 or later for builds to be arbitrated"
-    )))
+    ))))
 }
 
 /// Whether cgroup.freeze asks for the cgroup to be frozen; None when it
@@ -120,6 +90,15 @@ pub(super) fn freeze_requested(dir: &Path) -> Option<bool> {
         "0" => Some(false),
         _ => None,
     }
+}
+
+/// `usage_usec` of a cgroup's cpu.stat: the CPU time it has used; None
+/// when it cannot be read (gone).
+pub(super) fn cpu_usec(dir: &Path) -> Option<u64> {
+    stat_field(
+        &fs::read_to_string(dir.join("cpu.stat")).ok()?,
+        "usage_usec",
+    )
 }
 
 /// Whether cgroup.events says the cgroup has reached frozen.
@@ -144,26 +123,6 @@ mod tests {
     use rustix::thread::gettid;
 
     use super::*;
-
-    #[test]
-    fn the_build_cgroup_is_cut_at_its_build_component() {
-        let id = "0123456789abcdef0123456789abcdef";
-        let line = format!("0::/system.slice/tribuchet-agent@1.service/build-{id}/payload/x\n");
-        assert_eq!(
-            cgroup_dir(&line, id),
-            Some(PathBuf::from(format!(
-                "/sys/fs/cgroup/system.slice/tribuchet-agent@1.service/build-{id}"
-            )))
-        );
-        assert_eq!(
-            cgroup_dir("0::/system.slice/tribuchet-worker.service\n", id),
-            None
-        );
-        // A payload subgroup named like the build's own is not it.
-        let nested = format!("0::/a.service/build-{id}/payload/build-{id}\n");
-        let own = format!("/sys/fs/cgroup/a.service/build-{id}");
-        assert_eq!(cgroup_dir(&nested, id), Some(PathBuf::from(own)));
-    }
 
     #[test]
     fn the_state_follows_the_last_parenthesis() {

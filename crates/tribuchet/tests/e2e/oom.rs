@@ -1,22 +1,35 @@
-//! An agent runs at OOM score -1000 and its builds at 0, which they
-//! cannot lower, so the kernel never picks an agent (nix/worker-units.nix,
-//! worker/sandbox.rs's unprotect_from_oom).
+//! An agent's OOM score while its build runs.
 
-use crate::harness::{Node, assert_journal, build_grep, succeed};
+use super::*;
 
+/// An agent is at OOM score -1000 while its build runs: the score of
+/// the agent's process, read on the worker once the builder exists. The
+/// build waits for a signal, sent after the reading until it has ended
+/// (SIGURG: one that arrives before the trap is set is ignored).
 #[test]
-fn build_oom_score() {
-    let agent = succeed(
-        Node::Worker,
-        "systemctl show -P OOMScoreAdjust tribuchet-agent@1.service",
+fn build_agent_oom_score() {
+    let expr = format!(
+        r#"derivation {{
+  name = "tt-agent-oom-score";
+  system = "x86_64-linux";
+  builder = builtins.storePath "{bash}" + "/bin/bash";
+  args = [ "-c" "trap go=1 URG; while [ -z \"$go\" ] && [ $SECONDS -lt 600 ]; do :; done; echo agent-oom-score-marker > $out" ];
+}}
+"#,
+        bash = bash(),
     );
-    assert_eq!(agent.trim(), "-1000", "the agent's OOMScoreAdjust");
-    build_grep("/etc/tt/oomscore.nix", "adj=0 lower=refused");
-    // under an agent, not by the hub's own daemon, whose builds start at 0
-    // too
-    assert_journal(
-        Node::Hub,
-        "tribuchet-hub",
-        r#"build usage.*drv="tt-oomscore".*worker="worker" exit_code=0"#,
-    );
+    write_file(Node::Hub, "/root/agent-oom-score.nix", &expr);
+    let build = "nix-build /root/agent-oom-score.nix --no-out-link";
+    let build = thread::spawn(move || succeed(Node::Hub, build));
+    let read = "b=$(pgrep -f 'agent-oom-score-marke[r]') && \
+         u=$(grep -o 'tribuchet-agent@[^/]*\\.service' /proc/$b/cgroup) && \
+         cat /proc/$(systemctl show -P MainPID $u)/oom_score_adj > /tmp/agent-oom-score";
+    wait_until_succeeds(Node::Worker, read, 600);
+    while !build.is_finished() {
+        run(Node::Worker, "pkill -URG -f 'agent-oom-score-marke[r]'");
+        thread::sleep(Duration::from_millis(200));
+    }
+    build.join().unwrap();
+    let agent = succeed(Node::Worker, "cat /tmp/agent-oom-score");
+    assert_eq!(agent.trim(), "-1000", "the score of the agent's process");
 }

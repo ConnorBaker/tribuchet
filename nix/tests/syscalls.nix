@@ -1,8 +1,8 @@
 # Runs the system-call probe (syscalls.c) as the builder's only work.
-# variant keeps the stock nix-daemon's build and tribuchet's apart.
 {
   bash,
   probe,
+  # keeps apart the build through tribuchet and the nix-daemon's own
   variant,
 }:
 derivation {

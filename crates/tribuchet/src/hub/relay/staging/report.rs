@@ -1,61 +1,64 @@
-//! A build not started yet says where its staging stands, once per
-//! crate::report::REPORT: what the worker has asked, and where the Need
-//! being served waits (served's permit_us and send_us; the rest of its
-//! serve_us is the hub's work and its wait for frames), so that a Need
-//! never answered shows apart from a slow link. Counts, not a line per
-//! Need: those flooded journald (serving_tests). "Not started": the hub
-//! does not know whether the worker staged it and waits for a slot.
+//! Where a staging stands, once per REPORT, until the build starts.
 
-use std::mem;
+use std::sync::atomic::Ordering::Relaxed;
 
 use super::Staging;
-use crate::proto::RunId;
+pub(super) use crate::report::Ticker;
 
 impl Staging<'_> {
-    /// Log where the staging stands, once per REPORT, and what worker
-    /// session `session` has in build agents (HubState::agent_room): of one
-    /// build's wait only its worker can tell (agent_wait= in its line).
-    pub(in crate::hub::relay) fn report_if_due(&mut self, session: u64) {
+    /// Say where the staging stands, once per REPORT, until the needs
+    /// line is logged: the hub knows a build started only by its worker.
+    pub(in crate::hub::relay) fn report_if_due(&mut self) {
+        if self.summed {
+            return;
+        }
         let Some(staging_s) = self.report.due() else {
             return;
         };
-        let room = self.state.agent_room(session);
+        let s = &*self.served;
+        let caps = &self.state.worker_caps;
+        let slots = caps
+            .lock()
+            .unwrap()
+            .get(&self.sess.session)
+            .map(|c| c.max_jobs);
+        let idle = self.sess.admission.lock().unwrap().idle();
+        // Where the Need being served waits: a Need never answered shows
+        // apart from a slow link.
+        let (permit_us, send_us) = self.waits_us();
         tracing::info!(
             id = self.job.id,
-            worker = self.sess.worker,
+            worker = self.sess.worker.as_str(),
             staging_s,
             computing = self.tasks.len(),
-            needs_received = self.needs,
+            queued = self.queued.len(),
             serving = self.serving.is_some(),
-            served = ?self.served,
-            slots = ?room.map(|r| r.0),
-            idle = ?room.map(|r| r.1),
-            worker_agents = room.map_or("unknown", worker_agents),
+            needs_received = self.received,
+            needs = self.needs,
+            chunks = self.chunks,
+            cached = s.cached.load(Relaxed),
+            repacked = s.repacked.load(Relaxed),
+            plain_bytes = s.plain_bytes.load(Relaxed),
+            wire_bytes = s.wire_bytes.load(Relaxed),
+            serve_us = s.serve_us.load(Relaxed),
+            slots = ?slots,
+            idle = ?idle,
+            worker_agents = worker_agents(slots, idle),
+            permit_us,
+            send_us,
             "build not started"
         );
-    }
-
-    /// Log what its Needs were served, once: when the worker starts or
-    /// resumes the build, with the run it names, or as the staging ends.
-    /// Staging is over then, but the worker may still wait for a build
-    /// agent, and a reuse, a refused network or a setup error starts too.
-    pub(in crate::hub::relay) fn summarize(&mut self, run: Option<&RunId>) {
-        if mem::replace(&mut self.summarized, true) {
-            return;
-        }
-        let (id, worker) = (&self.job.id, &self.sess.worker);
-        let run = run.map(ToString::to_string);
-        tracing::info!(id, worker, run, served = ?self.served, "needs served");
     }
 }
 
 /// What a worker of `slots` with `idle` free has in build agents:
 /// "none_reachable" with no slot, "none_free" with every one leased or
-/// staged for, else "some_free".
-fn worker_agents((slots, idle): (usize, usize)) -> &'static str {
+/// sent to, "some_free", or "unknown" while either is not known.
+pub(super) fn worker_agents(slots: Option<u32>, idle: Option<u32>) -> &'static str {
     match (slots, idle) {
-        (0, _) => "none_reachable",
-        (_, 0) => "none_free",
-        _ => "some_free",
+        (Some(0), _) => "none_reachable",
+        (Some(_), Some(0)) => "none_free",
+        (Some(_), Some(_)) => "some_free",
+        (None, _) | (_, None) => "unknown",
     }
 }

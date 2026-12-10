@@ -1,37 +1,45 @@
 //! The `held` phase (nix/tests/phase-held.nix): a worker restarted while a
 //! running build's agent is busy in a long Finish, or stopped from outside
 //! Tribuchet. The test makes the work long by stopping the userns helper
-//! the agent waits on (SIGSTOP from the test, never the agent itself): the
-//! agent runs, as in a long make-readable. A build
-//! whose agent does not answer Adopt within AGENT_ANSWER (7 s) is held until
-//! it does, its client told it waits; an agent busy in Finish answers.
+//! the agent waits on (SIGSTOP from the test, never the agent itself). A
+//! build whose agent does not answer Adopt within AGENT_ANSWER (7 s) is
+//! held until it does or its deadline passes, its client told it waits;
+//! an agent busy in Finish answers.
 
-use std::thread;
 use std::time::Instant;
 
-use crate::harness::{
-    Node, count, ended, more_than, run, submit, succeed, wait_until_succeeds, write_file,
-};
+use crate::harness::{Node, count, journal, run, succeed, wait_until_succeeds, write_file};
 
 const AGENTS: &str = "/sys/fs/cgroup/system.slice/system-tribuchet\\x2dagent.slice";
 const WORKER: &str = "tribuchet-worker";
-const HELD: &str = "holding the build until it does";
+const HELD: &str = "re-adopting build from its agent";
 const ADOPTED: &str = "adopted running build";
-const FINISHED: &str = "adopted finished build awaiting delivery";
 const NOTE: &str = "does not answer; waiting for it";
 
+/// How long the test waits for a helper to be caught, and so how long the
+/// catcher tries.
+const CAUGHT: u64 = 180;
+
 /// Stops (SIGSTOP) the agent's userns helper doing `$1` as soon as it runs,
-/// and records its pids. The pattern is split so this script's own command
-/// line never matches it.
+/// for `$2` seconds at most, and records its pids. The pattern is split so
+/// this script's own command line never matches it.
 const CATCH: &str = r#"op=$1
 pat="__agent""_fs [^ ]* $op "
-until pkill -STOP -f "$pat"; do :; done
+end=$((SECONDS + $2))
+until pkill -STOP -f "$pat"; do [ $SECONDS -lt $end ] || exit 1; done
 pgrep -f "$pat" > /tmp/caught-$op"#;
 
+/// Runs build `name` from the hub in the background, its client's output
+/// and exit status in /tmp/held-NAME.{out,rc}.
 fn launch(name: &str) {
-    submit(
-        &format!("held-{name}"),
-        &format!("nix-build /etc/tt/held-{name}.nix --no-out-link"),
+    let unit = format!("held-{name}");
+    let cmd = format!("nix-build /etc/tt/held-{name}.nix --no-out-link");
+    succeed(
+        Node::Hub,
+        &format!(
+            "systemd-run --unit={unit} bash -lc '{cmd} > /tmp/{unit}.out 2>&1; \
+             echo $? > /tmp/{unit}.rc'"
+        ),
     );
 }
 
@@ -39,10 +47,19 @@ fn seen(pattern: &str) -> i64 {
     count(Node::Worker, WORKER, pattern)
 }
 
-/// Whether build `name` ended with 0 and its output is complete.
+/// A shell test that the worker logged `pattern` more than `n` times.
+fn more_than(pattern: &str, n: i64) -> String {
+    let journal = journal(WORKER);
+    format!("[ $({journal} | grep -c '{pattern}') -gt {n} ]")
+}
+
+/// Whether build `name` ended with 0, within 300 s, and its output is
+/// complete.
 fn ok(name: &str) -> bool {
+    wait_until_succeeds(Node::Hub, &format!("test -s /tmp/held-{name}.rc"), 300);
+    let rc = succeed(Node::Hub, &format!("cat /tmp/held-{name}.rc"));
     let out = format!("test -e $(tail -n 1 /tmp/held-{name}.out)/ok");
-    ended(&format!("held-{name}"), 300) == "0" && run(Node::Hub, &out).code == 0
+    rc.trim() == "0" && run(Node::Hub, &out).code == 0
 }
 
 fn told(name: &str) -> bool {
@@ -53,7 +70,7 @@ fn catch(op: &str) {
     write_file(Node::Worker, "/tmp/catch.sh", CATCH);
     succeed(
         Node::Worker,
-        &format!("systemd-run --unit=catch-{op} bash -l /tmp/catch.sh {op}"),
+        &format!("systemd-run --unit=catch-{op} bash -l /tmp/catch.sh {op} {CAUGHT}"),
     );
 }
 
@@ -63,7 +80,7 @@ fn caught(op: &str) {
     wait_until_succeeds(
         Node::Worker,
         &format!("! systemctl is-active -q catch-{op} && test -s /tmp/caught-{op}"),
-        180,
+        CAUGHT,
     );
     let ps = succeed(
         Node::Worker,
@@ -85,10 +102,8 @@ fn show(name: &str) {
     let lines = succeed(
         Node::Worker,
         &format!(
-            "journalctl -a -o short-precise -u {WORKER} | sed 's/\\x1b\\[[0-9;]*m//g' \
-             | grep -E 'holding|adopted|answered at last|not leasing|joined|\
-             handover|registered|re-adopting' \
-             | cut -c1-400 || true"
+            "{} | grep -E 're-adopting|adopted|cancelled|joined|registered' | cut -c1-400 || true",
+            journal(WORKER)
         ),
     );
     let out = succeed(Node::Hub, &format!("cut -c1-300 /tmp/held-{name}.out"));
@@ -108,23 +123,21 @@ fn a_busy_finish() {
     let t = restart();
     let either = format!(
         "{} || {}",
-        more_than(WORKER, HELD, held0),
-        more_than(WORKER, ADOPTED, adopted0)
+        more_than(HELD, held0),
+        more_than(ADOPTED, adopted0)
     );
     wait_until_succeeds(Node::Worker, &either, 60);
     eprintln!(
         "[held] F: held or adopted {:?} after the restart",
         t.elapsed()
     );
-    // Long past AGENT_ANSWER and two retries, the helper still stopped.
+    // Long past AGENT_ANSWER, the helper still stopped.
     succeed(Node::Worker, "sleep 15");
     let while_busy = (seen(HELD) > held0, seen(ADOPTED) > adopted0, told("F"));
     // Stopped, not gone: no kill sweep of another call killed it.
     let alive = run(Node::Worker, "kill -0 $(cat /tmp/caught-make-readable)").code == 0;
     assert!(alive, "a kill sweep killed Finish's helper");
     release("make-readable");
-    wait_until_succeeds(Node::Worker, &more_than(WORKER, ADOPTED, adopted0), 60);
-    eprintln!("[held] F: adopted {:?} after the restart", t.elapsed());
     let done = ok("F");
     show("F");
     assert_eq!(
@@ -135,7 +148,8 @@ fn a_busy_finish() {
 }
 
 /// A worker restarted while S's agent is stopped (SIGSTOP from outside):
-/// S is held, its client told, adopted once the agent is continued.
+/// S is held to its deadline (the worker's build timeout), its client
+/// told, and adopted once the agent is continued.
 #[test]
 fn b_stopped_agent() {
     let (held0, adopted0) = (seen(HELD), seen(ADOPTED));
@@ -157,12 +171,12 @@ fn b_stopped_agent() {
     let signal = |s: &str| format!("systemctl kill --kill-whom=main --signal={s} '{agent}'");
     succeed(Node::Worker, &signal("SIGSTOP"));
     let t = restart();
-    wait_until_succeeds(Node::Worker, &more_than(WORKER, HELD, held0), 60);
+    wait_until_succeeds(Node::Worker, &more_than(HELD, held0), 60);
     eprintln!("[held] S: held {:?} after the restart", t.elapsed());
     succeed(Node::Worker, "sleep 15");
     let while_stopped = (seen(ADOPTED) > adopted0, told("S"));
     succeed(Node::Worker, &signal("SIGCONT"));
-    wait_until_succeeds(Node::Worker, &more_than(WORKER, ADOPTED, adopted0), 60);
+    wait_until_succeeds(Node::Worker, &more_than(ADOPTED, adopted0), 60);
     eprintln!("[held] S: adopted {:?} after the restart", t.elapsed());
     let done = ok("S");
     show("S");

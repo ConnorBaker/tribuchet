@@ -1,11 +1,21 @@
 //! Bridges between blocking std::io streams (NAR/tar/zstd codecs) and
 //! async tokio channels carrying byte chunks.
 
+#[cfg(test)]
+mod bounded_tests;
+#[cfg(test)]
+mod session_tests;
+
 use std::io::{self, Read};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt as _};
 use tonic::transport::{Endpoint, Server};
+
+use crate::hub::WORKER_SILENCE_TIMEOUT;
 
 pub const CHUNK_SIZE: usize = 1024 * 1024;
 
@@ -15,29 +25,13 @@ pub const CHUNK_SIZE: usize = 1024 * 1024;
 pub const H2_STREAM_WINDOW: u32 = 16 * 1024 * 1024;
 pub const H2_CONNECTION_WINDOW: u32 = 32 * 1024 * 1024;
 
-/// How often each end of a worker session tells the other it is there,
-/// on each of the session's streams: the worker its state on its Control.
+/// How often each end of a worker session says something on each of its
+/// streams: the worker its state on its Control, else an empty message.
 pub const HEARTBEAT: Duration = Duration::from_secs(30);
 
-/// Nothing from the peer on a stream of the session for this long means
-/// the peer may be gone, to the hub as to the worker: the session ends.
+/// Nothing on a stream of a session for this long means its peer may be
+/// gone, to the hub as to the worker: the session ends.
 pub const SILENCE_TIMEOUT: Duration = Duration::from_mins(3);
-
-/// Send `beat()` on `tx` every HEARTBEAT, never waiting (a full stream
-/// will say enough when it drains), until `tx`'s other senders are gone.
-pub fn beat<T: Send + 'static>(tx: &mpsc::Sender<T>, beat: fn() -> T) {
-    let tx = tx.downgrade();
-    tokio::spawn(async move {
-        let mut every = tokio::time::interval(HEARTBEAT);
-        loop {
-            every.tick().await;
-            let Some(tx) = tx.upgrade() else { break };
-            if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(beat()) {
-                break;
-            }
-        }
-    });
-}
 
 /// The hub's worker server. No HTTP/2 keepalive: a PING waits behind
 /// all its end has sent, so it times out on a busy link as on a dead one.
@@ -56,6 +50,45 @@ pub fn session_endpoint(endpoint: Endpoint) -> Endpoint {
         .tcp_keepalive(Some(HEARTBEAT))
         .initial_stream_window_size(Some(H2_STREAM_WINDOW))
         .initial_connection_window_size(Some(H2_CONNECTION_WINDOW))
+}
+
+/// A session's bulk sender, its Session: chunk frames, manifests and tmp
+/// dirs from the hub, output chunks from the worker.
+pub struct Bulk<T>(pub mpsc::Sender<T>);
+
+/// `src` as the stream a session's writer reads, behind one task. The
+/// task ends, and drops `src`, when the writer is gone or takes no
+/// message for as long as the hub lets a worker be silent: a sender
+/// into `src` then fails where it would wait for room.
+pub fn bounded<S>(mut src: S) -> ReceiverStream<S::Item>
+where
+    S: Stream + Send + Unpin + 'static,
+    S::Item: Send + 'static,
+{
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        loop {
+            let m = tokio::select! {
+                m = src.next() => m,
+                () = tx.closed() => None,
+            };
+            let Some(m) = m else { return };
+            if timeout(WORKER_SILENCE_TIMEOUT, tx.send(m)).await.is_err() {
+                tracing::warn!(
+                    "hub took no message for {}s; ending the session",
+                    WORKER_SILENCE_TIMEOUT.as_secs()
+                );
+                return;
+            }
+        }
+    });
+    ReceiverStream::new(rx)
+}
+
+/// A session's channel to the hub, and what its writer reads of it.
+pub fn outbound<T: Send + 'static>() -> (mpsc::Sender<T>, ReceiverStream<T>) {
+    let (tx, rx) = mpsc::channel(64);
+    (tx, bounded(ReceiverStream::new(rx)))
 }
 
 /// `Read` implementation over a tokio channel of byte chunks. Used from

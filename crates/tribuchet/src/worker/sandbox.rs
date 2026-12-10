@@ -20,9 +20,16 @@ use std::io;
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::process::{Child, Command, Stdio};
+#[cfg(all(test, target_os = "linux"))]
+use std::sync::{Mutex, TryLockError};
+#[cfg(all(test, target_os = "linux"))]
+use std::thread;
+#[cfg(all(test, target_os = "linux"))]
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use rustix::fs::{Mode, OFlags, open};
@@ -50,9 +57,6 @@ pub struct SandboxSpec {
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub cwd: String,
-    /// Fixed-output build: a private netns with the presto-pasta
-    /// user-mode NAT, as every build has a netns of its own; host
-    /// abstract sockets and loopback services stay unreachable.
     pub network: bool,
     /// Linux: private root directory. macOS: unused.
     pub root: PathBuf,
@@ -66,8 +70,8 @@ pub struct SandboxSpec {
     /// Scratch output store paths.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub outputs: Vec<String>,
-    /// Input store paths visible to the builder, temp-rooted again when
-    /// a restarted worker adopts the build.
+    /// Input store paths visible to the builder; reference-scan
+    /// candidates alongside outputs.
     #[serde(default)]
     pub store_inputs: Vec<String>,
     /// Store objects that are themselves symlinks: (path inside the
@@ -85,9 +89,9 @@ pub struct SandboxSpec {
     /// Uids mapped in that namespace at in-ns 0 (1 or 65536).
     #[serde(default)]
     pub leased_uid_count: Option<u32>,
-    /// Set with `network` (prepare) for an agent still running an older
-    /// Tribuchet, which reads it: without it, such an agent runs a build
-    /// with network in the host's network, or refuses it.
+    /// Fixed-output build: private netns with the presto-pasta
+    /// user-mode NAT; host abstract sockets and loopback services
+    /// stay unreachable.
     #[serde(default)]
     pub net_isolation: bool,
     /// Flow policy applied to that network.
@@ -97,14 +101,6 @@ pub struct SandboxSpec {
     /// agent, which runs the presto-pasta forwarder for the netns.
     #[serde(default)]
     pub net_fwd_fd: Option<i32>,
-    /// Whether that network gives the guest IPv6. Set by the agent from
-    /// its own routes and addresses, which its datapath's host sockets
-    /// use (presto_pasta's `netdev::host_has_ipv6_default_route`). No
-    /// IPv6 without a default route the agent can use is Tribuchet's
-    /// choice, not pasta's: a guest IPv6 route would only make the guest
-    /// try IPv6 first (RFC 6724 rule 2) and wait out UDP timeouts there.
-    #[serde(default)]
-    pub net_ipv6: bool,
     /// Static emulator binary for foreign-system builds, bound at
     /// binfmt::INTERP_PATH and registered in a per-userns binfmt_misc
     /// instance.
@@ -151,7 +147,9 @@ pub struct PrepareOpts<'a> {
     /// Uids the build needs mapped (1 or 65536).
     pub leased_uid_count: Option<u32>,
     pub emulator: Option<&'a Path>,
-    /// Flow policy applied to a build's network.
+    /// Fixed-output builds get a private netns with user-mode NAT.
+    pub net_isolation: bool,
+    /// Flow policy applied to that network.
     pub net_policy: NetPolicy,
 }
 
@@ -163,6 +161,32 @@ pub fn network(a: &BuildAssignment, build_dir: &Path) -> bool {
     let env = |name: &str| a.env.get(name).map(String::as_str);
     let attrs = build_json::read_attrs(build_dir, a.env.contains_key("NIX_ATTRS_JSON_FILE"));
     build_json::fixed_output(&a.store_dir, &a.outputs, env, attrs.as_ref()) == Some(true)
+}
+
+/// Whether the build `a` has network ([`network`]), refused where the
+/// worker cannot give it a network of its own (`isolates`): on Linux
+/// without /dev/net/tun it would run in the host's, and a macOS worker
+/// has none to give.
+pub fn network_of(a: &BuildAssignment, build_dir: &Path, isolates: bool) -> Result<bool, Error> {
+    let network = network(a, build_dir);
+    if network && !isolates {
+        return Err(Error::NoOwnNetwork);
+    }
+    Ok(network)
+}
+
+/// Whether a macOS worker packs the build's existing outputs (`reuse`)
+/// instead of running it, once it takes the build at all
+/// ([`network_of`]): reused outputs are no way past the refusal.
+#[cfg(any(target_os = "macos", test))]
+pub fn reused(
+    a: &BuildAssignment,
+    build_dir: &Path,
+    isolates: bool,
+    reuse: bool,
+) -> Result<bool, Error> {
+    network_of(a, build_dir, isolates)?;
+    Ok(reuse)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -182,6 +206,8 @@ pub enum Error {
     #[cfg(target_os = "linux")]
     #[error("no binfmt magic known for system {0}")]
     UnknownBinfmt(String),
+    #[error("refusing a build with network: this worker cannot give it a network of its own")]
+    NoOwnNetwork,
 }
 
 #[cfg(target_os = "linux")]
@@ -201,7 +227,7 @@ pub fn prepare(
 ) -> Result<SandboxSpec, Error> {
     let build_dir = dir.join("top").join("build");
     fs::create_dir_all(&build_dir).map_err(io_ctx("creating", &build_dir))?;
-    let network = network(a, &build_dir);
+    let network = network_of(a, &build_dir, opts.net_isolation)?;
     let mut spec = SandboxSpec {
         builder: a.builder.clone(),
         system: a.system.clone(),
@@ -228,11 +254,10 @@ pub fn prepare(
         cgroup: None,
         leased_userns: opts.leased_userns.clone(),
         leased_uid_count: opts.leased_uid_count,
-        net_isolation: network,
-        net_policy: opts.net_policy.clone(),
         // filled in by the agent, like the namespace and cgroup
+        net_isolation: opts.net_isolation && network,
+        net_policy: opts.net_policy.clone(),
         net_fwd_fd: None,
-        net_ipv6: false,
         emulator: opts.emulator.map(Path::to_path_buf),
         deny_read: opts.secrets.to_vec(),
     };
@@ -278,10 +303,11 @@ fn build_command(spec: &SandboxSpec) -> Result<(Command, Option<OwnedFd>), Error
     Ok((cmd, None))
 }
 
-/// Start a build at oom_score_adj 0: the agent runs at -1000, which
+/// Start a build at oom_score_adj 0: the agent unit runs at -1000, which
 /// its children inherit along with that floor. Written while the child
 /// still holds the agent's CAP_SYS_RESOURCE, 0 resets the floor as well,
-/// so the build cannot lower its score again. EACCES means the floor is
+/// so the build cannot lower its score again. An agent without the
+/// capability leaves the floor as it is. EACCES means the floor is
 /// already above 0: nothing to undo.
 #[cfg(target_os = "linux")]
 pub fn unprotect_from_oom(cmd: &mut Command) {
@@ -299,6 +325,36 @@ pub fn unprotect_from_oom(cmd: &mut Command) {
             }
         });
     }
+}
+
+/// Run `f` while this process is at OOM score 1000; returns the score
+/// read after `f` with its result. Any process may raise its score and
+/// write an earlier one back. One caller at a time; a second one fails
+/// after ten minutes, so no test waits for ever on an `f` of another.
+#[cfg(all(test, target_os = "linux"))]
+pub fn at_oom_score_1000<T>(f: impl FnOnce() -> T) -> (String, T) {
+    static ONE: Mutex<()> = Mutex::new(());
+    let asked = Instant::now();
+    let _one = loop {
+        match ONE.try_lock() {
+            Err(TryLockError::WouldBlock) => {
+                assert!(
+                    asked.elapsed() < Duration::from_mins(10),
+                    "the score stays raised"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            // held either way: a poisoned lock still carries its guard
+            held => break held,
+        }
+    };
+    let own = "/proc/self/oom_score_adj";
+    let before = fs::read_to_string(own).unwrap();
+    fs::write(own, "1000").unwrap();
+    let out = f();
+    let after = fs::read_to_string(own).unwrap();
+    fs::write(own, before).unwrap();
+    (after.trim().to_owned(), out)
 }
 
 /// Spawn the sandboxed build with stdout/stderr on `log`. The build
@@ -325,7 +381,7 @@ pub fn send_spec_to(spec: &SandboxSpec, w: OwnedFd) -> Result<(), Error> {
 }
 
 #[cfg(target_os = "linux")]
-pub use platform::{SETUP_STAGE_ARG, net_config, prepare_root, setup_error_detail, setup_stage};
+pub use platform::{SETUP_STAGE_ARG, prepare_root, setup_error_detail, setup_stage};
 
 #[cfg(target_os = "linux")]
 #[path = "sandbox/linux.rs"]
@@ -335,8 +391,113 @@ mod platform;
 mod tests {
     use super::*;
     use crate::build_json::tests::{HASH, INPUT_ADDRESSED, SRI};
+    use std::collections::BTreeMap;
     use std::{error, result};
     type Result<T> = result::Result<T, Box<dyn error::Error>>;
+
+    fn min_assignment() -> BuildAssignment {
+        BuildAssignment {
+            build_id: "0123456789abcdef0123456789abcdef".into(),
+            dedupe_key: "k".into(),
+            required_features: vec![],
+            local_networking: false,
+            system: "x86_64-linux".into(),
+            builder: "/nix/store/00000000000000000000000000000000-b/bin/b".into(),
+            args: vec![],
+            env: BTreeMap::default(),
+            outputs: BTreeMap::default(),
+            tmp_dir_in_sandbox: "/build".into(),
+            store_dir: "/nix/store".into(),
+            fixed_output: false,
+            inputs: vec![],
+            ..Default::default()
+        }
+    }
+
+    /// A fixed-output build, from its env or structured attrs and its
+    /// output path, gets network; the hub's word that a build is
+    /// fixed-output gives none, nor does its absence take it.
+    #[test]
+    fn a_build_has_network_by_its_derivation_not_the_hubs_word() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let build = |hub: bool, out: &str, env: &[(&str, &str)]| BuildAssignment {
+            fixed_output: hub,
+            outputs: [("out".to_owned(), out.to_owned())].into(),
+            env: env
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            ..min_assignment()
+        };
+        let opts = PrepareOpts {
+            net_isolation: true,
+            ..PrepareOpts::default()
+        };
+        let network = |a: &BuildAssignment| -> Result<(bool, bool)> {
+            let spec = prepare(a, dir.path(), &[], &opts)?;
+            Ok((spec.network, spec.net_isolation))
+        };
+        let fod = build(false, SRI, &[("outputHash", HASH)]);
+        assert_eq!(network(&fod)?, (true, true));
+        let claimed = build(true, INPUT_ADDRESSED, &[("outputHash", HASH)]);
+        assert_eq!(network(&claimed)?, (false, false));
+        let attrs = build(false, SRI, &[("NIX_ATTRS_JSON_FILE", "/build/.attrs.json")]);
+        assert_eq!(network(&attrs)?, (false, false));
+        let file = dir.path().join("top/build/.attrs.json");
+        fs::write(file, format!(r#"{{"outputHash": "{HASH}"}}"#))?;
+        assert_eq!(network(&attrs)?, (true, true));
+        Ok(())
+    }
+
+    /// A build with network is refused, named, where the worker cannot
+    /// give it a network of its own (no /dev/net/tun): not run in the
+    /// host's network. A build without network is not.
+    #[test]
+    fn a_build_with_network_is_refused_where_it_cannot_be_isolated() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let fod = BuildAssignment {
+            outputs: [("out".to_owned(), SRI.to_owned())].into(),
+            env: [("outputHash".to_owned(), HASH.to_owned())].into(),
+            ..min_assignment()
+        };
+        let opts = PrepareOpts::default();
+        let refused = prepare(&fod, dir.path(), &[], &opts)
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            refused.as_deref(),
+            Some("refusing a build with network: this worker cannot give it a network of its own")
+        );
+        let plain = prepare(&min_assignment(), dir.path(), &[], &opts)
+            .map(|spec| (spec.network, spec.net_isolation))
+            .map_err(|e| e.to_string());
+        assert_eq!(plain, Ok((false, false)), "a build without network");
+        Ok(())
+    }
+
+    /// A worker that cannot give a build a network of its own (every
+    /// macOS one) refuses a fixed-output build, its outputs reused or
+    /// not, and takes one the hub only calls so.
+    #[test]
+    fn a_build_with_network_is_refused_without_one_of_its_own() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let build = |hub: bool, out: &str| BuildAssignment {
+            fixed_output: hub,
+            outputs: [("out".to_owned(), out.to_owned())].into(),
+            env: [("outputHash".to_owned(), HASH.to_owned())].into(),
+            ..min_assignment()
+        };
+        let (fod, claimed) = (build(false, SRI), build(true, INPUT_ADDRESSED));
+        let refused =
+            "refusing a build with network: this worker cannot give it a network of its own";
+        for reuse in [false, true] {
+            let got = reused(&fod, dir.path(), false, reuse).map_err(|e| e.to_string());
+            assert_eq!(got, Err(refused.to_owned()), "reuse {reuse}");
+            assert_eq!(reused(&fod, dir.path(), true, reuse).ok(), Some(reuse));
+            assert_eq!(reused(&claimed, dir.path(), false, reuse).ok(), Some(reuse));
+        }
+        Ok(())
+    }
 
     /// Common fields for a /bin/sh test build rooted in `dir`;
     /// tests override what they exercise via struct update syntax.
@@ -368,39 +529,6 @@ mod tests {
             err.to_string(),
             "refusing a build with the host's nix-daemon socket"
         );
-    }
-
-    /// A fixed-output build, from its env or structured attrs and its
-    /// output path, gets network, in a network of its own; the hub's word
-    /// that a build is fixed-output gives none, nor does its absence take it.
-    #[test]
-    fn a_build_has_network_by_its_derivation_not_the_hubs_word() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let build = |hub: bool, out: &str, env: &[(&str, &str)]| BuildAssignment {
-            fixed_output: hub,
-            store_dir: "/nix/store".into(),
-            outputs: [("out".to_owned(), out.to_owned())].into(),
-            env: env
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
-            ..BuildAssignment::default()
-        };
-        let network = |a: &BuildAssignment| -> Result<(bool, bool)> {
-            let spec = prepare(a, dir.path(), &[], &PrepareOpts::default())?;
-            assert!(spec.unconfined().is_none());
-            Ok((spec.network, spec.net_isolation))
-        };
-        let fod = build(false, SRI, &[("outputHash", HASH)]);
-        assert_eq!(network(&fod)?, (true, true));
-        let claimed = build(true, INPUT_ADDRESSED, &[("outputHash", HASH)]);
-        assert_eq!(network(&claimed)?, (false, false));
-        let attrs = build(false, SRI, &[("NIX_ATTRS_JSON_FILE", "/build/.attrs.json")]);
-        assert_eq!(network(&attrs)?, (false, false));
-        let file = dir.path().join("top/build/.attrs.json");
-        fs::write(file, format!(r#"{{"outputHash": "{HASH}"}}"#))?;
-        assert_eq!(network(&attrs)?, (true, true));
-        Ok(())
     }
 
     /// The derivation env is client-controlled (LD_PRELOAD, …) and must

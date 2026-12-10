@@ -1,7 +1,7 @@
 //! How a build's parallelism and memory changed over its run, as the
-//! arbiter samples them: the record keeps only totals (CPU time over
-//! running time, memory.peak), and a build serial for 40 minutes that
-//! then runs 64 threads for 5 has the totals of a 6-core build.
+//! arbiter samples them: the usage report has only totals (CPU time over
+//! wall time, memory.peak), and a build serial for 40 minutes that then
+//! runs 64 threads for 5 has the totals of an 8-core build.
 //!
 //! Each sample is the time since the build's previous sample, measured:
 //! its running time (the clock's advance less the cgroup's own frozen
@@ -20,22 +20,22 @@
 
 use crate::proto::BuildProfile;
 
-/// Points kept: a run's 32 equal parts and more.
+/// Points kept: a run's 32 equal parts and more. Not measured.
 const POINTS: usize = 64;
 
 /// One sample, or several merged.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Sample {
     /// Running time covered, µs.
-    pub(super) running: u64,
+    running: u64,
     /// CPU time used over it, µs.
-    pub(super) cpu: u64,
+    cpu: u64,
     /// Runnable threads summed over the samples taken unfrozen, and their
     /// number.
-    pub(super) runnable: u64,
-    pub(super) unfrozen: u32,
+    runnable: u64,
+    unfrozen: u32,
     /// memory.current, largest as sampled.
-    pub(super) memory: u64,
+    memory: u64,
     samples: u32,
 }
 

@@ -10,10 +10,9 @@
 //! The agent answers Adopt and Status at once whatever Kill or Finish it
 //! runs, and once a Start has registered its build. It does not while a
 //! Start stages its build (holding `current` through its kill sweep,
-//! scratch cleanup, unpack and spawn), while it runs a Cleanup (sent once
-//! the worker has the build's result on disk), or for up to 10 s behind a
-//! client that connects and sends nothing. Beyond those, an agent that
-//! does not answer is stopped or stalled from outside.
+//! scratch cleanup, unpack and spawn), while it runs a Cleanup, or for up
+//! to 10 s behind a client that connects and sends nothing. Beyond those,
+//! an agent that does not answer is stopped or stalled from outside.
 //! The protocol lives in
 //! crates/sandbox-proto/proto/agent.proto.
 
@@ -56,6 +55,8 @@ fn stage_scratch(pack: impl Read, build_dir: &Path) -> Result<()> {
     unpack_tmp_dir(dec, build_dir).map_err(err_ctx("unpacking the tmp dir"))
 }
 
+#[cfg(test)]
+mod adopt_tests;
 #[cfg(target_os = "linux")]
 mod cgroup;
 #[cfg(target_os = "linux")]
@@ -165,7 +166,7 @@ pub fn run(opts: &Options) -> Result<()> {
         dedicated_uid: activated || opts.dedicated_uid,
     });
     tracing::info!(uid = getuid().as_raw(), "agent listening");
-    serve(&agent, &listener, activated)
+    serve(&agent, &listener, activated).map_err(|e| *e)
 }
 
 /// One thread accepts and reads every call. It answers Status, and
@@ -175,7 +176,7 @@ pub fn run(opts: &Options) -> Result<()> {
 /// still to be accepted. A call already on its own thread is dropped
 /// unanswered, its caller seeing the connection close: a Kill or Finish
 /// an earlier worker sent, waiting on `work` behind the Cleanup.
-fn serve(agent: &Arc<Agent>, listener: &UnixListener, activated: bool) -> Result<()> {
+fn serve(agent: &Arc<Agent>, listener: &UnixListener, activated: bool) -> Result<(), Box<Error>> {
     for conn in listener.incoming() {
         let conn = conn.map_err(err_ctx("accepting connection"))?;
         let (call, fds) = match read_call(agent, &conn) {
@@ -318,7 +319,7 @@ fn handle_start(
         fs::create_dir(&scratch_root).map_err(io_ctx("creating", &scratch_root))?;
         platform::stage_tmp_dir(&agent.confinement, &scratch_root, &build_dir, tmp_pack)
             .map_err(err_ctx("staging the tmp dir"))?;
-        // A producer's socket, before its builder could connect (DD3).
+        // A producer's socket, before its builder could connect.
         let rpc = (req.rpc_socket.as_deref())
             .map(|name| platform::rpc_listener(&agent.confinement, &build_dir, name))
             .transpose()
@@ -359,7 +360,7 @@ fn handle_start(
             .chain(rpc.as_ref().map(AsRawFd::as_raw_fd))
             .collect::<Vec<_>>(),
     )?;
-    // The worker holds the listener now; the agent keeps no copy (DD10).
+    // The worker holds the listener now; the agent keeps no copy.
     drop(rpc);
     notify_exit(conn, &exit)
 }

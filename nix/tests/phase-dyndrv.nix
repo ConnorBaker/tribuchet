@@ -99,10 +99,10 @@ in
               set -e
               json="$1"
               if [ -e /run/tt-no-drvpath ]; then
-                json=$(mktemp)
+                json=$(${lib.getExe' pkgs.coreutils "mktemp"})
                 ${lib.getExe pkgs.jq} 'del(.drvPath)' "$1" > "$json"
               fi
-              cp "$json" "$(mktemp /var/lib/tt-buildjson/XXXXXX)"
+              ${lib.getExe' pkgs.coreutils "cp"} "$json" "$(${lib.getExe' pkgs.coreutils "mktemp"} /var/lib/tt-buildjson/XXXXXX)"
               exec ${lib.getExe' tribuchet "tribuchet"} attach "$json" \
                 --socket ${config.services.tribuchet-hub.socketPath} --handoff-socket ${handoff}
             '';

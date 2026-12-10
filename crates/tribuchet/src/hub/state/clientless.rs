@@ -1,35 +1,31 @@
-//! Builds with no attach client. A build holds what placement charges
-//! it: an agent (its slot) and what it is expected to use (its load).
-//! Holding one costs something only when releasing that would change
-//! where a build with a client runs, so it is kept for as long as no
-//! such build wants it, and a client that comes back however late finds
-//! it. A build whose clients have all been gone FLOOR is given up, the
-//! one with the least work sunk (its run time) first, when
-//! - work waits for a slot (queued at the hub, or staged on a worker
-//!   beyond its slots): no more than the waiting builds their slots
-//!   would serve, counted hub-wide; or
-//! - placement ranked a build with a client away from a worker with an
-//!   idle agent, or kept it from one, only for the load of that
-//!   worker's builds with no client (placement::Rooms's wants): one of
-//!   them per such build; or
-//! - as its worker's CPU arbiter's leader, it keeps a build with a
-//!   client frozen (the worker's heartbeat says which): it, whatever
-//!   its run time.
-//! One task decides, every CHECK (decide); a build given up
-//! has its dispatch's token cancelled, which its supervision follows.
-//! A build a worker holds from before the hub's restart that no dispatch
-//! claims is never given up: it runs to completion, an exception to
-//! this rule.
+//! Builds with no attach client. Holding one costs something only when
+//! its slot is wanted, so it is kept for as long as no waiting build wants
+//! it, and a client that comes back however late finds it. Once work
+//! waits for a slot (queued at the hub, or staged on a worker beyond its
+//! slots), a build whose clients have all been gone FLOOR is given up,
+//! the one with the least work sunk (its run time) first, and no more
+//! than the waiting builds their slots would serve, counted hub-wide;
+//! and one for each build with a client that placement left away from a
+//! worker with an idle slot, or kept from it, only for that worker's
+//! builds with no client (placement.rs Scan::keeps); or, for a queued
+//! build that no session has the memory for, one at a session where
+//! giving it up would let that build in (wants_memory); and one that, as
+//! its worker's CPU arbiter's leader, keeps a build with a client frozen
+//! (the worker's heartbeat says which), whatever its run time. One task
+//! decides, every CHECK (decide); a build given up has its dispatch's
+//! token cancelled, which its supervision follows. A build a worker holds from before the hub's
+//! restart that no dispatch claims is never given up.
 
-use std::collections::HashSet;
 use std::mem;
-use std::sync::atomic::Ordering;
+use std::sync::MutexGuard;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant as Now;
 
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
-use super::*;
-use crate::proto::Heartbeat;
+use super::{Arc, Duration, HashMap, HashSet, HubState, Job, Replay, StdMutex, WorkerCaps};
+use crate::hub::placement::Scan;
 
 /// How often the decider checks the dispatched builds for clients.
 const CHECK: Duration = Duration::from_secs(2);
@@ -38,13 +34,20 @@ const CHECK: Duration = Duration::from_secs(2);
 /// before this rule, so no shorter absence was ever seen to end.
 pub(in crate::hub) const FLOOR: Duration = Duration::from_secs(14);
 
+/// What the decider weighs, in the hub's state.
+#[derive(Default)]
+pub(in crate::hub) struct Clientless {
+    /// Build id -> its dispatch, while supervised.
+    dispatched: StdMutex<HashMap<String, Dispatched>>,
+    /// The decider runs, from the first dispatch on.
+    deciding: AtomicBool,
+}
+
 /// A build dispatched to a worker session, as giving it up weighs it.
 pub(in crate::hub) struct Dispatched {
     session: u64,
-    pub(super) key: String,
+    key: String,
     replay: Arc<Replay>,
-    /// The job's dedupe listing: given up, a later client starts it anew.
-    listing: Arc<StdMutex<Option<Listing>>>,
     /// When its run started (Replay::run_since): the work it has sunk.
     started: Instant,
     /// Cancelled when it is given up: its slot is freeing.
@@ -72,21 +75,37 @@ pub(in crate::hub) struct Listed<'a> {
 
 impl Drop for Listed<'_> {
     fn drop(&mut self) {
-        self.state.dispatched.lock().unwrap().remove(&self.id);
+        self.state.dispatched().remove(&self.id);
     }
 }
 
 impl HubState {
-    /// List `job` as dispatched to worker session `session` from now. A
-    /// job taken back by the worker that ran it (its loss still
-    /// set) goes on with the same run. A given-up build of the same key
-    /// there is superseded: the worker hands its run to this one.
-    pub(in crate::hub) fn list_dispatch(self: &Arc<Self>, job: &Job, session: u64) -> Listed<'_> {
-        if !self.deciding.swap(true, Ordering::Relaxed) {
+    /// The dispatched builds, locked.
+    fn dispatched(&self) -> MutexGuard<'_, HashMap<String, Dispatched>> {
+        self.clientless.dispatched.lock().unwrap()
+    }
+
+    /// The keys of the builds dispatched now, which strays counts as
+    /// wanted.
+    pub(in crate::hub) fn dispatched_keys(&self) -> Vec<String> {
+        self.dispatched().values().map(|d| d.key.clone()).collect()
+    }
+
+    /// List `job` as dispatched to worker session `session` from now.
+    /// `resumed`: taken back by key by a worker that holds it, which goes
+    /// on with the same run. A given-up build of the same key there is
+    /// superseded: the worker hands its run to this one.
+    pub(in crate::hub) fn list_dispatch(
+        self: &Arc<Self>,
+        job: &Job,
+        session: u64,
+        resumed: bool,
+    ) -> Listed<'_> {
+        if !self.clientless.deciding.swap(true, Ordering::Relaxed) {
             tokio::spawn(decide(self.clone()));
         }
-        let started = job.replay.run_since(job.loss.is_some(), Instant::now());
-        let mut map = self.dispatched.lock().unwrap();
+        let started = job.replay.run_since(resumed, Instant::now());
+        let mut map = self.dispatched();
         for d in map.values_mut() {
             if d.session == session && d.key == job.key && d.given_up.is_cancelled() {
                 d.superseded = true;
@@ -98,7 +117,6 @@ impl HubState {
                 session,
                 key: job.key.clone(),
                 replay: job.replay.clone(),
-                listing: job.listing.clone(),
                 started,
                 given_up: CancellationToken::new(),
                 superseded: false,
@@ -113,18 +131,21 @@ impl HubState {
     /// Whether build `id`, given up, was superseded by a later dispatch
     /// of its key to the same worker (list_dispatch).
     pub(in crate::hub) fn superseded(&self, id: &str) -> bool {
-        self.dispatched
-            .lock()
-            .unwrap()
-            .get(id)
-            .is_some_and(|d| d.superseded)
+        self.dispatched().get(id).is_some_and(|d| d.superseded)
+    }
+
+    /// The dispatched builds that may be given up now.
+    pub(in crate::hub) fn open_clientless(&self) -> HashSet<String> {
+        let (now, map) = (Instant::now(), self.dispatched());
+        let open = map.iter().filter(|(_, d)| d.open(now).is_some());
+        open.map(|(id, _)| id.clone()).collect()
     }
 
     /// The run of dispatched build `id` has its outcome: it holds no slot
-    /// and has no work left to give up, so it is weighed no more and stays
-    /// listed for a later client (SEMANTICS-7 L9). False if given up first.
+    /// and has no work left to give up, so it is weighed no more. False
+    /// if it was given up first.
     pub(in crate::hub) fn outcome_in(&self, id: &str) -> bool {
-        let mut map = self.dispatched.lock().unwrap();
+        let mut map = self.dispatched();
         if map.get(id).is_some_and(|d| d.given_up.is_cancelled()) {
             return false;
         }
@@ -132,42 +153,23 @@ impl HubState {
         true
     }
 
-    /// The dispatched builds that may be given up now.
-    pub(in crate::hub) fn open_clientless(&self) -> HashSet<String> {
-        let (now, map) = (Instant::now(), self.dispatched.lock().unwrap());
-        let open = map.iter().filter(|(_, d)| d.open(now).is_some());
-        open.map(|(id, _)| id.clone()).collect()
-    }
-
-    /// Record which builds worker session `session`'s CPU arbiter keeps
-    /// frozen, and for which leader, as its heartbeat `h` says.
-    pub(in crate::hub) fn record_frozen(&self, session: u64, h: &Heartbeat) {
-        let mut placement = self.placement.lock().unwrap();
-        if let Some(s) = placement.sessions.get_mut(&session) {
-            s.frozen_by = h.leader_key.clone().map(|l| (l, h.frozen_keys.clone()));
-        }
-    }
-
     /// The token cancelled when build `id` is given up; one never
     /// cancelled if it is not dispatched.
     pub(in crate::hub) fn given_up(&self, id: &str) -> CancellationToken {
-        self.dispatched
-            .lock()
-            .unwrap()
+        self.dispatched()
             .get(id)
             .map_or_else(CancellationToken::new, |d| d.given_up.clone())
     }
 
     /// Give up the dispatched builds that have had no client for FLOOR,
-    /// while one slot more lets one more waiting build run, the one with
+    /// while one slot more lets one more waiting build run, or placement
+    /// kept a build with a client from their worker for them, the one with
     /// the least work sunk (run time) first, then the one longest without
     /// a client.
     async fn give_up_clientless(&self) {
         let now = Instant::now();
         let replays: Vec<Arc<Replay>> = self
-            .dispatched
-            .lock()
-            .unwrap()
+            .dispatched()
             .values()
             .map(|d| d.replay.clone())
             .collect();
@@ -175,26 +177,25 @@ impl HubState {
             let has_client = replay.has_subscribers().await;
             replay.checked(has_client, now);
         }
-        let queued = self.waiting_queued().await;
-        // The builds with a client that each session's clientless load
-        // kept from it: one build given up there for each.
-        let wants: Vec<(u64, Arc<Replay>)> = (self.placement.lock().unwrap().sessions)
-            .iter_mut()
-            .flat_map(|(s, p)| p.wants.drain().map(|(_, r)| (*s, r)))
-            .collect();
+        // The builds with a client that each session's clientless builds
+        // kept from it, or keep out by memory: one build given up there for
+        // each.
+        let (queued, mut wants) = self.waiting_queued().await;
+        for (s, room) in self.rooms.lock().unwrap().iter() {
+            wants.extend(room.take_wants().into_values().map(|r| (*s, r)));
+        }
         let mut load_wanted: HashMap<u64, usize> = HashMap::new();
         for (s, replay) in wants {
             if replay.has_subscribers().await {
                 *load_wanted.entry(s).or_default() += 1;
             }
         }
-        let frozen_by: Vec<(u64, (String, Vec<String>))> = (self.placement.lock().unwrap())
-            .sessions
+        let frozen_by: Vec<(u64, (String, Vec<String>))> = (self.frozen_by.lock().unwrap())
             .iter()
-            .filter_map(|(s, p)| Some((*s, p.frozen_by.clone()?)))
+            .map(|(s, f)| (*s, f.clone()))
             .collect();
         let workers = self.worker_caps.lock().unwrap().clone();
-        let map = self.dispatched.lock().unwrap();
+        let map = self.dispatched();
         for (s, (leader, frozen)) in &frozen_by {
             let on = |d: &&Dispatched| d.session == *s && !d.superseded;
             let mut held = map.values().filter(on).filter(|d| frozen.contains(&d.key));
@@ -202,7 +203,6 @@ impl HubState {
             let lead = map.iter().find(|(_, d)| on(d) && d.key == *leader);
             if let Some((id, d)) = lead.filter(|(_, d)| wanted && d.open(now).is_some()) {
                 d.given_up.cancel();
-                drop(d.listing.lock().unwrap().take());
                 tracing::info!(id, "a build with no client keeps one with a client frozen");
             }
         }
@@ -229,78 +229,66 @@ impl HubState {
         };
         while let Some((id, (away, ran), slots_wanted)) = next(&load_wanted) {
             map[id].given_up.cancel();
-            drop(map[id].listing.lock().unwrap().take());
             let load = load_wanted.get_mut(&map[id].session);
-            let loads_wanted = load.map(|n| mem::replace(n, n.saturating_sub(1)));
+            let by_load = load.map(|n| mem::replace(n, n.saturating_sub(1)));
             tracing::info!(
                 id,
                 clientless_s = away.as_secs(),
                 ran_s = ran.as_secs(),
                 slots_wanted,
-                loads_wanted,
+                loads_wanted = by_load,
                 "builds with a client want the slot or load of a build with no client"
             );
         }
     }
 
-    /// For each queued build with a client waiting for a slot, the
-    /// sessions that would take it but for one (Placement::waits), none
-    /// with a free slot, nor a key or loss keeping it for another. One that
-    /// would take none wants clientless builds given up at one worker, the
-    /// first by id, where that lets it in (wants_memory). The replays are
-    /// asked for clients off the queue's lock.
-    pub(in crate::hub) async fn waiting_queued(&self) -> Vec<Vec<u64>> {
+    /// For each queued build with a client, the sessions that would take it
+    /// but for a slot (Scan::would_take), none with a free slot, nor a
+    /// worker's key holding it; second, for one none would take, the first
+    /// session by id where giving up clientless builds lets it in
+    /// (wants_memory). The replays are asked for clients off the queue's
+    /// lock: a stalled one holds it for SUB_STALL, and take_job needs it.
+    async fn waiting_queued(&self) -> (Vec<Vec<u64>>, Vec<(u64, Arc<Replay>)>) {
         let open = self.open_clientless();
         let mut wanted = Vec::new();
         let candidates: Vec<(Arc<Replay>, Vec<u64>)> = {
-            let mut queue = self.queue.lock().await;
-            let holding = self.holding.lock().unwrap();
+            let queue = self.queue.lock().await;
+            let held = self.held.lock().unwrap();
+            let limits = self.build_timeouts.lock().unwrap();
+            let scan = Scan::all(&self.rooms, &self.used, &limits, Now::now());
             let workers = self.worker_caps.lock().unwrap();
-            let placement = self.placement.lock().unwrap();
-            let rooms = placement.rooms_for(0, &open).rooms;
-            let mut scan = placement.scan();
-            let free: HashSet<u64> = (placement.sessions.iter())
-                .filter(|(_, s)| s.admission.lock().unwrap().free > 0)
-                .map(|(id, _)| *id)
-                .collect();
-            (queue.iter_mut().filter(|j| !j.kept(&workers, &holding)))
-                .filter_map(|j| {
-                    placement.refresh(j);
-                    let j = &*j;
-                    let serves = |id| {
-                        (workers.get(&id)).is_some_and(|c| c.serves(&j.req.system, &j.features))
-                    };
-                    let mut ids: Vec<u64> =
-                        workers.keys().copied().filter(|id| serves(*id)).collect();
-                    ids.sort_unstable();
-                    let takes: Vec<u64> = (ids.iter().copied())
-                        .filter(|id| !placement.waits(j, Some(*id), serves, &mut scan))
-                        .collect();
-                    if takes.is_empty() {
-                        let mut short = ids.iter();
-                        let want = short.find(|id| placement.wants_memory(j, **id, serves, &rooms));
-                        wanted.extend(want.map(|id| (*id, j.id.clone(), j.replay.clone())));
-                    }
-                    let waiting = !takes.is_empty() && !takes.iter().any(|id| free.contains(id));
-                    waiting.then(|| (j.replay.clone(), takes))
-                })
+            let rooms = self.rooms.lock().unwrap();
+            let mut serving = |j: &Job| -> Vec<u64> {
+                let serves = workers
+                    .iter()
+                    .filter(|(_, c)| c.serves(&j.req.system, &j.features));
+                let mut ids: Vec<u64> = serves.map(|(id, _)| *id).collect();
+                ids.sort_unstable();
+                let takes: Vec<u64> = (ids.iter().copied())
+                    .filter(|id| scan.would_take(j, *id))
+                    .collect();
+                if takes.is_empty() {
+                    let want = ids.into_iter().find(|id| scan.wants_memory(j, *id, &open));
+                    wanted.extend(want.map(|id| (id, j.replay.clone())));
+                }
+                takes
+            };
+            let has_free = |id: &u64| rooms.get(id).is_some_and(|r| r.has_free());
+            queue
+                .iter()
+                .filter(|j| !held.values().any(|keys| keys.contains(&j.key)))
+                .filter(|j| !(j.loss.as_ref()).is_some_and(|r| r.awaited(&workers, &held)))
+                .map(|j| (j.replay.clone(), serving(j)))
+                .filter(|(_, serving)| !serving.iter().any(has_free))
                 .collect()
         };
-        {
-            let mut placement = self.placement.lock().unwrap();
-            for (s, id, replay) in wanted {
-                if let Some(s) = placement.sessions.get_mut(&s) {
-                    s.wants.insert(id, replay);
-                }
-            }
-        }
         let mut waiting = Vec::new();
         for (replay, serving) in candidates {
             if replay.has_subscribers().await {
                 waiting.push(serving);
             }
         }
-        waiting
+        (waiting, wanted)
     }
 }
 

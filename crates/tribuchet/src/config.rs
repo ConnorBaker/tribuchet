@@ -6,8 +6,10 @@
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -73,9 +75,8 @@ pub struct HubConfig {
     /// (re)serve before declining (lets a patched Nix fall back to a
     /// local build). Covers the startup re-registration window and a
     /// worker's reconnect window; a never-seen platform declines at
-    /// once, but a build with network waits for a worker. A build whose
-    /// worker session died is also kept this long for that worker to
-    /// re-register and resume it.
+    /// once. A build whose worker session died is also kept this long
+    /// for that worker to re-register and resume it.
     #[serde(default = "default_worker_grace_secs")]
     pub worker_grace_secs: u64,
     /// Optional address (e.g. 127.0.0.1:7438) for the Prometheus
@@ -89,10 +90,11 @@ pub struct HubConfig {
     /// register as a worker (auth = tailscale).
     #[serde(default)]
     pub tailscale_allowed_tags: Vec<String>,
-    /// When set, the hub writes a nix.conf fragment: external-builders
-    /// over the systems its known workers serve, so a local nix-daemon
-    /// hands it their builds even while those workers are away, and
-    /// max-jobs from the capacity of those connected.
+    /// When set, the hub rewrites a nix.conf fragment (the
+    /// external-builders and max-jobs settings) whenever the
+    /// known or the connected workers change, so a local nix-daemon
+    /// hands it the builds of every known worker's systems, even while
+    /// those workers are away.
     #[serde(default)]
     pub nix_config: Option<NixConfig>,
     /// Disk budget for the staging chunk cache.
@@ -101,16 +103,15 @@ pub struct HubConfig {
     /// Cache directory override. Defaults to XDG_CACHE_HOME/tribuchet.
     #[serde(default)]
     pub chunk_cache_dir: Option<PathBuf>,
-    /// What placement learns.
     #[serde(default)]
     pub placement: PlacementConfig,
 }
 
 /// The `[placement]` table.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct PlacementConfig {
-    /// The build record, whose fold is what placement learns (state,
+    /// The build record, whose fold is what placement learned (state,
     /// not cache: the only copy). Defaults to
     /// XDG_STATE_HOME/tribuchet/record.sqlite.
     #[serde(default)]
@@ -121,28 +122,27 @@ fn default_chunk_cache_bytes() -> u64 {
     10 << 30
 }
 
-/// XDG_CACHE_HOME/tribuchet with the usual ~/.cache fallback.
-fn cache_dir() -> PathBuf {
-    env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .unwrap_or_else(|| PathBuf::from("/var/cache"))
-        .join("tribuchet")
-}
-
-/// XDG_CACHE_HOME/tribuchet/chunks.
-pub fn default_chunk_cache_dir() -> PathBuf {
-    cache_dir().join("chunks")
-}
-
-/// XDG_STATE_HOME/tribuchet/record.sqlite, with the usual
+/// XDG_STATE_HOME/tribuchet/record.sqlite with the usual
 /// ~/.local/state fallback.
 pub fn default_record() -> PathBuf {
-    env::var_os("XDG_STATE_HOME")
+    record_under(env::var_os("XDG_STATE_HOME"), env::var_os("HOME"))
+}
+
+fn record_under(state: Option<OsString>, home: Option<OsString>) -> PathBuf {
+    state
         .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .or_else(|| home.map(|h| PathBuf::from(h).join(".local/state")))
         .unwrap_or_else(|| PathBuf::from("/var/lib"))
         .join("tribuchet/record.sqlite")
+}
+
+/// XDG_CACHE_HOME/tribuchet/chunks with the usual ~/.cache fallback.
+pub fn default_chunk_cache_dir() -> PathBuf {
+    let base = env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(|| PathBuf::from("/var/cache"));
+    base.join("tribuchet").join("chunks")
 }
 
 /// A hub-maintained nix.conf fragment. A local nix.conf `include`s the
@@ -166,11 +166,11 @@ pub struct NixConfig {
     /// to local execution.
     #[serde(default = "default_max_jobs_cap")]
     pub max_jobs_cap: u32,
-    /// When set, the hub also writes its known workers as a farm, for a
-    /// nix-grpc-daemon that hands it builds to admit them by (its
-    /// --farm-file): per worker, the features it honors for each system,
-    /// and its max-jobs scaled by `oversubscribe_percent` (at least 1), 0
-    /// while it is not connected.
+    /// When set, the hub also writes its known workers to this file as
+    /// machines, for a scheduler that places builds by their free slots:
+    /// per worker, the features it honors for each system, and its
+    /// max-jobs scaled by `oversubscribe_percent` (at least 1), 0 while
+    /// it is not connected.
     #[serde(default)]
     pub farm_path: Option<PathBuf>,
 }
@@ -218,15 +218,13 @@ pub struct WorkerConfig {
     pub cert: PathBuf,
     #[serde(default = "default_key")]
     pub key: PathBuf,
-    /// Kill builds running longer than this many seconds, counted from
-    /// when a build agent starts the build: waiting for a free agent
-    /// does not count, nor does time frozen by the CPU arbiter; 0, the
-    /// default, sets none (a client's own timeout still applies).
+    /// Kill builds running longer than this many seconds; unset, the
+    /// default, sets no limit. 0 is refused at load, not taken as none.
     #[serde(default)]
-    pub build_timeout_secs: u64,
+    pub build_timeout_secs: Option<NonZeroU64>,
     /// Kill builds producing no log output for this many seconds
-    /// (Nix's max-silent-time), not counting time frozen by the CPU
-    /// arbiter; 0 disables.
+    /// (Nix's max-silent-time); 0 disables. Neither this nor the
+    /// timeout above counts the time a build's cgroup was frozen.
     #[serde(default)]
     pub max_silent_time_secs: u64,
     /// Kill builds whose log exceeds this many bytes (Nix's
@@ -337,9 +335,101 @@ fn default_max_jobs() -> u32 {
         .unwrap_or(1)
 }
 /// The agents of "auto": one per build of the default max-jobs, and a
-/// spare, which takes the slot of a build frozen holding its own agent.
+/// spare, for the slot a build frozen holding its own agent gives up.
+/// No frozen build gives its slot up yet, so until a later change does,
+/// the spare is never leased.
 pub(crate) fn auto_agents() -> usize {
     usize::try_from(default_max_jobs()).map_or(usize::MAX, |n| n + 1)
 }
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_overrides_tls_paths() {
+        let mut cfg: WorkerConfig = toml::from_str("hub = \"https://hub:7437\"").unwrap();
+        // SAFETY: test-only; no other thread reads the environment here.
+        unsafe { env::set_var("TRIBUCHET_KEY", "/run/credentials/w/worker-key") };
+        cfg.apply_env_overrides();
+        unsafe { env::remove_var("TRIBUCHET_KEY") };
+        assert_eq!(cfg.key, PathBuf::from("/run/credentials/w/worker-key"));
+        assert_eq!(cfg.cert, default_cert());
+    }
+
+    #[test]
+    fn worker_defaults_and_emulate_map() {
+        let cfg: WorkerConfig = toml::from_str(
+            r#"
+            hub = "https://hub:7437"
+            max-jobs = 2
+
+            [emulate]
+            aarch64-linux = "/nix/store/x-qemu/bin/qemu-aarch64"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.hub, "https://hub:7437");
+        assert_eq!(cfg.max_jobs, 2);
+        assert_eq!(cfg.build_timeout_secs, None, "no limit by default");
+        let set: WorkerConfig = toml::from_str("hub = \"x\"\nbuild-timeout-secs = 600").unwrap();
+        assert_eq!(set.build_timeout_secs.map(NonZeroU64::get), Some(600));
+        let err =
+            toml::from_str::<WorkerConfig>("hub = \"x\"\nbuild-timeout-secs = 0").unwrap_err();
+        assert!(err.to_string().contains("build-timeout-secs"), "{err}");
+        assert_eq!(cfg.state_dir, PathBuf::from("/var/lib/tribuchet/worker"));
+        assert_eq!(
+            cfg.emulate.get("aarch64-linux"),
+            Some(&PathBuf::from("/nix/store/x-qemu/bin/qemu-aarch64"))
+        );
+    }
+
+    #[test]
+    fn sandbox_defaults_off() {
+        let parse =
+            |body: &str| toml::from_str::<WorkerConfig>(&format!("hub = \"x\"\n{body}")).unwrap();
+        assert!(!parse("").sandbox);
+        assert!(parse("sandbox = true").sandbox);
+    }
+
+    #[test]
+    fn the_build_record_is_where_placement_says_or_under_the_state_home() {
+        let hub = |text: &str| toml::from_str::<HubConfig>(text).unwrap();
+        assert_eq!(hub("").placement.record, None);
+        let set = hub("[placement]\nrecord = \"/srv/hub/record.sqlite\"");
+        let path = PathBuf::from("/srv/hub/record.sqlite");
+        assert_eq!(set.placement.record, Some(path));
+        let under = |state: Option<&str>, home: Option<&str>| {
+            record_under(state.map(OsString::from), home.map(OsString::from))
+        };
+        let at = |dir: &str| PathBuf::from(dir).join("tribuchet/record.sqlite");
+        assert_eq!(under(Some("/state"), Some("/h")), at("/state"));
+        assert_eq!(under(None, Some("/h")), at("/h/.local/state"));
+        assert_eq!(under(None, None), at("/var/lib"));
+    }
+
+    #[test]
+    fn nix_config_takes_a_farm_path() {
+        let set = "[nix-config]\npath = '/n'\nattach-program = '/a'\nfarm-path = '/f.json'";
+        let cfg: HubConfig = toml::from_str(set).unwrap();
+        let farm = cfg.nix_config.and_then(|n| n.farm_path);
+        assert_eq!(farm, Some(PathBuf::from("/f.json")), "farm-path");
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        let err = toml::from_str::<HubConfig>("max-jobs = 2").unwrap_err();
+        assert!(err.to_string().contains("max-jobs"), "{err}");
+    }
+
+    /// The removed recursive-nix key fails the load: no worker seems
+    /// to serve recursive Nix.
+    #[test]
+    fn the_recursive_nix_key_is_rejected() {
+        let body = "hub = \"x\"\nrecursive-nix = true";
+        let err = toml::from_str::<WorkerConfig>(body).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `recursive-nix`"),
+            "{err}"
+        );
+    }
+}

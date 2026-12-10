@@ -1,9 +1,9 @@
 # Worker and agent units shared by the NixOS module and the flakelet.
 # The worker runs unprivileged and leases every build to a per-uid,
 # socket-activated agent, which owns the builder process and its user
-# namespace, so builds survive worker restarts. The worker is DynamicUser,
-# each agent a userdb record its generator writes (nss-systemd): a host
-# that defines tribuchet / tribuchet-agent-N statically wins.
+# namespace, so builds survive worker restarts. The worker is a
+# DynamicUser, each agent a userdb record its generator writes: a
+# host that defines tribuchet / tribuchet-agent-N statically wins.
 {
   pkgs,
   lib,
@@ -95,24 +95,22 @@ in
     restartIfChanged = false;
     serviceConfig = {
       ExecStart = "${agentStart} %i";
-      # Not DynamicUser: it forces RestrictSUIDSGID, whose filter
-      # narrows the builds' system calls below Nix's (openat2 ENOSYS).
-      # What else it implied stays, written out.
-      User = "${agentUser}%i";
-      # true, not DynamicUser's "disconnected": systemd before 257
-      # ignores that value and leaves /tmp shared
+      # Not DynamicUser: it forces RestrictSUIDSGID, whose system-call
+      # filter the builds inherit (openat2 fails with ENOSYS). What
+      # else it implied stays, written out.
+      User = "tribuchet-agent-%i";
       PrivateTmp = true;
       RemoveIPC = true;
       ProtectSystem = "strict";
       ProtectHome = "read-only";
       NoNewPrivileges = true;
-      # The worker and the uid block reach into the state dir.
       # Traverse-only: the per-build scratch dirs are world-writable for
       # the block, but their names are random.
-      StateDirectory = "tribuchet/a%i";
-      StateDirectoryMode = "0711";
-      # scratch a killed agent left
-      ExecStartPre = "+${pkgs.coreutils}/bin/rm -rf ${stateDir}/scratch";
+      ExecStartPre = [
+        # scratch may belong to a previous DynamicUser uid
+        "+${pkgs.coreutils}/bin/rm -rf ${stateDir}/scratch"
+        "+${pkgs.coreutils}/bin/install -d -m 0711 -o tribuchet-agent-%i -g tribuchet-agent-%i ${stateDir}"
+      ];
       ReadWritePaths = "/var/lib/tribuchet";
       # Writing the uid/gid maps of the agent's user namespace needs
       # CAP_SETUID/CAP_SETGID over the uid block, dropped right after.
@@ -157,15 +155,6 @@ in
       WatchdogSec = "30";
       ExecStartPre = checkAgentUser;
       ExecStart = "${lib.getExe' package "tribuchet"} worker --config ${workerToml}";
-      # Each agent thaws its build when the worker's lease on it ends, as
-      # the worker exits however it ended; this thaws, as root, what an
-      # agent that does not answer left frozen. systemd runs it after every
-      # exit of the worker unless the kernel kills it: before Linux
-      # 8e3599202166 (v7.3-rc2; 7.2.y lacks it), once the unit's
-      # cgroup.kill is written (`systemctl kill -s KILL` of the whole unit,
-      # systemd-oomd), every process later cloned into that cgroup is
-      # SIGKILLed, this one included. cgroup.freeze is the agents', not
-      # the worker's uid's, hence "+" (full privileges).
       ExecStopPost = "+${thawBuilds}";
       # Running builds live in the agent services and are re-adopted by
       # the next worker instance.

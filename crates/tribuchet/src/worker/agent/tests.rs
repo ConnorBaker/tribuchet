@@ -1,9 +1,12 @@
+#[cfg(target_os = "linux")]
+use std::error::Error as StdError;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::sync::mpsc;
 
 use super::*;
 use crate::tmpdir::pack_zstd_dir;
 use crate::worker::agents::tests::start_request;
-use crate::worker::agents::{AgentBuild, cleanup, current_build};
+use crate::worker::agents::{AGENT_ANSWER, AgentBuild, cleanup, current_build};
 
 #[test]
 fn env_rewrite_replaces_tmp_dir_references() {
@@ -32,21 +35,29 @@ fn make_readable_skips_symlinks() {
     );
 }
 
-/// A Finish at work (here waiting on `work`, as behind an earlier Finish's
-/// long make-readable) keeps no Status or Adopt unanswered: both are
-/// accepted after it and answered before it ends.
+/// Status, Adopt and the call's own reply, each an error as text.
+type Answers = (
+    Result<Option<String>, String>,
+    Result<Option<i32>, String>,
+    Result<reply::Reply, String>,
+);
+
+/// A Kill or Finish at work (here waiting on `work`, as behind an earlier
+/// Finish's long make-readable) keeps no Status or Adopt unanswered: both
+/// are accepted after it and answered before it ends. Kill, Finish and
+/// Cleanup each wait for `work`, so no sweep runs into another's helper.
 #[test]
-fn status_and_adopt_are_answered_while_a_finish_works() -> Result<()> {
+fn status_and_adopt_are_answered_while_a_kill_or_finish_works() {
     const ID: &str = "0123456789abcdef0123456789abcdea";
-    let dir = tempfile::tempdir()?;
+    let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("agent.sock");
-    let listener = sockpath::bind(&socket)?;
+    let listener = sockpath::bind(&socket).expect("bind");
     let state_dir = dir.path().join("state");
-    fs::create_dir(&state_dir)?;
+    fs::create_dir(&state_dir).expect("state dir");
     let opts = Options {
         socket: None,
         listen_fd: None,
-        state_dir: state_dir.canonicalize()?,
+        state_dir: state_dir.canonicalize().expect("canonical state dir"),
         worker_uid: None,
         uid_base: None,
         dedicated_uid: false,
@@ -54,7 +65,7 @@ fn status_and_adopt_are_answered_while_a_finish_works() -> Result<()> {
     let agent = Arc::new(Agent {
         state_dir: opts.state_dir.clone(),
         worker_uid: getuid().as_raw(),
-        confinement: platform::Confinement::init(&opts)?,
+        confinement: platform::Confinement::init(&opts).expect("confinement"),
         current: Mutex::new(None),
         work: Mutex::new(()),
         dedicated_uid: false,
@@ -64,48 +75,86 @@ fn status_and_adopt_are_answered_while_a_finish_works() -> Result<()> {
         let _ = serve(&served, &listener, false);
     });
     let top = dir.path().join("top");
-    fs::create_dir(&top)?;
+    fs::create_dir(&top).expect("top");
     let pack = dir.path().join("top.zst");
-    fs::write(&pack, pack_zstd_dir(&top)?)?;
-    let log = fs::File::create(dir.path().join("build.log"))?;
+    fs::write(&pack, pack_zstd_dir(&top).expect("pack")).expect("write pack");
+    let log = fs::File::create(dir.path().join("build.log")).expect("log");
     let req = start_request(ID, "true".into(), vec![]);
-    let build = AgentBuild::start(&socket, &req, &fs::File::open(&pack)?, &log)?;
-    assert_eq!(build.wait_exit()?.exit_code, 0);
+    let pack = fs::File::open(&pack).expect("open pack");
+    let build = AgentBuild::start(&socket, &req, &pack, &log, None).expect("start");
+    assert_eq!(build.wait_exit().expect("exit").exit_code, 0);
 
-    let work = agent.work.lock().unwrap();
-    let finish = sockpath::connect(&socket)?;
-    let call = call::Call::Finish(FinishRequest {
+    let answers = |c: call::Call| -> Answers {
+        let work = agent.work.lock().unwrap();
+        let conn = sockpath::connect(&socket).expect("connect");
+        framing::send_call(&conn, c, &[]).expect("send");
+        let status = current_build(&socket).map_err(|e| chain(&e));
+        let adopt = AgentBuild::adopt(&socket, ID)
+            .map(|(_, exit)| exit)
+            .map_err(|e| chain(&e));
+        drop(work);
+        let done = framing::recv_reply(&conn)
+            .map(|(r, _)| r)
+            .map_err(|e| e.to_string());
+        (status, adopt, done)
+    };
+    let kill = answers(call::Call::Kill(KillRequest {
         build_id: ID.into(),
-    });
-    framing::send_call(&finish, call, &[])?;
-    let status = current_build(&socket).map_err(|e| chain(&e));
-    let adopt = AgentBuild::adopt(&socket, ID)
-        .map(|(_, exit)| exit)
-        .map_err(|e| chain(&e));
-    drop(work);
-    let finished = framing::recv_reply(&finish)
-        .map(|(r, _)| r)
-        .map_err(|e| e.to_string());
-    assert_eq!(
-        (status, adopt, finished),
+    }));
+    let finish = answers(call::Call::Finish(FinishRequest {
+        build_id: ID.into(),
+    }));
+    let answered = || -> Answers {
         (
             Ok(Some(ID.to_string())),
             Ok(Some(0)),
-            Ok(reply::Reply::Empty(Empty {}))
-        ),
-        "(Status, Adopt, Finish) with a Finish at work"
+            Ok(reply::Reply::Empty(Empty {})),
+        )
+    };
+    assert_eq!(
+        (kill, finish),
+        (answered(), answered()),
+        "(Status, Adopt, the call) with a Kill, then a Finish, at work"
     );
-    cleanup(&socket, ID)
+
+    // With `work` held, Kill, Finish and Cleanup each wait for it: none
+    // replies within AGENT_ANSWER. The reply is read with no socket
+    // timeout: a stop or freeze of this process ends a timed read early.
+    let work = agent.work.lock().unwrap();
+    let waits = |c: call::Call| -> bool {
+        let conn = sockpath::connect(&socket).expect("connect");
+        framing::send_call(&conn, c, &[]).expect("send");
+        let (replied, reply) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = framing::recv_reply(&conn);
+            let _ = replied.send(());
+        });
+        reply.recv_timeout(AGENT_ANSWER) == Err(mpsc::RecvTimeoutError::Timeout)
+    };
+    let id = || ID.to_string();
+    let kill = waits(call::Call::Kill(KillRequest { build_id: id() }));
+    assert!(kill, "a Kill replied with `work` held");
+    let finish = waits(call::Call::Finish(FinishRequest { build_id: id() }));
+    assert!(finish, "a Finish replied with `work` held");
+    let cleaned = waits(call::Call::Cleanup(CleanupRequest { build_id: id() }));
+    assert!(cleaned, "a Cleanup replied with `work` held");
+    drop(work);
+    // Status is read on the accept thread once its Cleanup is done.
+    assert_eq!(
+        current_build(&socket).expect("Status"),
+        None,
+        "the build after Cleanup"
+    );
 }
 
-/// DT13, DT14 (DD3, DD10) on a real agent: a producer's socket is in its build
+/// On a real agent: a producer's socket is in its build
 /// dir, mode 0600, and its listener reaches the worker only. Neither its
 /// builder nor the agent holds a copy: the builder's fds and this process's
 /// (the agent's and the worker's) name the listener's inode once, the
 /// worker's.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_producers_listener_reaches_the_worker_only() -> Result<()> {
+fn a_producers_listener_reaches_the_worker_only() -> Result<(), Box<dyn StdError>> {
     const ID: &str = "0123456789abcdef0123456789abcdeb";
     let dir = tempfile::tempdir()?;
     let socket = dir.path().join("agent.sock");
@@ -139,7 +188,7 @@ fn a_producers_listener_reaches_the_worker_only() -> Result<()> {
     let script = "for f in /proc/self/fd/*; do readlink $f; done > fds; true".to_owned();
     let mut req = start_request(ID, script, vec![]);
     req.rpc_socket = Some(".nix-socket".into());
-    let mut build = AgentBuild::start(&socket, &req, &fs::File::open(&pack)?, &log)?;
+    let mut build = AgentBuild::start(&socket, &req, &fs::File::open(&pack)?, &log, None)?;
     let held = build
         .listener
         .take()
@@ -159,5 +208,5 @@ fn a_producers_listener_reaches_the_worker_only() -> Result<()> {
         .filter(|f| fs::read_link(f.path()).is_ok_and(|l| l.to_string_lossy() == name))
         .count();
     assert_eq!(ours, 1, "the agent kept a copy of the listener");
-    cleanup(&socket, ID)
+    Ok(cleanup(&socket, ID, None)?)
 }

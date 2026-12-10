@@ -1,17 +1,19 @@
-//! A producer's relay through attach's own loop, against a fake hub: DD8's
-//! RelayStarted and DD8a's resubmission, and DD7 at the hub's decline.
+//! A producer's relay through attach's own loop, against a fake hub:
+//! RelayStarted, the resubmission after it, the attach id, and the run's
+//! end at an exit code or the hub's decline.
 
 use super::*;
 
 /// A hub relaying one producer: to the first submission it sends
 /// RelayReady, acknowledges RelayStarted, and goes away once told; to the
 /// next, the exit code (`then`). It records each submission's
-/// relay_started, each RelayStarted's token, and the landings sent it.
-/// `resumed`: it knows the run by a resume's token only (8), as a hub
-/// that restarted does, and answers a RelayStarted naming the start's
-/// (7) with that resume's RelayReady.
+/// relay_started and attach_id, each RelayStarted's token, and the
+/// landings sent it. `resumed`: it knows the run by a resume's token only (8), as a hub
+/// that restarted does, and answers a RelayStarted naming the start's (7)
+/// with that resume's RelayReady.
 struct RelayingHub {
     submitted: Mutex<Vec<bool>>,
+    ids: Mutex<Vec<Vec<u8>>>,
     started: Mutex<Vec<Vec<u8>>>,
     landings: Mutex<u32>,
     go_away: Notify,
@@ -23,6 +25,7 @@ impl RelayingHub {
     fn new(then: i32, resumed: bool) -> Arc<Self> {
         Arc::new(Self {
             submitted: Mutex::default(),
+            ids: Mutex::default(),
             started: Mutex::default(),
             landings: Mutex::default(),
             go_away: Notify::new(),
@@ -51,6 +54,7 @@ impl AttachHub for Arc<RelayingHub> {
         else {
             return Err(Status::invalid_argument("no request"));
         };
+        self.ids.lock().unwrap().push(req.attach_id);
         let first = {
             let mut submitted = self.submitted.lock().unwrap();
             submitted.push(req.relay_started);
@@ -103,10 +107,10 @@ impl AttachHub for Arc<RelayingHub> {
     }
 }
 
-/// An attach running `hub`'s producer in `dir`, its document of version 2
-/// with an output that lands elsewhere than its scratch path: its task,
-/// the client's socket, and the producer's first connection, on which it
-/// wrote "rpc".
+/// An attach running `hub`'s producer in `dir`, its output already
+/// there, its document of version 2 with an output that lands elsewhere
+/// than its scratch path: its task, the client's socket, and the
+/// producer's first connection, on which it wrote "rpc".
 async fn attach_with(
     dir: &Path,
     hub: &Arc<RelayingHub>,
@@ -124,19 +128,32 @@ async fn attach_with(
             .serve_with_incoming(incoming),
     );
     let mut build = producer_build(Some(true));
+    // Its output, which a producer submits to Nix itself, is there.
+    let out = dir.join("out");
+    fs::write(&out, b"").unwrap();
+    build.outputs = [("out".to_owned(), out.to_string_lossy().into_owned())].into();
     build.top_tmp_dir = top;
     build.version = 2;
-    build.outputs = [("out".to_owned(), "/told".to_owned())].into();
     build.host_outputs = Some(serde_json::json!({"out": "/host"}));
     let attach = tokio::spawn(run_async(build, socket, Some(handoff)));
-    let mut producer = loop {
-        match UnixStream::connect(&run).await {
-            Ok(p) => break p,
-            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    };
+    let mut producer = connected(&run).await;
     producer.write_all(b"rpc").await.unwrap();
     (attach, at_client, producer)
+}
+
+/// The producer's connection to its run's listener at `run`, once attach
+/// fetched it.
+async fn connected(run: &Path) -> UnixStream {
+    let connect = async {
+        loop {
+            match UnixStream::connect(run).await {
+                Ok(p) => break p,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    };
+    let connected = tokio::time::timeout(WAIT, connect).await;
+    connected.expect("attach fetched no listener")
 }
 
 /// The client's connection of `at_client`, once "rpc" reached it.
@@ -158,7 +175,7 @@ async fn relayed(hub: &RelayingHub, at_client: &UnixListener) -> UnixStream {
     client
 }
 
-/// DT4 and DD8a through attach's own loop: the producer's first byte
+/// Through attach's own loop: the producer's first byte
 /// reaches the client only once attach sent RelayStarted, naming the run,
 /// and took the hub's acknowledgement; a resubmission after the hub went
 /// away says RelayStarted was acknowledged.
@@ -184,9 +201,65 @@ async fn attach_sends_relay_started_and_resubmits_it_acknowledged() {
     );
     // A producer is sent no output: it says where none lands (DD6).
     assert_eq!(*hub.landings.lock().unwrap(), 0, "a producer's landing");
+    // The attach's own id, the same across its reconnects.
+    let ids = hub.ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids[0].len(), 16, "a producer's attach_id");
+    assert_eq!(ids[0], ids[1], "the id changed across a reconnect");
 }
 
-/// DD7 at the hub's decline: the run was lost and may still run (a worker
+/// A hub that records each submission's attach_id and answers exit 0.
+struct IdHub(Mutex<Vec<Vec<u8>>>);
+
+#[tonic::async_trait]
+impl AttachHub for Arc<IdHub> {
+    type BuildStream = ReceiverStream<StdResult<AttachEvent, Status>>;
+
+    async fn build(
+        &self,
+        request: Request<Streaming<BuildMessage>>,
+    ) -> StdResult<Response<Self::BuildStream>, Status> {
+        let mut inbound = request.into_inner();
+        if let Ok(Some(BuildMessage {
+            msg: Some(build_message::Msg::Request(req)),
+        })) = inbound.message().await
+        {
+            self.0.lock().unwrap().push(req.attach_id);
+        }
+        let (tx, rx) = mpsc::channel(1);
+        let exit = attach_event::Event::ExitCode(0);
+        let _ = tx.send(Ok(AttachEvent { event: Some(exit) })).await;
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+}
+
+/// Any other build's request carries no attach_id, so it joins a run
+/// of the same build as before.
+#[tokio::test]
+async fn a_plain_build_sends_no_attach_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Arc::new(IdHub(Mutex::default()));
+    let socket = dir.path().join("hub.sock");
+    let incoming = UnixListenerStream::new(UnixListener::bind(&socket).unwrap());
+    tokio::spawn(
+        Server::builder()
+            .add_service(AttachHubServer::new(hub.clone()))
+            .serve_with_incoming(incoming),
+    );
+    let mut build = doc(&serde_json::json!({}));
+    build.top_tmp_dir = dir.path().to_owned();
+    fs::create_dir_all(dir.path().join("build")).unwrap();
+    let attach = run_async(build, socket, None);
+    let code = tokio::time::timeout(Duration::from_secs(30), attach).await;
+    assert_eq!(code.expect("attach did not exit").unwrap(), 0);
+    assert_eq!(
+        *hub.0.lock().unwrap(),
+        [Vec::<u8>::new()],
+        "a plain build's attach_id"
+    );
+}
+
+/// At the hub's decline, the run was lost and may still run (a worker
 /// past its grace, its agents alive). Attach exits with 222 at once,
 /// aborting the run's splices, so nothing of it reaches the client after;
 /// it does not wait for them.
@@ -207,7 +280,7 @@ async fn a_decline_aborts_the_lost_runs_splices() {
     assert!(ended.is_ok(), "the client's connection was kept");
 }
 
-/// DD8 across a resume: a RelayStarted the hub does not take (it knows the
+/// Across a resume: a RelayStarted the hub does not take (it knows the
 /// run by a resume's token only, as after a restart) is asked again once
 /// that resume's RelayReady came, naming its token; then the bytes go.
 #[tokio::test]
@@ -253,7 +326,7 @@ impl AttachHub for Arc<ScriptedHub> {
     }
 }
 
-/// DD10: a listener attach fails to fetch (a token the worker on this host
+/// A listener attach fails to fetch (a token the worker on this host
 /// does not know) fails no build: the run is lost, which the hub settles
 /// once that run's worker reports it expired. Attach goes on: the listener
 /// of a fresh run, or of a resume of the run it never fetched, is fetched,
@@ -362,18 +435,21 @@ impl AttachHub for Arc<ExitAndAck> {
 }
 
 /// What attach running `ExitAndAck(ack_first)`'s producer ends with, its
-/// producer having written "rpc" and closed.
-async fn exit_with(ack_first: bool) -> StdResult<i32, String> {
+/// producer having written "rpc" and closed, and what reached the client.
+async fn exit_with(ack_first: bool) -> (StdResult<i32, String>, Option<Vec<u8>>) {
     let dir = tempfile::tempdir().unwrap();
     let top = dir.path().join("top");
     fs::create_dir_all(top.join("build")).unwrap();
     let at_client = UnixListener::bind(top.join("build/.nix-socket")).unwrap();
     // The client's Nix: reads each connection to its end, then closes it.
+    let (got_tx, mut got) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Ok((mut c, _)) = at_client.accept().await {
+            let got_tx = got_tx.clone();
             tokio::spawn(async move {
                 let mut v = Vec::new();
                 let _ = c.read_to_end(&mut v).await;
+                let _ = got_tx.send(v);
             });
         }
     });
@@ -389,26 +465,29 @@ async fn exit_with(ack_first: bool) -> StdResult<i32, String> {
     let mut build = producer_build(Some(true));
     build.top_tmp_dir = top;
     let attach = tokio::spawn(run_async(build, socket, Some(handoff)));
-    let mut producer = loop {
-        match UnixStream::connect(&run).await {
-            Ok(p) => break p,
-            Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-        }
-    };
+    let mut producer = connected(&run).await;
     producer.write_all(b"rpc").await.unwrap();
     drop(producer);
-    match tokio::time::timeout(Duration::from_secs(30), attach).await {
+    let code = match tokio::time::timeout(Duration::from_secs(30), attach).await {
         Ok(r) => r.unwrap().map_err(|e| e.to_string()),
         Err(_) => Err("attach hung".into()),
-    }
+    };
+    // A splice that ended has closed its connection to the client.
+    let reached = tokio::time::timeout(WAIT, got.recv()).await;
+    (code, reached.ok().flatten())
 }
 
-/// DD7, DD8: the worker's exit code while a splice waits at the gate for
+/// The worker's exit code while a splice waits at the gate for
 /// an acknowledgement still to come: the run ended, so the gate opens,
-/// the splice goes on and attach exits with the code. Control: the
-/// acknowledgement first.
+/// the splice goes on, its bytes reach the client, and attach exits with
+/// the code. Control: the acknowledgement first.
 #[tokio::test]
 async fn an_exit_code_while_a_splice_waits_at_the_gate_ends_attach() {
-    assert_eq!(exit_with(true).await, Ok(1), "the acknowledgement first");
-    assert_eq!(exit_with(false).await, Ok(1), "the exit code first");
+    let rpc = Some(b"rpc".to_vec());
+    assert_eq!(
+        exit_with(false).await,
+        (Ok(1), rpc.clone()),
+        "the exit code first"
+    );
+    assert_eq!(exit_with(true).await, (Ok(1), rpc), "the ack first");
 }

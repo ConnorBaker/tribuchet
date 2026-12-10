@@ -6,7 +6,8 @@
 //! tests.rs; worker/build/agent_exec.rs for the clocks).
 
 use crate::harness::{
-    Node, count, ended, journal, more_than, submit, succeed, succeeds, wait_until_succeeds,
+    Node, build_usage, count, ended, journal, more_than, submit, succeed, succeeds,
+    wait_until_succeeds,
 };
 
 const SLICE: &str = "/sys/fs/cgroup/system.slice/system-tribuchet\\x2dagent.slice";
@@ -26,8 +27,8 @@ struct Row {
 const ROWS: [Row; 2] = [
     // The follower's random bytes stay pinned (zswap refuses pages that
     // do not compress, and swap is no room): they do not fit, so it is not
-    // frozen (frozen, it OOM-killed the leader at the merge base in 1 of 2
-    // runs and stalled the slice in the other).
+    // frozen (frozen without this rule, it OOM-killed the leader in one of
+    // two runs and stalled the slice in the other).
     Row {
         name: "A",
         work: ["AL", "AF"],
@@ -45,15 +46,24 @@ const ROWS: [Row; 2] = [
     },
 ];
 
-/// Restarts the worker with these limits.
+/// Restarts the worker with these limits; a key only where it is not 0,
+/// since a 0 build timeout is no time at all.
 fn limits((timeout, silent): (i64, i64)) {
+    let mut keys = String::new();
+    for (key, v) in [
+        ("build-timeout-secs", timeout),
+        ("max-silent-time-secs", silent),
+    ] {
+        if v != 0 {
+            keys += &format!("{key} = {v}\\n");
+        }
+    }
     succeed(
         Node::Worker,
         &format!(
             "mkdir -p /run/arb && \
              {{ test -e /run/arb/base.toml || cp $(readlink -f /etc/tribuchet/worker.toml) /run/arb/base.toml; }} && \
-             {{ printf 'build-timeout-secs = %d\\nmax-silent-time-secs = %d\\n' {timeout} {silent}; \
-                cat /run/arb/base.toml; }} > /run/arb/worker.toml && \
+             {{ printf '{keys}'; cat /run/arb/base.toml; }} > /run/arb/worker.toml && \
              cp --remove-destination /run/arb/worker.toml /etc/tribuchet/worker.toml"
         ),
     );
@@ -82,19 +92,6 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     line.split_whitespace()
         .find_map(|w| w.strip_prefix(key)?.strip_prefix('='))
         .map(|v| v.trim_matches('"'))
-}
-
-/// Build `name`'s frozen_ms and wall_ms, as the hub's usage line has them.
-fn usage(name: &str) -> (i64, i64) {
-    let line = succeed(
-        Node::Hub,
-        &format!(
-            "{} | grep 'build usage' | grep -F '\"{name}\"' | tail -n 1 || true",
-            journal("tribuchet-hub")
-        ),
-    );
-    let n = |key| field(&line, key).and_then(|v| v.parse().ok()).unwrap_or(-1);
-    (n("frozen_ms"), n("wall_ms"))
 }
 
 /// The id and the build dir of the build last started on the worker.
@@ -135,7 +132,7 @@ fn run(row: &Row, problems: &mut Vec<String>) {
     // the arbiter's subject. Their own keys, so learned, expect almost
     // none, whatever another row taught their class. That relies on the
     // no-op's peak (its shell's) not being 0: a run measured as 0 teaches
-    // nothing (Run::of), which the check of each dispatch below catches.
+    // nothing, which the check of each dispatch below catches.
     for name in &names {
         let usage = count(Node::Hub, "tribuchet-hub", "build usage");
         succeed(
@@ -156,14 +153,18 @@ fn run(row: &Row, problems: &mut Vec<String>) {
                 "nix-build /etc/tt/pair.nix --argstr name {name} --argstr work {work} --no-out-link"
             ),
         );
-        // Started, and a second on: the next build's start is later.
         wait_until_succeeds(
             Node::Worker,
             &more_than("tribuchet-worker", "builder started on agent", before),
             120,
         );
         started.push(last_started());
-        succeed(Node::Hub, "sleep 1");
+        // Started; the next build starts in a later second of the worker's
+        // clock, and builds lead by the second they started in.
+        succeed(
+            Node::Worker,
+            "s=$(date +%s); until [ $(date +%s) -gt $s ]; do sleep 0.1; done",
+        );
     }
     // How long the follower is frozen is the leader's to hold, not the
     // wall clock's: the arbiter freezes it some seconds into its run
@@ -174,10 +175,9 @@ fn run(row: &Row, problems: &mut Vec<String>) {
     if row.frozen.0 > 0 {
         succeeds(Node::Worker, &format!("touch '{}/stop'", started[0].1));
     }
-    succeed(Node::Hub, "sleep 7");
     let rcs = names.each_ref().map(|n| ended(n, 300));
     let killed = oom_kills() - kills;
-    let (frozen, wall) = usage(&names[1]);
+    let (frozen, wall) = build_usage(&started[1].0);
     eprintln!(
         "{}: rc {rcs:?}, {killed} OOM kills, follower frozen {frozen} ms of {wall} ms",
         row.name
@@ -204,17 +204,19 @@ fn run(row: &Row, problems: &mut Vec<String>) {
         silent == 0 || frozen > silent * 1000,
         "frozen past its silence",
     );
-    for name in &names {
-        let line = succeed(
+    // Each build of the pair dispatched once, by its key's own runs.
+    for (id, _) in &started {
+        let lines = succeed(
             Node::Hub,
             &format!(
-                "{} | grep 'dispatching build' | grep -F 'drv=\"{name}\"' | tail -n 1 || true",
+                "{} | grep -F 'dispatching build id=\"{id}\"' || true",
                 journal("tribuchet-hub")
             ),
         );
+        let lines: Vec<&str> = lines.lines().collect();
         problem(
-            line.contains("learned=\"key\""),
-            "dispatched not by its key's own runs (the no-op taught none)",
+            lines.len() == 1 && lines[0].contains("learned=\"key\""),
+            "dispatched not once by its key's own runs (the no-op taught none)",
         );
     }
 }

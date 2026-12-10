@@ -1,361 +1,315 @@
-//! The hub's build record: a SQLite database of every build result
-//! with usage and every dispatch, appended to and never changed, which
-//! other processes may query while the hub runs. The placement history
-//! is its fold: built from the `result` rows in rowid order, each with
-//! its build's last `dispatch` row (whether it teaches speed), as the
-//! hub starts, and kept equal to it after, each result recorded into the
-//! history and handed to the record in one step under the placement
-//! lock (Placement::learn). One writer thread commits the rows; a send
-//! to it never waits, so no runtime thread does the record's file I/O.
-//! A batch whose commit fails is kept and committed with the next; a
-//! crash loses only the rows handed over and not yet committed.
+//! The hub's build record: a SQLite file with a row for every build
+//! result that carries usage and for every dispatch, appended to and
+//! never changed. What the hub learned of builds' cores and memory and
+//! of workers' speeds (placement::Used) is its fold, taken as the hub
+//! starts. One writer thread commits the rows; handing it one never
+//! waits. A batch whose commit fails is kept and committed with the
+//! next; a crash loses the rows handed over and not yet committed.
 
+use std::error;
 use std::fs::{self, File, TryLockError};
 use std::io;
+use std::iter;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
-use std::thread::{self, JoinHandle};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params_from_iter};
+use rusqlite::{Connection, OpenFlags, params_from_iter};
+use tokio::sync::oneshot;
 
-use super::naming::named_output;
-#[cfg(test)]
-use super::placement::On;
-use super::placement::{Build, History, QUIET, Teaching};
-use super::state::{HubState, Job};
+use super::placement::{Expected, Used};
+use super::state::Job;
 use crate::errors::{Result, err_msg};
-use crate::proto::{BuildProfile, BuildUsage};
-#[cfg(test)]
-pub(in crate::hub) use fold::each_run;
-pub(in crate::hub) use fold::fold;
+use crate::proto::{BuildProfile, BuildRequest, BuildUsage};
 
-#[path = "record/fold.rs"]
-mod fold;
+mod api;
 #[cfg(test)]
-#[path = "record/replay.rs"]
 mod replay;
 #[cfg(test)]
-#[path = "record/tests.rs"]
 mod tests;
 
-/// How far the record's open (take or read) has got, by SQLite's
-/// progress handler on its connections: the fold's own reading of the
-/// rows advances it too. What the hub's start reads to tell a long open
-/// from a stalled one (sd::extending_start).
-pub(in crate::hub) static PROGRESS: AtomicU64 = AtomicU64::new(0);
+/// The record's result table, the one the fold reads, as `user_version`
+/// 2 named it. `id` gives the rows their order: VACUUM keeps it, and
+/// may renumber a rowid. `name` is '' where `name_of` read none.
+const TABLE: &str = "CREATE TABLE result (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, \
+    system TEXT NOT NULL, name TEXT NOT NULL, exit_code INTEGER NOT NULL, \
+    wall_ms INTEGER NOT NULL, cpu_usec INTEGER NOT NULL, \
+    peak_memory_bytes INTEGER NOT NULL, oom_killed INTEGER NOT NULL)";
+/// What `user_version` 4 adds to a result row of 2: the worker that ran
+/// the build and whether its dispatch was quiet (NULL in older rows).
+const WORKERS: &str =
+    "ALTER TABLE result ADD COLUMN worker TEXT; ALTER TABLE result ADD COLUMN quiet INTEGER;";
+/// And each result's build id, dedupe key, whether it declared
+/// big-parallel, its output path and frozen time (NULL where not
+/// reported), and a `dispatch` row per dispatch, NULL where not known.
+const WIDEN: &str = "ALTER TABLE result ADD COLUMN build TEXT; \
+    ALTER TABLE result ADD COLUMN key TEXT; ALTER TABLE result ADD COLUMN declared INTEGER; \
+    ALTER TABLE result ADD COLUMN out_path TEXT; ALTER TABLE result ADD COLUMN frozen_ms INTEGER;";
+const DISPATCH_TABLE: &str = "CREATE TABLE dispatch (id INTEGER PRIMARY KEY, \
+    at_ms INTEGER NOT NULL, build TEXT NOT NULL, key TEXT, worker TEXT, name TEXT, \
+    resumed INTEGER, capacity INTEGER, assignments INTEGER, free INTEGER, sent INTEGER, \
+    features TEXT, idle_elsewhere INTEGER, learned TEXT, expect_mem INTEGER, \
+    expect_cores REAL, expect_secs REAL, oom_runs INTEGER, load_mem INTEGER, \
+    load_cores REAL, memory INTEGER, cores REAL)";
+/// The columns WORKERS and WIDEN add, as SQLite then names the table.
+const WORKER_COLUMNS: &str = ", worker TEXT, quiet INTEGER";
+const WIDE_COLUMNS: &str =
+    ", build TEXT, key TEXT, declared INTEGER, out_path TEXT, frozen_ms INTEGER";
+const VERSION: i64 = 4;
+/// The table of build profiles, which a record gains as a hub that
+/// writes them takes it, whatever its version (one of user_version 1
+/// keeps its own through carry): a hub that does not ignores it, and
+/// no fold reads it. A row per result row whose usage had one, by the
+/// result's at_ms and
+/// id; the others are JSON arrays of the profile's points, one column
+/// per list of BuildProfile in tribuchet.proto.
+const PROFILE: &str = "CREATE TABLE IF NOT EXISTS profile (at_ms INTEGER NOT NULL, \
+  id TEXT NOT NULL, running_usec TEXT NOT NULL, cpu_usec TEXT NOT NULL, runnable TEXT NOT NULL, \
+  memory TEXT NOT NULL);";
+/// A result row's profile row, sent with that result row in one send
+/// (Record::send), so committed with it.
+const INSERT_PROFILE: &str = "INSERT INTO profile (at_ms, id, running_usec, cpu_usec, \
+    runnable, memory) VALUES (?, ?, ?, ?, ?, ?)";
+/// The table of builds' sources (hub/sources.rs), which a record of
+/// any version gains as it is taken: a row per result row of a build
+/// whose sources the hub's daemon gave, by that row's at_ms and build
+/// id, with their digest. The fold left-joins it where it is there.
+const SOURCE: &str = "CREATE TABLE IF NOT EXISTS source (at_ms INTEGER NOT NULL, \
+    id TEXT NOT NULL, sources TEXT NOT NULL)";
+const INSERT_SOURCE: &str = "INSERT INTO source (at_ms, id, sources) VALUES (?, ?, ?)";
+/// The hub's build id joined to the client's `.drv` (build.json's
+/// drvPath, where Nix writes it): added to a record of any version.
+const DRV_PATH: &str = "CREATE TABLE IF NOT EXISTS drv_path (at_ms INTEGER NOT NULL, \
+    id TEXT NOT NULL, key TEXT, drv_path TEXT NOT NULL);";
+const INSERT_DRV_PATH: &str = "INSERT INTO drv_path (at_ms, id, key, drv_path) VALUES (?, ?, ?, ?)";
 
-/// Count SQLite's work on `conn` in PROGRESS, every 1,000 VM steps.
-fn counted(conn: Connection) -> rusqlite::Result<Connection> {
+/// The one table of a record of `user_version` 1 that an earlier hub
+/// wrote without row ids. Another hub wrote 1 with `result` and
+/// `dispatch` tables of its own (and `taught`: by result rowid, whether
+/// its run teaches speed). Either is carried over to 4 as a hub takes
+/// it (carry).
+const PLAIN_1: &str = "CREATE TABLE result (at_ms INTEGER NOT NULL, system TEXT NOT NULL, \
+    name TEXT NOT NULL, exit_code INTEGER NOT NULL, wall_ms INTEGER NOT NULL, \
+    cpu_usec INTEGER NOT NULL, peak_memory_bytes INTEGER NOT NULL, \
+    oom_killed INTEGER NOT NULL)";
+/// Each of the second's results quiet as that hub's own rule had it
+/// where it has no `taught` row: the dispatch the result answered, its
+/// build's last by at_ms at or before it, was not resumed and the
+/// worker's other builds took at most a quarter of its cores.
+const QUIET_1: &str = "WITH m AS (SELECT rowid AS rrow, id, at_ms FROM result_v1), \
+    h AS (SELECT rrow, max(drow) OVER (PARTITION BY id ORDER BY at_ms, kind \
+    ROWS UNBOUNDED PRECEDING) AS drow FROM (SELECT id, at_ms, 0 AS kind, rowid AS drow, \
+    NULL AS rrow FROM dispatch_v1 WHERE id IN (SELECT id FROM m) \
+    UNION ALL SELECT id, at_ms, 1, NULL, rrow FROM m)), \
+    q AS (SELECT h.rrow, coalesce(d.resumed = 0 AND \
+    d.load_cores - d.expect_cores <= 0.25 * d.cores, 0) AS quiet \
+    FROM h LEFT JOIN dispatch_v1 d ON d.rowid = h.drow WHERE h.rrow IS NOT NULL)";
+
+/// Why the record could not be read or taken.
+type Failed = Box<dyn error::Error + Send + Sync>;
+
+/// `conn`, counting SQLite's work on it in `progress`, every 1,000 steps.
+fn counted(conn: Connection, progress: &Arc<AtomicU64>) -> rusqlite::Result<Connection> {
+    let progress = progress.clone();
     conn.progress_handler(
         1000,
-        Some(|| {
-            PROGRESS.fetch_add(1, Ordering::Relaxed);
+        Some(move || {
+            progress.fetch_add(1, Ordering::Relaxed);
             false
         }),
     )?;
     Ok(conn)
 }
 
-/// The schema `user_version` 1 names. A column takes NULL where its value
-/// is not known: a field a journal line predates, or a result's system
-/// where its build was queued before the imported journal begins.
-pub(in crate::hub) const SCHEMA: &str = "
-CREATE TABLE result (at_ms INTEGER NOT NULL, id TEXT NOT NULL, key TEXT, system TEXT,
-  drv TEXT, declared INTEGER NOT NULL, out_path TEXT, worker TEXT, exit_code INTEGER NOT NULL,
-  wall_ms INTEGER NOT NULL, cpu_usec INTEGER NOT NULL, peak_memory_bytes INTEGER NOT NULL,
-  oom_killed INTEGER NOT NULL, frozen_ms INTEGER NOT NULL);
-CREATE TABLE dispatch (at_ms INTEGER NOT NULL, id TEXT NOT NULL, key TEXT, worker TEXT, drv TEXT,
-  resumed INTEGER, capacity INTEGER, assignments INTEGER, free INTEGER, sent INTEGER,
-  features TEXT, idle_elsewhere INTEGER, learned TEXT, expect_mem INTEGER, expect_cores REAL,
-  expect_secs REAL, oom_runs INTEGER, load_mem INTEGER, load_cores REAL, memory INTEGER,
-  cores REAL);
-PRAGMA user_version = 1;
-";
-
-/// The table of build profiles, which a record of user_version 1 gains
-/// as a hub that writes them opens it: a hub that does not ignores it.
-/// A row per result row whose usage had one, by the result's at_ms and
-/// id; the others are JSON arrays of the profile's points, one column
-/// per list of BuildProfile in tribuchet.proto.
-const PROFILE: &str = "CREATE TABLE IF NOT EXISTS profile (at_ms INTEGER NOT NULL, \
-  id TEXT NOT NULL, running_usec TEXT NOT NULL, cpu_usec TEXT NOT NULL, runnable TEXT NOT NULL, \
-  memory TEXT NOT NULL);";
-
-/// The hub's build id joined to the client's `.drv` (build.json's
-/// drvPath, where Nix writes it): added to a record of either age.
-const DRV_PATH: &str = "CREATE TABLE IF NOT EXISTS drv_path (at_ms INTEGER NOT NULL, \
-    id TEXT NOT NULL, key TEXT, drv_path TEXT NOT NULL);";
-/// The table of builds' sources (hub/sources.rs), which a record of
-/// user_version 1 gains as profile does: a row per result row of a
-/// build whose sources the hub's daemon gave, by the result's at_ms and
-/// id, with their digest.
-const SOURCE: &str = "CREATE TABLE IF NOT EXISTS source (at_ms INTEGER NOT NULL, \
-  id TEXT NOT NULL, sources TEXT NOT NULL);";
-
-/// Whether each `result` row's run teaches speed (speed::Teaching), by
-/// rowid, committed with it; a hub that predates the table ignores it,
-/// and a result it wrote gains its row at the next take (migration).
-/// VACUUM renumbers rowids, `result` having no INTEGER PRIMARY KEY (one
-/// would change the column count every hub inserts by), only past a
-/// deleted row (bundled SQLite's behaviour, pinned by a test): the
-/// triggers refuse deletes and updates.
-pub(in crate::hub) const TAUGHT: &str = "
-CREATE TABLE IF NOT EXISTS taught (result INTEGER PRIMARY KEY, quiet INTEGER NOT NULL);
-CREATE TRIGGER IF NOT EXISTS result_kept BEFORE DELETE ON result
-  BEGIN SELECT RAISE(ABORT, 'the build record is appended to, never changed'); END;
-CREATE TRIGGER IF NOT EXISTS result_unchanged BEFORE UPDATE ON result
-  BEGIN SELECT RAISE(ABORT, 'the build record is appended to, never changed'); END;
-";
-
-/// A row for table `table`: its values, in the schema's column order.
-pub(in crate::hub) struct Row {
-    pub(in crate::hub) table: &'static str,
-    pub(in crate::hub) values: Vec<Value>,
+/// Carry the record at `path` over from `user_version` 1 to 4, where it
+/// is of 1 (PLAIN_1): in one transaction its tables are renamed aside
+/// with `_v1`, kept, and their rows copied into 4's in rowid order, the
+/// order its hub folded them in; a result with no system or name is not
+/// copied. The result rows copied, or None where the file is not of 1:
+/// it is read read-only until then, so such a file is not written, nor
+/// its WAL checkpointed.
+fn carry(path: &Path, progress: &Arc<AtomicU64>) -> rusqlite::Result<Option<i64>> {
+    let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let conn = counted(Connection::open_with_flags(path, read_only)?, progress)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version != 1 {
+        return Ok(None);
+    }
+    let count = |sql: &str, name: &str| -> rusqlite::Result<i64> {
+        conn.query_row(sql, [name], |r| r.get(0))
+    };
+    let table = "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1";
+    let entries: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+    let plain = count("SELECT count(*) FROM sqlite_master WHERE sql = ?1", PLAIN_1)?;
+    let columns = "at_ms, system, name, exit_code, wall_ms, cpu_usec, peak_memory_bytes, \
+                   oom_killed";
+    let (aside, copy) = if count(table, "result")? == 1 && count(table, "dispatch")? == 1 {
+        let (taught, quiet) = if count(table, "taught")? == 1 {
+            (
+                "LEFT JOIN taught t ON t.result = r.rowid",
+                "coalesce(t.quiet, q.quiet)",
+            )
+        } else {
+            ("", "q.quiet")
+        };
+        let more = "build, key, declared, out_path, frozen_ms, worker, quiet";
+        let dispatch = "resumed, capacity, assignments, free, sent, features, idle_elsewhere, \
+                        learned, expect_mem, expect_cores, expect_secs, oom_runs, load_mem, \
+                        load_cores, memory, cores";
+        let copy = format!(
+            "{QUIET_1} INSERT INTO result ({columns}, {more}) SELECT r.at_ms, r.system, r.drv, \
+             r.exit_code, r.wall_ms, r.cpu_usec, r.peak_memory_bytes, r.oom_killed, r.id, \
+             r.key, r.declared, r.out_path, r.frozen_ms, r.worker, {quiet} FROM result_v1 r \
+             JOIN q ON q.rrow = r.rowid {taught} \
+             WHERE r.system IS NOT NULL AND r.drv IS NOT NULL ORDER BY r.rowid; \
+             INSERT INTO dispatch (at_ms, build, key, worker, name, {dispatch}) \
+             SELECT at_ms, id, key, worker, drv, {dispatch} FROM dispatch_v1 ORDER BY rowid;"
+        );
+        ("ALTER TABLE dispatch RENAME TO dispatch_v1;", copy)
+    } else if (entries, plain) == (1, 1) {
+        let copy = format!(
+            "INSERT INTO result ({columns}) SELECT {columns} FROM result_v1 ORDER BY rowid;"
+        );
+        ("", copy)
+    } else {
+        return Ok(None);
+    };
+    drop(conn);
+    let conn = counted(Connection::open(path)?, progress)?;
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(&format!(
+        "ALTER TABLE result RENAME TO result_v1; {aside} {TABLE}; {WORKERS} {WIDEN} \
+         {DISPATCH_TABLE}; {copy} PRAGMA user_version = {VERSION};"
+    ))?;
+    let rows = tx.query_row("SELECT count(*) FROM result", [], |r| r.get(0))?;
+    tx.commit()?;
+    Ok(Some(rows))
 }
 
-/// Now on the hub's wall clock, in unix milliseconds: a row's `at_ms`.
-pub(in crate::hub) fn now_ms() -> i64 {
-    let since = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+/// The result table as SQLite names it with `more` columns added.
+fn result_table(more: &[&str]) -> String {
+    let table = TABLE.strip_suffix(')').unwrap_or(TABLE);
+    format!("{table}{})", more.concat())
 }
 
-/// A value as SQLite stores it: NULL for None.
-pub(in crate::hub) fn val<T: Into<Value>>(v: Option<T>) -> Value {
-    v.map_or(Value::Null, Into::into)
+/// A row: the insert, naming its columns, and its values.
+struct Row {
+    sql: &'static str,
+    values: Vec<Value>,
+}
+
+const INSERT_RESULT: &str = "INSERT INTO result (at_ms, system, name, exit_code, wall_ms, \
+    cpu_usec, peak_memory_bytes, oom_killed, build, key, declared, out_path, worker, quiet, \
+    frozen_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+const INSERT_DISPATCH: &str = "INSERT INTO dispatch (at_ms, build, key, worker, name, resumed, \
+    capacity, assignments, free, sent, features, idle_elsewhere, learned, expect_mem, expect_cores, \
+    expect_secs, oom_runs, load_mem, load_cores, memory, cores) \
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+/// Which build a row is of: its id, dedupe key and features, and its
+/// sources' digest where the hub's daemon gave one.
+#[derive(Default)]
+pub(in crate::hub) struct Of<'a> {
+    pub(in crate::hub) build: &'a str,
+    pub(in crate::hub) key: &'a str,
+    pub(in crate::hub) features: &'a [String],
+    pub(in crate::hub) sources: Option<&'a str>,
+}
+
+impl<'a> Of<'a> {
+    pub(in crate::hub) fn new(job: &'a Job) -> Self {
+        Self {
+            build: &job.id,
+            key: &job.key,
+            features: &job.features,
+            sources: job.sources.as_deref(),
+        }
+    }
+}
+
+/// A dispatch as its row and its log line tell it: whether the worker
+/// resumed it, the session's admission (its last declaration and what
+/// was sent since), what the build is taken to use, the other sessions
+/// that serve it with an idle slot, the worker's load with it
+/// (milli-cores, bytes), its memory and its cores.
+pub(in crate::hub) struct Dispatched {
+    pub(in crate::hub) resumed: bool,
+    pub(in crate::hub) capacity: u32,
+    pub(in crate::hub) assignments: Option<u64>,
+    pub(in crate::hub) free: u32,
+    pub(in crate::hub) sent: u64,
+    pub(in crate::hub) expected: Expected,
+    pub(in crate::hub) idle_elsewhere: u64,
+    pub(in crate::hub) load: (u64, u64),
+    pub(in crate::hub) memory: Option<u64>,
+    pub(in crate::hub) cores: Option<u32>,
+}
+
+/// Milli-cores as cores.
+#[allow(clippy::cast_precision_loss)]
+pub(in crate::hub) fn cores(milli: u64) -> f64 {
+    milli as f64 / 1000.0
+}
+
+/// The unix time now, in milliseconds.
+fn now_ms() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    i64::try_from(since.unwrap_or_default().as_millis()).unwrap_or(i64::MAX)
+}
+
+/// The output path `name_of` reads the name from.
+fn out_path(req: &BuildRequest) -> Option<String> {
+    let out = req.outputs.get_key_value("out");
+    out.or_else(|| req.outputs.iter().next())
+        .map(|(_, p)| p.clone())
+}
+
+/// The values of the `profile` row (INSERT_PROFILE) of the result row
+/// at `at_ms` of build `id`.
+fn profile_values(at_ms: i64, id: &str, p: &BuildProfile) -> Vec<Value> {
+    fn json<T: ToString>(xs: &[T]) -> Value {
+        let xs: Vec<_> = xs.iter().map(T::to_string).collect();
+        format!("[{}]", xs.join(",")).into()
+    }
+    vec![
+        Value::Integer(at_ms),
+        id.to_owned().into(),
+        json(&p.running_usec),
+        json(&p.cpu_usec),
+        json(&p.runnable_milli),
+        json(&p.memory_bytes),
+    ]
+}
+
+/// Where rows go, those of one send together, and what tells that the
+/// writer ended.
+type Writer = (mpsc::Sender<Vec<Row>>, oneshot::Receiver<()>);
+
+/// The record as the hub holds it. One never opened, or not this
+/// hub's to write, records nothing.
+#[derive(Default)]
+pub(in crate::hub) struct Record {
+    writer: Mutex<Option<Writer>>,
+    pub(in crate::hub) tally: Arc<Tally>,
+    /// How far the fold has read: SQLite's steps, by the thousand. What
+    /// the hub's start reads to tell a long fold from a stalled one
+    /// (sd::extending_start).
+    pub(in crate::hub) progress: Arc<AtomicU64>,
 }
 
 /// An unsigned count as SQLite's signed integer, saturating.
-pub(in crate::hub) fn int(x: u64) -> Value {
+fn int(x: u64) -> Value {
     Value::Integer(i64::try_from(x).unwrap_or(i64::MAX))
 }
 
-/// The `profile` row of the result row at `at_ms` of build `id`.
-pub(in crate::hub) fn profile_row(at_ms: i64, id: &str, p: &BuildProfile) -> Row {
-    let json = |xs: Vec<String>| Value::from(format!("[{}]", xs.join(",")));
-    let list = |xs: &[u64]| json(xs.iter().map(u64::to_string).collect());
-    let values = vec![
-        Value::Integer(at_ms),
-        id.to_owned().into(),
-        list(&p.running_usec),
-        list(&p.cpu_usec),
-        json(p.runnable_milli.iter().map(u32::to_string).collect()),
-        list(&p.memory_bytes),
-    ];
-    Row {
-        table: "profile",
-        values,
-    }
-}
-
-/// The `source` row of the result row at `at_ms` of build `id`, whose
-/// sources' digest is `sources`.
-pub(in crate::hub) fn source_row(at_ms: i64, id: &str, sources: &str) -> Row {
-    let values = vec![
-        Value::Integer(at_ms),
-        id.to_owned().into(),
-        sources.to_owned().into(),
-    ];
-    Row {
-        table: "source",
-        values,
-    }
-}
-
-/// What a `result` row holds beyond what history learns from, and
-/// whether its run teaches speed (a `taught` row).
-pub(in crate::hub) struct Rest {
-    pub(in crate::hub) placed: Teaching,
-    pub(in crate::hub) at_ms: i64,
-    pub(in crate::hub) id: String,
-    pub(in crate::hub) key: Option<String>,
-    pub(in crate::hub) out_path: Option<String>,
-    pub(in crate::hub) worker: Option<String>,
-}
-
-impl Rest {
-    /// What `job`'s result row holds beside its usage, received now from
-    /// `worker`: the build's id, dedupe key and named output path.
-    pub(in crate::hub) fn of(job: &Job, worker: &str) -> Self {
-        Self {
-            placed: job.placed,
-            at_ms: now_ms(),
-            id: job.id.clone(),
-            key: Some(job.key.clone()),
-            out_path: named_output(&job.req).map(|(_, p)| p.clone()),
-            worker: Some(worker.to_owned()),
-        }
-    }
-}
-
-/// The `result` row of a build's result: what History::record learns
-/// from, and the rest of its usage line.
-pub(in crate::hub) fn result_row(b: &Build, exit_code: i32, u: &BuildUsage, rest: Rest) -> Row {
-    let values = vec![
-        Value::Integer(rest.at_ms),
-        rest.id.into(),
-        val(rest.key),
-        b.system.to_owned().into(),
-        val(b.name.map(str::to_owned)),
-        b.declared.into(),
-        val(rest.out_path),
-        val(rest.worker),
-        exit_code.into(),
-        int(u.wall_ms),
-        int(u.cpu_usec),
-        int(u.peak_memory_bytes),
-        u.oom_killed.into(),
-        int(u.frozen_ms),
-    ];
-    Row {
-        table: "result",
-        values,
-    }
-}
-
-/// The `taught` row of the `result` row inserted just before it, in the
-/// same unit (Recorder::send_all): whether its run teaches speed.
-pub(in crate::hub) fn taught_row(quiet: bool) -> Row {
-    Row {
-        table: "taught",
-        values: vec![quiet.into()],
-    }
-}
-
-fn insert(conn: &Connection, row: &Row) -> rusqlite::Result<usize> {
-    if row.table == "taught" {
-        let sql = "INSERT INTO taught VALUES (last_insert_rowid(), ?)";
-        return conn
-            .prepare_cached(sql)?
-            .execute(params_from_iter(&row.values));
-    }
-    let marks = vec!["?"; row.values.len()].join(",");
-    let sql = format!("INSERT INTO {} VALUES ({marks})", row.table);
-    conn.prepare_cached(&sql)?
-        .execute(params_from_iter(&row.values))
-}
-
-/// What the writer has not done: rows handed to it and not yet
-/// committed, and commits that failed (the hub's metrics show both).
-#[derive(Default)]
-pub(in crate::hub) struct Tally {
-    pub(in crate::hub) uncommitted: AtomicU64,
-    pub(in crate::hub) failed: AtomicU64,
-}
-
-/// Where rows go: the writer's channel, and its tally. A row the writer
-/// never takes, it being gone, stays uncommitted.
-#[derive(Clone)]
-pub(in crate::hub) struct Recorder {
-    rows: mpsc::Sender<Vec<Row>>,
-    pub(in crate::hub) tally: Arc<Tally>,
-}
-
-impl Recorder {
-    /// A recorder whose rows go to `rows`.
-    pub(in crate::hub) fn new(rows: mpsc::Sender<Vec<Row>>) -> Self {
-        Self {
-            rows,
-            tally: Arc::default(),
-        }
-    }
-
-    /// Hand `row` to the writer. Never waits: the channel is unbounded.
-    pub(in crate::hub) fn send(&self, row: Row) {
-        self.send_all(vec![row]);
-    }
-
-    /// Hand `rows` to the writer as one: they are committed in the same
-    /// transaction. Never waits.
-    pub(in crate::hub) fn send_all(&self, rows: Vec<Row>) {
-        let n = u64::try_from(rows.len()).unwrap_or(u64::MAX);
-        self.tally.uncommitted.fetch_add(n, Ordering::Relaxed);
-        if self.rows.send(rows).is_err() {
-            tracing::error!("build record's writer is gone: rows not recorded");
-        }
-    }
-}
-
-/// The record opened: the history folded from it and, where this hub
-/// writes it, where rows go and the writer's thread.
-pub(in crate::hub) struct Opened {
-    pub(in crate::hub) history: History,
-    pub(in crate::hub) record: Option<Recorder>,
-    pub(in crate::hub) writer: Option<JoinHandle<()>>,
-}
-
-/// Open the record at `path`, creating it (and its directory) if missing,
-/// and fold its history. Blocking: run off the runtime. Where another
-/// process writes it (it holds `path`.lock), the hub folds what it reads
-/// and records nothing; a file that is not a record (not SQLite, another
-/// user_version, a database without the record's tables) leaves an empty
-/// history and nothing recorded, and is not written to.
-pub(in crate::hub) fn open(path: &Path) -> Opened {
-    let shown = path.display();
-    let taken = take(path).and_then(|taken| match taken {
-        Some((conn, lock, folded)) => Ok((folded, Some((conn, lock)))),
-        None => Ok((read(path)?, None)),
-    });
-    let ((history, rows), writing) = match taken {
-        Ok(taken) => taken,
-        Err(e) => {
-            tracing::error!(path = %shown, "build record not readable, so nothing recorded: {e}");
-            (Default::default(), None)
-        }
-    };
-    let (keys, entries) = history.len();
-    let Some((conn, lock)) = writing else {
-        tracing::error!(path = %shown, rows, keys, "build record not written by this hub: folded, nothing recorded");
-        return Opened {
-            history,
-            record: None,
-            writer: None,
-        };
-    };
-    let speeds: Vec<String> = (history.speeds().into_iter())
-        .map(|(w, f, n)| format!("{w}={f:.3}/{n:.0}"))
-        .collect();
-    let speeds = speeds.join(",");
-    tracing::info!(path = %shown, rows, keys, entries, speeds, "build record folded");
-    let (tx, rx) = mpsc::channel();
-    let record = Recorder::new(tx);
-    let (tally, at) = (record.tally.clone(), shown.to_string());
-    let writer = thread::Builder::new()
-        .name("build-record".into())
-        .spawn(move || {
-            let _lock = lock;
-            write(&conn, &rx, &tally, &at);
-        })
-        .expect("spawning the build record's writer");
-    Opened {
-        history,
-        record: Some(record),
-        writer: Some(writer),
-    }
-}
-
-impl Opened {
-    /// Make the fold `state`'s history and the record where its rows go,
-    /// before the hub serves. The writer, for close.
-    pub(in crate::hub) fn install(self, state: &HubState) -> Option<JoinHandle<()>> {
-        let mut placement = state.placement.lock().unwrap();
-        placement.history = self.history;
-        placement.record = self.record;
-        self.writer
-    }
-}
-
 /// The lock on writing the record at `path`, `path` and ".lock": None
-/// while another holds it, a hub or the journal import. The file is
-/// opened only to read where it exists: a lock left by a run as another
-/// user locks too.
+/// while another process holds it.
 fn lock(path: &Path) -> io::Result<Option<File>> {
     let mut name = path.as_os_str().to_owned();
     name.push(".lock");
+    // Opened to read where it exists: one another user left locks too.
     let file = (File::open(&name))
         .or_else(|_| File::create_new(&name))
         .or_else(|_| File::open(&name))?;
@@ -366,168 +320,262 @@ fn lock(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
-/// Whether `conn` holds the record's schema (true) or nothing (false);
-/// an error for anything else. Reads only: a file refused is unchanged.
-fn known(conn: &Connection) -> Result<bool> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    let (entries, tables): (i64, i64) = conn.query_row(
-        "SELECT count(*), count(*) FILTER (WHERE type = 'table' AND name IN ('result', 'dispatch')) \
-         FROM sqlite_schema",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    match (version, entries, tables) {
-        (1, _, 2) => Ok(true),
-        (0, 0, _) => Ok(false),
-        _ => Err(err_msg(format!(
-            "user_version {version} with {entries} schema entries is not a build record this hub knows"
-        ))),
-    }
+/// Close the record and give up its lock. By hand: a process forked
+/// meanwhile holds a copy of the lock's descriptor until it execs,
+/// and the lock goes only when every copy is closed or one unlocks.
+fn release(conn: Connection, lock: File) {
+    drop(conn);
+    let _ = lock.unlock();
+    drop(lock);
 }
 
-/// The record at `path`, its writer's lock held, and its fold; None
-/// where another holds the lock. A missing or empty file gets the schema.
-/// The file is checked read only, and switched to WAL (readers do not
-/// wait for the writer, nor it for them) with every commit synced only
-/// once it folds: one not a record is not written, nor checkpointed.
-fn take(path: &Path) -> Result<Option<(Connection, File, (History, u64))>> {
+/// What the rows of the record at `path` teach, in written order: each
+/// result, as `Used::result` took it from its request, exit code and
+/// usage, and a run that succeeded on a named worker as `Used::ran`
+/// took it; None where the file holds nothing. A record of 2, or of
+/// either earlier hub's 3 (WORKERS; WIDEN and `dispatch`), is read as
+/// it is and told what it lacks. Reads only. `progress` counts its
+/// reading, every 1,000 of SQLite's steps.
+fn fold(path: &Path, progress: &Arc<AtomicU64>) -> Result<Option<Folded>, Failed> {
+    let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let conn = counted(Connection::open_with_flags(path, read_only)?, progress)?;
+    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let entries: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+    let named = |name: &str, sql: &str| -> rusqlite::Result<bool> {
+        let n: i64 = conn.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name = ?1 AND sql = ?2",
+            [name, sql],
+            |r| r.get(0),
+        )?;
+        Ok(n == 1)
+    };
+    let result = |more: &[&str]| named("result", &result_table(more));
+    let dispatch = named("dispatch", DISPATCH_TABLE)?;
+    let (two, workers_3) = (result(&[])?, result(&[WORKER_COLUMNS])?);
+    let widened_3 = dispatch && result(&[WIDE_COLUMNS])?;
+    let late = result(&[WIDE_COLUMNS, WORKER_COLUMNS])?;
+    let both = result(&[WORKER_COLUMNS, WIDE_COLUMNS])? || late;
+    // What it lacks of version 4, whether its rows name their worker,
+    // and whether they say if they declared big-parallel or were frozen.
+    let (lacks, workers, wide) = match version {
+        2 if two => (format!("{WORKERS} {WIDEN} {DISPATCH_TABLE};"), false, false),
+        3 if workers_3 => (format!("{WIDEN} {DISPATCH_TABLE};"), true, false),
+        3 if widened_3 => (WORKERS.to_owned(), false, true),
+        VERSION if dispatch && both => (String::new(), true, true),
+        0 if entries == 0 => return Ok(None),
+        _ => {
+            return Err(Box::new(err_msg(format!(
+                "user_version {version} with {entries} schema entries is not a build record"
+            ))));
+        }
+    };
+    let ran = if workers {
+        "worker, quiet"
+    } else {
+        "NULL, NULL"
+    };
+    // Rows without WIDEN's columns do not say if they declared
+    // big-parallel or were frozen, nor rows written before frozen time
+    // was: not.
+    let wider = if wide {
+        "declared, coalesce(frozen_ms, 0)"
+    } else {
+        "NULL, 0"
+    };
+    let used = Used::default();
+    let read = each_run(&conn, (wider, ran), |_, run| {
+        let sources = run.sources.as_deref();
+        match &run.on {
+            Some((on, quiet)) => used.ran_of(&run.req, Some(&run.usage), (on, *quiet), sources),
+            None => used.result_of(&run.req, run.exit_code, &run.usage, sources),
+        }
+    })?;
+    Ok(Some(Folded { used, lacks, read }))
+}
+
+/// A result row's run, as the record holds it: its request, exit code
+/// and what it used, and, for a run that succeeded where the row names
+/// them, the worker it ran on with whether its dispatch was quiet.
+struct Run {
+    req: BuildRequest,
+    exit_code: i32,
+    usage: BuildUsage,
+    on: Option<(String, bool)>,
+    /// Its build's sources' digest, where the record has a `source` row.
+    sources: Option<String>,
+}
+
+/// Each result row's run in the record `conn`, with the unix time in
+/// milliseconds the hub took it, in the order the rows were written;
+/// the rows read. `wider` names the declared and frozen columns, `ran`
+/// the worker's and quiet's, or NULLs.
+fn each_run(
+    conn: &Connection,
+    (wider, ran): (&str, &str),
+    mut f: impl FnMut(i64, Run),
+) -> rusqlite::Result<u64> {
+    let mut read = 0;
+    let with_source: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'source'",
+        [],
+        |r| r.get(0),
+    )?;
+    // A result row's sources, where the record has a `source` row of it.
+    let sources = if with_source > 0 {
+        "(SELECT s.sources FROM source s WHERE s.at_ms = result.at_ms AND s.id = result.build)"
+    } else {
+        "NULL"
+    };
+    let mut rows = conn.prepare(&format!(
+        "SELECT at_ms, system, name, exit_code, wall_ms, cpu_usec, peak_memory_bytes, \
+         oom_killed, {wider}, {ran}, {sources} FROM result ORDER BY id"
+    ))?;
+    let mut rows = rows.query([])?;
+    while let Some(r) = rows.next()? {
+        read += 1;
+        let count = |i: usize| -> rusqlite::Result<u64> {
+            let x: i64 = r.get(i)?;
+            u64::try_from(x).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(i, x))
+        };
+        let declares = r.get::<_, Option<bool>>(8)?.unwrap_or_default();
+        let features = declares.then(|| "big-parallel".to_owned());
+        let req = BuildRequest {
+            system: r.get(1)?,
+            outputs: [("out".to_owned(), format!("-{}", r.get::<_, String>(2)?))].into(),
+            required_features: features.into_iter().collect(),
+            ..Default::default()
+        };
+        let usage = BuildUsage {
+            wall_ms: count(4)?,
+            cpu_usec: count(5)?,
+            peak_memory_bytes: count(6)?,
+            oom_killed: r.get(7)?,
+            frozen_ms: count(9)?,
+            profile: None,
+        };
+        let exit_code: i32 = r.get(3)?;
+        let on = match r.get::<_, Option<String>>(10)? {
+            Some(on) if exit_code == 0 => Some((on, r.get(11)?)),
+            _ => None,
+        };
+        let run = Run {
+            req,
+            exit_code,
+            usage,
+            on,
+            sources: r.get(12)?,
+        };
+        f(r.get(0)?, run);
+    }
+    Ok(read)
+}
+
+/// A record's fold, the rows it read, and what the record lacks of
+/// `user_version` 4 (empty where it is of 4).
+#[derive(Default)]
+struct Folded {
+    used: Used,
+    lacks: String,
+    read: u64,
+}
+
+/// The record at `path` with its writer's lock held, and its fold;
+/// None where another process holds the lock. A missing or empty file
+/// gets the tables, and an older record what it lacks, its rows kept.
+/// Only once it folds is the file asked for WAL (a reader does not wait
+/// for the writer), with every commit synced.
+fn take(
+    path: &Path,
+    progress: &Arc<AtomicU64>,
+) -> Result<Option<(Connection, File, Folded)>, Failed> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let Some(lock) = lock(path)? else {
         return Ok(None);
     };
-    let fresh = match fs::metadata(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => true,
-        _ => !known(&reader(path)?)?,
-    };
-    let mut conn = counted(Connection::open(path)?)?;
-    // The `taught` table, where the record has the columns the migration
-    // reads (it compiles); the migration after, which may fail, as space
-    // for its sort runs out, with the record still written (migration).
-    let migration = migration();
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-    tx.execute_batch(if fresh { SCHEMA } else { "" })?;
-    tx.execute_batch(TAUGHT)?;
-    tx.prepare(&migration)?;
-    tx.commit()?;
-    match conn.execute(&migration, []) {
-        Ok(0) => {}
-        Ok(rows) => {
-            tracing::info!(path = %path.display(), rows, "build record: results given taught rows");
+    let folded = if path.exists() {
+        if let Some(rows) = carry(path, progress)? {
+            tracing::info!(path = %path.display(), rows, "build record carried over from user_version 1");
         }
-        Err(e) => tracing::error!(
-            path = %path.display(),
-            "build record: results not given taught rows, so folded untaught until a hub takes it again: {e}"
-        ),
+        fold(path, progress)?
+    } else {
+        None
+    };
+    let conn = Connection::open(path)?;
+    let tables = match &folded {
+        None => format!("{TABLE}; {WORKERS} {WIDEN} {DISPATCH_TABLE};"),
+        Some(f) => f.lacks.clone(),
+    };
+    if !tables.is_empty() {
+        let schema = format!("BEGIN; {tables} PRAGMA user_version = {VERSION}; COMMIT;");
+        conn.execute_batch(&schema)?;
     }
-    let folded = fold(&conn)?;
     conn.execute_batch(PROFILE)?;
-    // Only into a record ours (fold read it as one).
-    conn.execute_batch(DRV_PATH)?;
     conn.execute_batch(SOURCE)?;
-    let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        return Err(err_msg(format!("journal_mode {mode}, not WAL")));
-    }
+    conn.execute_batch(DRV_PATH)?;
+    wal(&conn)?;
     conn.pragma_update(None, "synchronous", "FULL")?;
-    Ok(Some((conn, lock, folded)))
+    Ok(Some((conn, lock, folded.unwrap_or_default())))
 }
 
-/// The statement giving each `result` row with no `taught` row one, as the hub would
-/// have: quiet if the dispatch it answered, its id's last by at_ms at or
-/// before it, was quiet and not resumed (speed::quiet).
-/// One statement: all or none. A hub that predates the table wrote
-/// these, or a hub before it; each take gives only the rows missing.
-fn migration() -> String {
-    let rule = format!("d.resumed = 0 AND d.load_cores - d.expect_cores <= {QUIET:?} * d.cores");
-    format!(
-        "WITH m AS (SELECT rowid AS rrow, id, at_ms FROM result r \
-             WHERE NOT EXISTS (SELECT 1 FROM taught t WHERE t.result = r.rowid)) \
-             INSERT INTO taught SELECT h.rrow, coalesce({rule}, 0) FROM (SELECT rrow, max(drow) \
-             OVER (PARTITION BY id ORDER BY at_ms, kind ROWS UNBOUNDED PRECEDING) AS drow FROM \
-             (SELECT id, at_ms, 0 AS kind, rowid AS drow, NULL AS rrow FROM dispatch \
-             WHERE id IN (SELECT id FROM m) UNION ALL SELECT id, at_ms, 1, NULL, rrow FROM m)) h \
-         LEFT JOIN dispatch d ON d.rowid = h.drow WHERE h.rrow IS NOT NULL ORDER BY h.rrow"
-    )
-}
-
-/// A read-only connection to `path`.
-fn reader(path: &Path) -> rusqlite::Result<Connection> {
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).and_then(counted)
-}
-
-/// The fold of the record at `path` as another process writes it.
-fn read(path: &Path) -> Result<(History, u64)> {
-    let conn = reader(path)?;
-    if !known(&conn)? {
-        return Err(err_msg("an empty database"));
+/// Switch `conn`'s file to WAL, or refuse it: SQLite answers the mode
+/// it keeps (an in-memory file keeps its own), and a record in another
+/// mode makes readers wait.
+fn wal(conn: &Connection) -> io::Result<()> {
+    let mode: String = conn
+        .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
+        .map_err(io::Error::other)?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(io::Error::other(format!("journal_mode {mode}, not WAL")));
     }
-    Ok(fold(&conn)?)
+    Ok(())
 }
 
 /// Commit the rows `rx` brings, all those waiting in one transaction,
-/// until every sender is gone (the hub stopping): then the last are in.
-/// A batch whose commit fails is kept, and tried again with the next
-/// rows, as the history learned it; what is still not committed as the
-/// hub stops is lost, and said so.
-fn write(conn: &Connection, rx: &mpsc::Receiver<Vec<Row>>, tally: &Tally, at: &str) {
+/// until every sender is gone: by then the last are in. A batch whose
+/// commit fails is kept, in order, and committed with the next rows, so
+/// the record stays the fold of what the hub learned; what is still
+/// not committed as the hub stops is lost, and said so.
+fn write(conn: &Connection, rx: &mpsc::Receiver<Vec<Row>>, tally: &Tally) {
     let mut pending = Vec::new();
-    loop {
-        let stopping = match rx.recv() {
-            Ok(rows) => {
-                pending.extend(rows);
-                false
-            }
-            Err(_) => true,
-        };
-        pending.extend(rx.try_iter().flatten());
-        if pending.is_empty() {
-            return;
+    while let Ok(first) = rx.recv() {
+        pending.extend(iter::once(first).chain(rx.try_iter()).flatten());
+        commit(conn, &mut pending, tally, "kept for the next commit");
+    }
+    if !pending.is_empty() {
+        commit(conn, &mut pending, tally, "lost as the hub stops");
+    }
+}
+
+/// Commit `pending` in one transaction, emptying it; or count the
+/// failure and say what becomes of its rows.
+fn commit(conn: &Connection, pending: &mut Vec<Row>, tally: &Tally, then: &str) {
+    let done = conn.unchecked_transaction().and_then(|tx| {
+        for row in pending.iter() {
+            tx.prepare_cached(row.sql)?
+                .execute(params_from_iter(&row.values))?;
         }
-        let done = conn.unchecked_transaction().and_then(|tx| {
-            for row in &pending {
-                insert(&tx, row)?;
-            }
-            tx.commit()
-        });
-        match done {
-            Ok(()) => {
-                let n = u64::try_from(pending.len()).unwrap_or(u64::MAX);
-                tally.uncommitted.fetch_sub(n, Ordering::Relaxed);
-                pending.clear();
-            }
-            Err(e) => {
-                tally.failed.fetch_add(1, Ordering::Relaxed);
-                let (rows, then) = (
-                    pending.len(),
-                    if stopping {
-                        "lost as the hub stops"
-                    } else {
-                        "kept for the next commit"
-                    },
-                );
-                tracing::error!(
-                    path = at,
-                    rows,
-                    "build record: rows not committed, {then}: {e}"
-                );
-            }
+        tx.commit()
+    });
+    match done {
+        Ok(()) => {
+            let rows = u64::try_from(pending.len()).unwrap_or(u64::MAX);
+            tally.uncommitted.fetch_sub(rows, Ordering::Relaxed);
+            pending.clear();
         }
-        if stopping {
-            return;
+        Err(e) => {
+            tally.failed.fetch_add(1, Ordering::Relaxed);
+            let rows = pending.len();
+            tracing::error!(rows, "build record: rows not committed, {then}: {e}");
         }
     }
 }
 
-/// Stop recording: take the recorder from `state`'s placement, so the
-/// writer commits what is queued and ends once the dispatches holding a
-/// clone of it are done, and wait for it. Blocking: run off the runtime.
-pub(in crate::hub) fn close(state: &HubState, writer: Option<JoinHandle<()>>) {
-    drop(state.placement.lock().unwrap().record.take());
-    if let Some(writer) = writer
-        && writer.join().is_err()
-    {
-        tracing::error!("build record's writer panicked: rows queued to it lost");
-    }
+/// What the writer has not done: rows handed to it and not committed,
+/// and commits that failed (the hub's metrics show both).
+#[derive(Default)]
+pub(in crate::hub) struct Tally {
+    pub(in crate::hub) uncommitted: AtomicU64,
+    pub(in crate::hub) failed: AtomicU64,
 }

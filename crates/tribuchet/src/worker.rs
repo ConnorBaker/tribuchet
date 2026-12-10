@@ -9,10 +9,6 @@
 //! (inputs are imported without signature checks).
 //!
 //! Runs up to `--max-jobs` builds concurrently over one hub session.
-//!
-//! It shares its network namespace with its build agents (their socket
-//! units' systemd, or itself, which spawns them): it sees their listening
-//! sockets in its /proc/net/unix (listening.rs).
 
 pub mod agent;
 #[cfg(target_os = "linux")]
@@ -21,12 +17,9 @@ mod agents;
 mod arbiter;
 pub mod binfmt;
 mod build;
-#[cfg(test)]
-pub(crate) use build::chunk_tests;
 mod caps;
+mod frozen;
 mod handoff;
-#[cfg(test)]
-mod held_tests;
 mod lease;
 #[cfg(target_os = "linux")]
 mod listening;
@@ -43,7 +36,6 @@ pub use userns::{USERNS_HOLD_ARG, hold_stage as userns_hold_stage};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::num::NonZeroU64;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -56,8 +48,10 @@ use tokio::sync::mpsc;
 
 use caps::host_system;
 use logtail::spawn_log_tail;
+#[cfg(test)]
+pub(crate) use resume::held_tests::heartbeat_after_a_drop;
 use resume::{
-    CANCELLED, ResumableBuild, adopt_builds, spawn_agent_rescan, spawn_resumable_reaper,
+    ResumableBuild, adopt_builds, spawn_agent_rescan, spawn_resumable_reaper,
     sweep_orphaned_agent_builds,
 };
 
@@ -69,15 +63,21 @@ use crate::netpolicy::NetPolicy;
 use crate::proto::{BuildAssignment, HeldRun, LogChunk, RunId, WorkerMessage, worker_message};
 use crate::{fsutil, rt, sd};
 
+#[cfg(test)]
+mod cancel_tests;
+
+/// The error of a run that ended because the hub cancelled the build.
+const CANCELLED: &str = "build cancelled";
+
 /// Connection to the local nix-daemon; one per active build so its
 /// temp roots live exactly as long as the build.
 type DaemonConn = DaemonClient<tokio::net::unix::OwnedReadHalf, tokio::net::unix::OwnedWriteHalf>;
 
+/// Numbers adoptions: none twice in the worker.
+static ADOPTIONS: AtomicU64 = AtomicU64::new(1);
+
 /// The numbers of waits for an agent and their takeovers, none given twice.
 static WAITS: AtomicU64 = AtomicU64::new(1);
-
-/// Adoptions so far; numbered from it: none twice, none 0 (registration).
-static ADOPTIONS: AtomicU64 = AtomicU64::new(0);
 
 /// Per-process context threaded through builds.
 struct WorkerCtx {
@@ -97,20 +97,23 @@ struct WorkerCtx {
     lost: Mutex<Vec<RunId>>,
     /// system -> static emulator binary, from the emulate setting.
     emulators: HashMap<String, PathBuf>,
-    /// A build with network can get a network of its own, a private
-    /// netns with the presto-pasta user-mode NAT: a Linux worker with
-    /// /dev/net/tun. Without it such a build is refused.
+    /// Fixed-output builds get a private netns with the presto-pasta
+    /// user-mode NAT (Linux workers with /dev/net/tun).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fod_isolation: bool,
     /// Flow policy for that network, from the fod-network setting.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fod_network: NetPolicy,
     max_silent_time: Duration,
     max_log_size: u64,
+    /// The build-timeout-secs setting; none sets no limit.
+    build_timeout: Option<Duration>,
     /// memory.max for each build's cgroup.
     build_memory_max_bytes: Option<u64>,
     /// The per-uid build agents, one leased per build with its slot.
     agents: Arc<lease::Pool>,
-    /// Freezes and thaws the running builds and counts their frozen time.
+    /// Freezes parallel builds behind the oldest one while that one
+    /// keeps every CPU busy.
     arbiter: Arc<arbiter::Arbiter>,
     /// Dedupe keys of builds the hub cancelled; the supervising loops
     /// abort them. Keyed like the registry, since a resumed build's
@@ -120,20 +123,18 @@ struct WorkerCtx {
     claims: build::Claims,
     /// Parallel daemon connections importing input NARs per build.
     import_jobs: usize,
-    /// The daemon socket negotiation connects to: None, the default one.
-    daemon_socket: Option<PathBuf>,
-    chunks: Arc<ChunkStore>,
+    chunks: Arc<Mutex<ChunkStore>>,
     /// Producers' listeners, where this worker serves the handoff socket.
     handoffs: Option<Arc<handoff::Handoffs>>,
 }
 
 impl WorkerCtx {
     /// Reason to abort a running build, evaluated each supervision
-    /// tick. Reads the log file's size for max-log-size, and takes the
-    /// caller's checks of its deadline (`timed_out`) and max-silent-time
-    /// (`silent`), both by its running time: counters fed by a
-    /// session-bound tailer freeze when the hub session drops and would
-    /// kill a healthy build.
+    /// tick. Reads the log file's size for max-log-size (counters fed by
+    /// a session-bound tailer freeze when the hub session drops and
+    /// would kill a healthy build), and takes the caller's checks of its
+    /// deadline (`timed_out`) and max-silent-time (`silent`), both by
+    /// its running time.
     fn abort_reason(
         &self,
         dedupe_key: &str,
@@ -157,13 +158,19 @@ impl WorkerCtx {
         silent
     }
 
+    /// Keys of the builds it holds, a run the hub cancelled left out: no
+    /// assignment adopts it once its kill is on its way.
     fn resumable_keys(&self) -> Vec<String> {
-        self.resumable.lock().unwrap().keys().cloned().collect()
+        let map = self.resumable.lock().unwrap();
+        let cancelled = |e: &ResumableBuild| e.killed_for_cancel() || e.cancelled;
+        let held = map.iter().filter(|(_, e)| !cancelled(e));
+        held.map(|(key, _)| key.clone()).collect()
     }
 
-    /// The runs it holds that no hub told it to drop: neither cancelled
-    /// while running nor ended for a cancel. Unnumbered ones are left out.
-    fn held(&self) -> Vec<HeldRun> {
+    /// The runs past staging it holds that no hub told it to drop:
+    /// neither cancelled while running nor ended for a cancel.
+    /// Unnumbered ones are left out.
+    fn held_runs(&self) -> Vec<HeldRun> {
         let map = self.resumable.lock().unwrap();
         let held = map.iter().filter_map(|(key, e)| {
             let exit_code = e.finished.as_ref().map(|f| f.exit_code);
@@ -182,80 +189,90 @@ impl WorkerCtx {
     }
 
     /// Re-point an already-held build (same dedupe key) at the
-    /// assignment's build_id and session: its adoption number if held. A
-    /// tailer streams the log to the new session from the persisted
-    /// offset on. The assignment voids a cancel of the one before while
-    /// its run goes on (not yet taken, or held for its agent); a run killed
-    /// or failed for it is no result: None, and it starts anew. Runs in a
-    /// tokio runtime: telling a waiting build's session spawns a task.
+    /// assignment's build_id and session: its adoption number and whether
+    /// its run finished, if held; nothing is delivered before it asks
+    /// (try_deliver). A tailer streams the log to the new session from the
+    /// persisted offset on. A cancel belongs to its job: a result killed for
+    /// it is no other job's (dropped: None), and one not yet acted on ends
+    /// with the adoption.
     fn adopt_assignment(
         self: &Arc<Self>,
         a: &BuildAssignment,
         out_tx: &mpsc::Sender<WorkerMessage>,
-    ) -> Option<u64> {
+    ) -> Option<(u64, bool)> {
         let mut map = self.resumable.lock().unwrap();
-        let e = map.get_mut(&a.dedupe_key)?;
-        let voided = self.cancelled.lock().unwrap().remove(&a.dedupe_key);
-        match &e.finished {
-            Some(f) if f.error.ends_with(CANCELLED) => return None,
-            None if e.cancelled && !voided && !e.adopting => return None,
-            _ => {}
+        match map.get_mut(&a.dedupe_key) {
+            Some(e) => {
+                // A Cancel its loop has not taken is void: the run goes on
+                // for this assignment. A run killed or failed for one is no
+                // result, nor is one whose kill is on its way: None, the key
+                // runs anew and launch_build ends the entry it replaces.
+                // A held build's is void too: it is killed only once its agent
+                // answers, and the run is still this assignment's then.
+                let voided = self.cancelled.lock().unwrap().remove(&a.dedupe_key);
+                match &e.finished {
+                    Some(f) if f.error.ends_with(CANCELLED) => return None,
+                    None if e.cancelled && !voided && !e.adopting => return None,
+                    _ => {}
+                }
+                e.cancelled = false;
+                if let Some(h) = &self.handoffs {
+                    h.retoken(&a.dedupe_key, &a.handoff_token);
+                }
+                // No result goes to the new session before it asks.
+                e.adoption = ADOPTIONS.fetch_add(1, Ordering::Relaxed);
+                (e.delivery.resuming, e.delivery.delivered) = (true, false);
+                e.build_id.clone_from(&a.build_id);
+                e.out_tx = Some(out_tx.clone());
+                e.awaited = true;
+                if let Some(t) = e.log_tail.take() {
+                    // An earlier resume's tailer feeds a dead session.
+                    // Only flag it (no join): it may be waiting on the
+                    // registry lock held right here.
+                    t.done.store(true, Ordering::Relaxed);
+                }
+                // A session taking over a waiting build is told of the
+                // wait, under a new number: a note still pending for the
+                // session before is not. Telling spawns a task: this runs
+                // in a tokio runtime.
+                e.worker_name.clone_from(&a.worker_name);
+                if let Some(wait) = e.wait.as_mut() {
+                    *wait = WAITS.fetch_add(1, Ordering::Relaxed);
+                    self.tell_wait(&a.dedupe_key, *wait, out_tx);
+                }
+                e.log_tail = Some(spawn_log_tail(
+                    self.clone(),
+                    a.dedupe_key.clone(),
+                    a.build_id.clone(),
+                    e.dir.clone(),
+                    out_tx.clone(),
+                ));
+                Some((e.adoption, e.finished.is_some()))
+            }
+            None => None,
         }
-        e.cancelled = false;
-        if let Some(h) = &self.handoffs {
-            h.retoken(&a.dedupe_key, &a.handoff_token);
-        }
-        // No result goes to the new session before it is told it resumed.
-        let n = NonZeroU64::MIN.saturating_add(ADOPTIONS.fetch_add(1, Ordering::Relaxed));
-        (e.adoption, e.resuming) = (n.get(), true);
-        e.build_id.clone_from(&a.build_id);
-        (e.out_tx, e.released) = (Some(out_tx.clone()), None);
-        e.worker_name.clone_from(&a.worker_name);
-        if let Some(t) = e.log_tail.take() {
-            // An earlier resume's tailer feeds a dead session.
-            // Only flag it (no join): it may be waiting on the
-            // registry lock held right here.
-            t.done.store(true, Ordering::Relaxed);
-        }
-        e.log_tail = Some(spawn_log_tail(
-            self.clone(),
-            a.dedupe_key.clone(),
-            a.build_id.clone(),
-            e.dir.clone(),
-            out_tx.clone(),
-        ));
-        // A session taking over a waiting build is told of the wait, under
-        // a new number: a note still pending for the session before is not.
-        if e.waiting_for_agent {
-            e.wait = WAITS.fetch_add(1, Ordering::Relaxed);
-            self.tell_wait(&a.dedupe_key, e.wait, out_tx);
-        }
-        Some(e.adoption)
     }
 
-    /// Mark the build keyed `key` as waiting for a build agent, or not,
-    /// numbering the entry anew. A wait that starts is told to the
+    /// Mark the build keyed `key` as waiting for a build agent under a
+    /// new number, or not. A wait that starts is told to the
     /// session the registry holds the build for, under its build id: not
     /// the launching session, which a takeover may have replaced before
     /// the wait; adopt_assignment tells each later one. Both decide under
     /// the registry lock. A start runs in a tokio runtime (tell_wait).
     fn wait_for_agent(self: &Arc<Self>, key: &str, waiting: bool) {
         if let Some(e) = self.resumable.lock().unwrap().get_mut(key) {
-            e.waiting_for_agent = waiting;
-            e.wait = WAITS.fetch_add(1, Ordering::Relaxed);
-            if let Some(tx) = e.out_tx.as_ref().filter(|_| waiting) {
-                self.tell_wait(key, e.wait, tx);
+            e.wait = waiting.then(|| WAITS.fetch_add(1, Ordering::Relaxed));
+            if let (Some(wait), Some(tx)) = (e.wait, e.out_tx.as_ref()) {
+                self.tell_wait(key, wait, tx);
             }
         }
     }
 
-    /// Tell session `tx` once that the build keyed `key` waits for a
-    /// build agent, off the registry lock: a full session holds up
-    /// neither the build nor its cancel, and is told once it has room.
-    /// The note is written under the lock as the room comes, and not once
-    /// the entry's number moved on from `wait` (the wait ended, or a
-    /// takeover is told itself) or another session holds the build: each
-    /// holding of a wait is told once, none after it, a closed session never.
+    /// Tell session `tx` once, off the registry lock, that the build keyed
+    /// `key` waits for an agent: a full session holds up neither the build
+    /// nor its cancel and is told once it has room, unless the entry's
+    /// number moved on from `wait` or another session holds the build. A
+    /// closed session never: its end drops the receiver and ends the task.
     fn tell_wait(self: &Arc<Self>, key: &str, wait: u64, tx: &mpsc::Sender<WorkerMessage>) {
         let (ctx, key, tx) = (self.clone(), key.to_owned(), tx.clone());
         tokio::spawn(async move {
@@ -265,7 +282,7 @@ impl WorkerCtx {
             let map = ctx.resumable.lock().unwrap();
             let held =
                 |e: &&ResumableBuild| (e.out_tx.as_ref()).is_some_and(|t| t.same_channel(&tx));
-            if let Some(e) = map.get(&key).filter(|e| e.wait == wait).filter(held) {
+            if let Some(e) = map.get(&key).filter(|e| e.wait == Some(wait)).filter(held) {
                 room.send(waiting_note(e));
             }
         });
@@ -273,7 +290,7 @@ impl WorkerCtx {
 }
 
 /// The note on a build's wait for a build agent, for the session in the
-/// registry entry `e`.
+/// registry entry `e`, naming the worker as the hub knows it.
 fn waiting_note(e: &ResumableBuild) -> WorkerMessage {
     let name = if e.worker_name.is_empty() {
         hostname()
@@ -322,7 +339,8 @@ fn hostname() -> String {
 /// state.json goes first: a worker stopped part-way leaves the rest
 /// to the next start's sweep (sweep_state_dir), not a build to adopt.
 pub(super) fn remove_build_dir(dir: &Path) {
-    resume::unrecord(dir);
+    // A failure that matters also fails the removal below, which warns.
+    let _ = fs::remove_file(dir.join("state.json"));
     if let Err(e) = fs::remove_dir_all(dir) {
         tracing::warn!("cleaning up {}: {e}", dir.display());
     }
@@ -360,11 +378,11 @@ pub fn run(opts: WorkerConfig) -> Result<()> {
 }
 
 /// Validate the emulate map and register its systems.
-fn open_chunk_store(opts: &WorkerConfig) -> Result<Arc<ChunkStore>> {
+fn open_chunk_store(opts: &WorkerConfig) -> Result<Arc<Mutex<ChunkStore>>> {
     let dir = opts.state_dir.join("chunks");
     let store = ChunkStore::open(dir.clone(), opts.chunk_store_bytes)
         .map_err(io_ctx("opening chunk store", &dir))?;
-    Ok(Arc::new(store))
+    Ok(Arc::new(Mutex::new(store)))
 }
 
 fn resolve_emulators(opts: &mut WorkerConfig) -> Result<HashMap<String, PathBuf>> {
@@ -432,7 +450,7 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         opts.agent_sockets.extend(found);
     }
     // Every build runs on one agent, so the reachable agents bound
-    // concurrency (lease::Pool::capacity).
+    // concurrency (lease::Room::capacity).
     if opts.agent_sockets.is_empty() {
         return Err(err_msg("agent-sockets must list at least one build agent"));
     }
@@ -461,10 +479,10 @@ async fn run_async(opts: WorkerConfig) -> Result<()> {
         fod_network: opts.fod_network.clone(),
         max_silent_time: Duration::from_secs(opts.max_silent_time_secs),
         max_log_size: opts.max_log_size,
+        build_timeout: (opts.build_timeout_secs).map(|t| Duration::from_secs(t.get())),
         build_memory_max_bytes: opts.build_memory_max_bytes,
         agents: lease::Pool::new(opts.agent_sockets.clone(), opts.max_jobs.max(1) as usize),
         arbiter: arbiter::Arbiter::new(),
-        daemon_socket: None,
         handoffs: handoff::start(&opts)?,
     });
 
@@ -510,10 +528,10 @@ fn agent_sockets_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-/// SIGTERM (unit stop or restart): exit. All resumable state is already
-/// on disk and builds run in their own process groups/cgroups
-/// (KillMode=process), so a replacement worker re-adopts them; each
-/// build's agent thaws it as its lease ends.
+/// SIGTERM (unit stop or restart): exit immediately. All resumable
+/// state is already on disk and builds run in their own process
+/// groups/cgroups (KillMode=process), so a replacement worker
+/// re-adopts them.
 fn spawn_handover() {
     tokio::spawn(async {
         sd::stop_requested().await;
@@ -523,52 +541,4 @@ fn spawn_handover() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    impl WorkerCtx {
-        /// A context leasing builds to `agents`, every optional
-        /// feature off.
-        pub(in crate::worker) fn for_test(
-            state_dir: &Path,
-            max_jobs: usize,
-            agents: Vec<PathBuf>,
-        ) -> Result<Arc<Self>> {
-            let chunks = ChunkStore::open(state_dir.join("chunks"), 1 << 20)?;
-            Ok(Arc::new(Self {
-                state_dir: state_dir.to_path_buf(),
-                sandbox_bin_sh: None,
-                secret_paths: vec![],
-                sandbox: false,
-                resumable: Mutex::new(HashMap::new()),
-                lost: Mutex::default(),
-                emulators: HashMap::new(),
-                fod_isolation: false,
-                fod_network: NetPolicy::default(),
-                max_silent_time: Duration::ZERO,
-                max_log_size: 0,
-                build_memory_max_bytes: None,
-                agents: lease::Pool::new(agents, max_jobs),
-                arbiter: arbiter::Arbiter::off(),
-                cancelled: Mutex::new(HashSet::new()),
-                claims: build::Claims::default(),
-                import_jobs: 1,
-                daemon_socket: None,
-                chunks: Arc::new(chunks),
-                handoffs: None,
-            }))
-        }
-    }
-
-    #[test]
-    fn sweep_removes_stale_builds_and_keeps_adoptable_ones() -> Result<()> {
-        let state = tempfile::tempdir()?;
-        fs::create_dir_all(state.path().join("builds/deadbeef"))?;
-        fs::create_dir_all(state.path().join("builds/adopt"))?;
-        fs::write(state.path().join("builds/adopt/state.json"), "{}")?;
-        sweep_state_dir(state.path());
-        assert!(!state.path().join("builds/deadbeef").exists());
-        assert!(state.path().join("builds/adopt").exists());
-        Ok(())
-    }
-}
+mod tests;

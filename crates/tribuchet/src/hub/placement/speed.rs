@@ -1,316 +1,224 @@
-//! How fast each worker runs a build, against the farm's typical worker:
-//! its speed factor, learned from the build record.
-//!
-//! The model is that of uniformly related machines (Q||Cmax, Graham et
-//! al. 1979): build b takes p_b / s_w on worker w, a time of its own over
-//! a speed of the worker's, the same for every build. Machines whose
-//! ratio differs by build (unrelated machines, R||) would need a speed
-//! per key and worker; the record has runs of one key on two workers
-//! for too few keys to learn that, and a per-worker factor is what an
-//! earliest-finish-time rule (HEFT, Topcuoglu et al. 2002) takes.
-//!
-//! In logs, ln t = ln p_b - x_w + noise, with x_w = ln s_w. Two runs of
-//! the same key (history's: system and stem) on workers a and b compare
-//! them, p_b cancelling:
-//! ln t_a - ln t_b = x_b - x_a. Each run that teaches speed (below) is
-//! compared with each other worker's latest such run of its key that
-//! came since this worker's previous one, so each pair of runs is
-//! compared once, and the comparisons are summed per pair of workers.
-//! The factors are then those minimising the squared error of every
-//! comparison plus PRIOR times the sum of squared x: ridge regression
-//! toward the prior x = 0, the factor 1 of a worker never compared,
-//! shrinking a worker with few comparisons toward it. With every x
-//! pulled toward 0, factor 1 is the mean, in ln, of each group of
-//! workers connected by comparisons (directly or through others),
-//! retired ones included: a factor is relative to its group, and a
-//! worker never compared is a group of one.
-//!
-//! Two departures from plain least squares, each chosen by a replay of
-//! the record (DESIGN.md, Worker speed). A comparison is clamped to
-//! within BOUND of the fit when it is made, so that a key pooling unlike
-//! inputs moves the fit by a bounded step (the deviations' tails are
-//! heavy: of runs from SHORTEST, a standard deviation of 0.73 in ln, a
-//! median of 0.13). Unlike a Huber M-estimate, a comparison is not
-//! revisited as the fit moves: the result depends on the runs' order,
-//! which the fold keeps. And each pair's comparisons decay with a window
-//! of WINDOW, counted in comparisons of either of its workers, so that a
-//! worker that changes is relearned: a pair no longer compared, as of a
-//! worker retired, fades as its other worker is compared with others,
-//! and cannot hold that one at an old ratio through a cycle of pairs.
-//! Runs that compare nothing age nothing. The tests pin what the clamp,
-//! the window and the prior do; only the replay chose their values. The
-//! fit is renewed once per
-//! as many taught runs as there are workers, so its cost per run grows
-//! with the square of the workers, not their cube.
-//!
-//! Two runs are compared only if their mean length reaches SHORTEST: a
-//! shorter build takes the worker's fixed cost per build, whose ratios
-//! are not the workers' on longer ones. A run teaches speed only if it
-//! succeeded with running time, and its dispatch was quiet (`Teaching`)
-//! and not resumed, by the hub or by the worker's answer. The hub records
-//! the decision beside the result (record::TAUGHT). Quiet is tested once,
-//! when the build is dispatched, on what
-//! the hub knows then: the expected cores of the builds committed to the
-//! worker, not what they used. Builds dispatched to the worker later,
-//! while the run goes on, are not seen, so a busy worker's runs teach
-//! under load the test missed, and it reads slower than it is. Taught
-//! from every run, contention reads as speed: on the replay a worker
-//! goes from the slowest to faster than typical (DESIGN.md). The rule
-//! assumes a decider that adds a worker's load to its speed; none does
-//! yet, and until one does, factors taught from every run predict
-//! running times better on the replay.
+//! How fast each worker runs a build against the others: a factor a
+//! worker, 1 for one never compared. A build is taken to run its own
+//! time over its worker's factor, so two runs of one name on workers
+//! a and b differ, in ln, by x_b - x_a. The factors are the ridge
+//! least-squares fit of those differences toward factor 1.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::OnceLock;
 
-/// The other builds' expected cores, as a fraction of the worker's
-/// cores, at most which a dispatch is quiet. The hub knows its builds'
-/// expected cores, not what they use: the threshold is applied to those.
-pub(in crate::hub) const QUIET: f64 = 0.25;
-
-/// The seconds two runs' geometric mean must reach to be compared: a
-/// build that short takes the worker's fixed cost per build more than its
-/// work, whose ratios are not the workers' on longer builds (the same
-/// sources ran on a cloud worker in 0.67x local worker L1's time below 0.1 s,
-/// 0.80x to 1 s, 1.01x to 10 s, 1.39x from 100 s: DESIGN.md). A cut by
-/// measurement, not a model of length; of the runs' mean, so as to select
-/// neither run by its noise.
-pub(in crate::hub) const SHORTEST: f64 = 1.0;
-
-/// The weight of the prior, in comparisons: one comparison's variance
-/// over the prior's, a prior of 0.25 covering the compared workers' ln
-/// factors. Clamped at BOUND, one deviates from the fit with a standard
-/// deviation of 0.281 in ln on a replay before SHORTEST, 0.261 of runs
-/// from it (DESIGN.md); 1.17 is (0.27 / 0.25)^2 = 1.1664, rounded, from
-/// an earlier fit's 0.27, truncated. 1.22 and 1.32 replayed alike.
+/// A dispatch is quiet where the session's other builds weigh at most
+/// one part in this many of the worker's cores.
+const QUIET: u64 = 4;
+/// The seconds the geometric mean of two runs must reach for them to
+/// be compared: a shorter build takes a worker's fixed cost per build.
+const SHORTEST: f64 = 1.0;
+/// The weight of the prior, factor 1, in comparisons.
 const PRIOR: f64 = 1.17;
-
 /// How far from the fit a comparison counts, in ln: one beyond is
-/// clamped to this far. 0.5 replays a little better than 1.
+/// clamped to this far.
 pub(in crate::hub) const BOUND: f64 = 0.5;
-
-/// The comparisons a pair of workers is fitted to, by weight: each
-/// comparison either worker takes part in weighs the pair's earlier ones
-/// by (1 - 1/WINDOW)^(1/2), so that a pair compared only with itself
-/// decays by 1 - 1/WINDOW a comparison, and its comparisons weigh e^-3
-/// after 3 WINDOW more. The value is the replay's (DESIGN.md, Worker
-/// speed).
+/// The comparisons a pair of workers is fitted to: each comparison of
+/// either worker weighs the pair's earlier ones (1 - 1/WINDOW)^(1/2).
 const WINDOW: f64 = 1000.0;
 
-/// Whether a dispatch is quiet: the other builds committed to the
-/// worker, `load` less this build's `expect`, expect at most QUIET of
-/// its `cores`: the values of the dispatch's record row, from which a
-/// record's migration computes it alike (record::TAUGHT).
-pub(in crate::hub) fn quiet(load: f64, expect: f64, cores: f64) -> bool {
-    load - expect <= QUIET * cores
+/// Whether a build runs quiet that is dispatched to a worker of
+/// `cores` cores whose session routes `load` milli-cores of builds.
+pub(in crate::hub) fn quiet(load: u64, cores: Option<u32>) -> bool {
+    cores.is_some_and(|c| load.saturating_mul(QUIET) <= 1000 * u64::from(c))
 }
 
-/// A build's dispatch as speed reads it: whether its run teaches speed,
-/// the dispatch quiet and not resumed, by the hub or by the worker's
-/// answer (a resumed dispatch may hand over a run that ended before it,
-/// under a load it did not see). The result's record row keeps it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::hub) struct Teaching {
-    pub(in crate::hub) quiet: bool,
-}
-
-/// A worker's latest quiet run of a key: the worker, ln running
-/// seconds, and which of the key's quiet runs it was.
+/// A worker's latest quiet run of a name: the worker, ln seconds, and
+/// which of the name's quiet runs it was.
 type Latest = (u16, f64, u64);
 
-/// A pair of workers' summed comparisons and their weight, as of
-/// `clock`, the comparisons its two workers had taken part in then
-/// (Speed::aged).
-#[derive(Clone, Copy, Default)]
+/// A pair of workers' summed comparisons and their weight as of
+/// `clock`, the comparisons its two workers had taken part in then.
 struct Pair {
     sum: f64,
     weight: f64,
     clock: u64,
 }
 
-/// The speed factors, learned from comparisons of quiet runs.
-#[derive(Clone, Default)]
-pub(in crate::hub) struct Speed {
-    /// Each worker's name, by its index.
-    names: Vec<String>,
+/// The speed factors. No worker and no name is ever dropped.
+#[derive(Default)]
+pub(super) struct Speed {
     index: HashMap<String, u16>,
-    /// Per key, its quiet runs counted, and each worker's latest.
+    /// Per name, its quiet runs counted, and each worker's latest.
     latest: HashMap<String, (u64, Vec<Latest>)>,
     /// Per pair of workers (a, b), a < b: the sum of ln t_a - ln t_b
-    /// over their comparisons and their weight, decayed by WINDOW, as of
-    /// the pair's clock then (Pair). Ordered, so that the solve sums
-    /// alike in every hub, and a fold equals what was learned.
+    /// over their comparisons. Ordered, so that the fit sums alike.
     pairs: BTreeMap<(u16, u16), Pair>,
-    /// The comparisons each worker took part in, by index: a pair's
-    /// clock is the sum of its two workers'.
+    /// The comparisons each worker took part in, by index.
     compared: Vec<u64>,
-    /// x, by worker index, once solved since the fit was last renewed.
-    solved: OnceLock<Vec<f64>>,
+    /// ln of each factor, by index, once fitted since the last renewal.
+    fitted: OnceLock<Vec<f64>>,
     /// Runs learned since the fit was last renewed.
     unfitted: usize,
+    /// Per name, its last runs that succeeded: the worker, the seconds.
+    runs: HashMap<String, VecDeque<(u16, f64)>>,
 }
 
 impl Speed {
-    /// The index of worker `name`, added if new.
-    pub(super) fn worker(&mut self, name: &str) -> u16 {
-        if let Some(&i) = self.index.get(name) {
-            return i;
+    /// A run of `name` on `worker` of `secs` seconds, of the last `keep`.
+    pub(super) fn ran(&mut self, name: &str, worker: u16, secs: f64, keep: usize) {
+        let runs = self.runs.entry(name.to_owned()).or_default();
+        if runs.len() == keep {
+            runs.pop_front();
         }
-        let i = u16::try_from(self.names.len()).unwrap_or(u16::MAX);
-        self.names.push(name.to_owned());
-        self.compared.push(0);
-        self.index.insert(name.to_owned(), i);
-        i
+        runs.push_back((worker, secs));
     }
 
-    /// Learn from a quiet run of `key` on worker `w`, of `secs` running
-    /// seconds: compare it with each other worker's latest run of the key
-    /// that came since w's previous one, so that each pair of runs is
-    /// compared once, each comparison clamped to within BOUND of the fit.
-    /// The fit is renewed once per as many runs as there are workers, so
-    /// that solving it costs O(workers^2) a run. Two runs whose mean
-    /// length is below SHORTEST are not compared (SHORTEST).
-    pub(super) fn learn(&mut self, key: &str, w: u16, secs: f64) {
-        let t = secs.ln();
-        // The fit as of before this run, as the hub may read it between.
-        let x = self.solve().to_vec();
-        let x = |i: u16| x.get(usize::from(i)).copied().unwrap_or(0.0);
-        if !self.latest.contains_key(key) {
-            self.latest.insert(key.to_owned(), Default::default());
+    /// The seconds a build of `name` runs on a worker of factor 1: the
+    /// median over its runs of the seconds times the worker's factor.
+    pub(super) fn unit(&self, name: &str) -> Option<f64> {
+        let runs = self.runs.get(name)?;
+        let mut secs: Vec<f64> = runs
+            .iter()
+            .map(|(on, secs)| secs * self.factor(*on))
+            .collect();
+        secs.sort_by(f64::total_cmp);
+        let middle = (secs[(secs.len() - 1) / 2], secs[secs.len() / 2]);
+        Some(f64::midpoint(middle.0, middle.1))
+    }
+
+    /// The factor of the worker of index `worker` by the fit: 1 for
+    /// one the fit does not hold yet.
+    pub(super) fn factor(&self, worker: u16) -> f64 {
+        self.fit().get(usize::from(worker)).map_or(1.0, |x| x.exp())
+    }
+
+    /// The index of worker `name`, added if new.
+    pub(super) fn worker(&mut self, name: &str) -> u16 {
+        if let Some(&known) = self.index.get(name) {
+            return known;
         }
-        let (count, latest) = self.latest.get_mut(key).expect("inserted");
-        let since = latest.iter().find(|l| l.0 == w).map(|l| l.2);
-        // w's own latest is its previous run: not since it.
-        let new = |l: &&Latest| since.is_none_or(|s| l.2 > s);
-        let others: Vec<(u16, f64)> = latest.iter().filter(new).map(|l| (l.0, l.1)).collect();
+        let new = u16::try_from(self.compared.len()).unwrap_or(u16::MAX);
+        self.compared.push(0);
+        self.index.insert(name.to_owned(), new);
+        new
+    }
+
+    /// A quiet run of `name` on `worker` of `secs` seconds is compared
+    /// with each other worker's latest run of the name that came since
+    /// this worker's previous one: each pair of runs once. The fit is
+    /// renewed once per as many runs as there are workers, so that a
+    /// run costs the square of the workers and not their cube.
+    pub(super) fn learn(&mut self, name: &str, worker: u16, secs: f64) {
+        let ln = secs.ln();
+        // The fit as of before this run.
+        let fit = self.fit().to_vec();
+        let fit = |of: u16| fit.get(usize::from(of)).copied().unwrap_or(0.0);
+        let (count, latest) = self.latest.entry(name.to_owned()).or_default();
+        let since = latest.iter().find(|run| run.0 == worker).map(|run| run.2);
+        // Its own latest is its previous run: not since it.
+        let newer = |run: &&Latest| since.is_none_or(|s| run.2 > s);
+        let others: Vec<(u16, f64)> = latest.iter().filter(newer).map(|r| (r.0, r.1)).collect();
         *count += 1;
-        let count = *count;
-        match latest.iter_mut().find(|l| l.0 == w) {
-            Some(l) => (l.1, l.2) = (t, count),
-            None => latest.push((w, t, count)),
+        let mine = (worker, ln, *count);
+        match latest.iter_mut().find(|run| run.0 == worker) {
+            Some(run) => *run = mine,
+            None => latest.push(mine),
         }
-        for (v, tv) in others
-            .into_iter()
-            .filter(|o| (t + o.1) / 2.0 >= SHORTEST.ln())
-        {
-            let (pair, diff) = if w < v {
-                ((w, v), t - tv)
+        let long = |other: &(u16, f64)| f64::midpoint(ln, other.1) >= SHORTEST.ln();
+        for (other, other_ln) in others.into_iter().filter(long) {
+            let (pair, diff) = if worker < other {
+                ((worker, other), ln - other_ln)
             } else {
-                ((v, w), tv - t)
+                ((other, worker), other_ln - ln)
             };
-            let fit = x(pair.1) - x(pair.0);
-            let diff = fit + (diff - fit).clamp(-BOUND, BOUND);
-            let now = self.clock(pair);
-            let (sum, weight) = self
-                .pairs
-                .get(&pair)
-                .map_or((0.0, 0.0), |p| self.aged(pair, p));
-            let p = Pair {
+            let at = fit(pair.1) - fit(pair.0);
+            let diff = at + (diff - at).clamp(-BOUND, BOUND);
+            let (sum, weight) = self.aged(pair);
+            let now = Pair {
                 sum: sum + diff,
                 weight: weight + 1.0,
-                clock: now,
+                clock: self.clock(pair),
             };
-            self.pairs.insert(pair, p);
-            for i in [w, v] {
-                if let Some(n) = self.compared.get_mut(usize::from(i)) {
-                    *n += 1;
-                }
+            self.pairs.insert(pair, now);
+            for index in [worker, other] {
+                self.compared[usize::from(index)] += 1;
             }
         }
         self.unfitted += 1;
-        if self.unfitted >= self.names.len() {
-            (self.unfitted, self.solved) = (0, OnceLock::new());
+        if self.unfitted >= self.compared.len() {
+            (self.unfitted, self.fitted) = (0, OnceLock::new());
         }
     }
 
-    /// The comparisons `pair`'s two workers took part in: its clock now.
+    /// The comparisons `pair`'s two workers took part in: its clock.
     fn clock(&self, (a, b): (u16, u16)) -> u64 {
-        let n = |i: u16| self.compared.get(usize::from(i)).copied().unwrap_or(0);
-        n(a) + n(b)
+        self.compared[usize::from(a)] + self.compared[usize::from(b)]
     }
 
-    /// `pair`'s summed comparisons and weight now: as of its clock,
-    /// weighed by (1 - 1/WINDOW)^(1/2) for each comparison either worker
-    /// took part in since.
-    fn aged(&self, pair: (u16, u16), p: &Pair) -> (f64, f64) {
-        let since = self.clock(pair).saturating_sub(p.clock);
+    /// `pair`'s summed comparisons and weight now, decayed by WINDOW
+    /// for each comparison either worker took part in since its clock.
+    fn aged(&self, pair: (u16, u16)) -> (f64, f64) {
+        let Some(known) = self.pairs.get(&pair) else {
+            return (0.0, 0.0);
+        };
+        let since = self.clock(pair).saturating_sub(known.clock);
         let since = i32::try_from(since).unwrap_or(i32::MAX);
         let keep = (1.0 - 1.0 / WINDOW).sqrt().powi(since);
-        (keep * p.sum, keep * p.weight)
+        (keep * known.sum, keep * known.weight)
     }
 
-    /// The factor of the worker of index `w`; 1 for None, a run whose
-    /// worker the record does not name.
-    pub(super) fn of(&self, w: Option<u16>) -> f64 {
-        let x = self.solve();
-        w.and_then(|w| x.get(usize::from(w)))
-            .map_or(1.0, |x| x.exp())
+    /// Worker `name`'s factor where it took part in a comparison.
+    pub(super) fn measured(&self, name: &str) -> Option<f64> {
+        let index = usize::from(*self.index.get(name)?);
+        // A worker added since the fit was renewed is not in it yet.
+        let factor = || self.fit().get(index).map_or(1.0, |x| x.exp());
+        (self.compared[index] > 0).then(factor)
     }
 
-    /// The name of the worker of index `w`.
-    #[cfg(test)]
-    pub(super) fn name(&self, w: u16) -> &str {
-        &self.names[usize::from(w)]
-    }
-
-    /// Worker `name`'s speed factor: 1 for a worker never compared.
-    pub(in crate::hub) fn factor(&self, name: &str) -> f64 {
-        self.of(self.index.get(name).copied())
-    }
-
-    /// Worker `name`'s factor where it took part in a comparison, else None.
-    pub(in crate::hub) fn measured(&self, name: &str) -> Option<f64> {
-        let w = *self.index.get(name)?;
-        let compared = self.compared.get(usize::from(w)).is_some_and(|&n| n > 0);
-        compared.then(|| self.of(Some(w)))
-    }
-
-    /// Each worker's name, factor and comparisons' decayed weight, by name.
-    pub(in crate::hub) fn factors(&self) -> Vec<(String, f64, f64)> {
-        let mut n = vec![0.0; self.names.len()];
-        for (&pair, p) in &self.pairs {
-            let (_, c) = self.aged(pair, p);
-            n[usize::from(pair.0)] += c;
-            n[usize::from(pair.1)] += c;
+    /// Each worker's name, factor and its comparisons' decayed weight,
+    /// by name.
+    pub(super) fn factors(&self) -> Vec<(String, f64, f64)> {
+        let mut weight = vec![0.0; self.compared.len()];
+        for &pair in self.pairs.keys() {
+            let (_, aged) = self.aged(pair);
+            weight[usize::from(pair.0)] += aged;
+            weight[usize::from(pair.1)] += aged;
         }
-        let mut all: Vec<_> = (self.names.iter().enumerate())
-            .map(|(i, name)| (name.clone(), self.of(u16::try_from(i).ok()), n[i]))
+        let factor = |i: usize| self.fit().get(i).map_or(1.0, |x| x.exp());
+        let mut all: Vec<_> = (self.index.iter())
+            .map(|(name, &i)| (name.clone(), factor(i.into()), weight[usize::from(i)]))
             .collect();
         all.sort_by(|a, b| a.0.cmp(&b.0));
         all
     }
 
-    /// x: the solution of (PRIOR I + L) x = r, L the comparisons'
-    /// weighted Laplacian, r each worker's summed differences. The
-    /// matrix is symmetric positive definite, so elimination needs no
-    /// pivoting.
-    fn solve(&self) -> &[f64] {
-        self.solved.get_or_init(|| {
-            let size = self.names.len();
+    /// ln of each factor: the solution of (PRIOR I + L) x = r, L the
+    /// comparisons' weighted Laplacian, r each worker's summed
+    /// differences. The matrix is symmetric positive definite, so
+    /// elimination needs no pivoting.
+    fn fit(&self) -> &[f64] {
+        self.fitted.get_or_init(|| {
+            let size = self.compared.len();
             let mut matrix = vec![vec![0.0; size]; size];
             let mut rhs = vec![0.0; size];
-            for (i, row) in matrix.iter_mut().enumerate() {
-                row[i] = PRIOR;
+            for (index, row) in matrix.iter_mut().enumerate() {
+                row[index] = PRIOR;
             }
-            for (&pair, p) in &self.pairs {
-                let (sum, count) = self.aged(pair, p);
-                let (a, b) = (usize::from(pair.0), usize::from(pair.1));
-                matrix[a][a] += count;
-                matrix[b][b] += count;
-                matrix[a][b] -= count;
-                matrix[b][a] -= count;
-                // sum is of x_b - x_a: a's x lower, b's higher.
-                rhs[a] -= sum;
-                rhs[b] += sum;
+            for &pair in self.pairs.keys() {
+                let (sum, weight) = self.aged(pair);
+                let (low, high) = (usize::from(pair.0), usize::from(pair.1));
+                matrix[low][low] += weight;
+                matrix[high][high] += weight;
+                matrix[low][high] -= weight;
+                matrix[high][low] -= weight;
+                // sum is of x_high - x_low.
+                rhs[low] -= sum;
+                rhs[high] += sum;
             }
             for k in 0..size {
                 let pivot = matrix[k].clone();
                 for i in k + 1..size {
-                    let f = matrix[i][k] / pivot[k];
-                    for (cell, p) in matrix[i][k..].iter_mut().zip(&pivot[k..]) {
-                        *cell -= f * p;
+                    let times = matrix[i][k] / pivot[k];
+                    for (cell, above) in matrix[i][k..].iter_mut().zip(&pivot[k..]) {
+                        *cell -= times * above;
                     }
-                    rhs[i] -= f * rhs[k];
+                    rhs[i] -= times * rhs[k];
                 }
             }
             let mut ln_speed = vec![0.0; size];
@@ -322,7 +230,3 @@ impl Speed {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "speed/tests.rs"]
-mod tests;

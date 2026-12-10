@@ -6,8 +6,8 @@ package tribuchet.v1;
 // bidirectional stream open (NAT-friendly; the hub never dials workers).
 service WorkerHub {
   // A worker's control: registration, heartbeats, assignments, cancels,
-  // Needs, Started, logs, results and acks. Opened first, on a
-  // connection of its own, so that no chunk is ever queued ahead of it.
+  // Needs, logs, results and acks. Opened first, on a connection of its
+  // own, so that no chunk is ever queued ahead of it.
   rpc Control(stream WorkerMessage) returns (stream HubMessage);
   // The same worker's bulk, on a second connection: chunks, manifests and
   // tmp dirs. Its first message is a Register carrying only the session
@@ -37,12 +37,12 @@ message WorkerMessage {
     // store lacks. The first Need answers the assignment and lists
     // every missing input path. May repeat any number of times.
     Need need = 8;
-    // The build is staged and its run starts: sent before its builder is
-    // spawned, so before anything else of the run. A Resumed stands for
-    // it on a resume.
+    // The build is staged and its run starts: sent before its builder
+    // is spawned. A Resumed stands for it on a resume.
     Started started = 9;
-    // Answer to a Need for output chunks of a result the worker no longer
-    // has, or cannot read: it has dropped the result.
+    // Answer to the hub's Need for output chunks where the worker has
+    // no finished result under that build id, or has one and cannot
+    // read it. The run under that build id is lost.
     ResultGone result_gone = 10;
   }
 }
@@ -88,9 +88,8 @@ message RequestJob {
   // `capacity`. The hub takes off the ones it sent since. Unset by
   // workers predating the field.
   optional uint64 assignments = 2;
-  // Of `capacity`, the slots no build holds: capacity less the one
-  // build staged ahead while every slot is busy. Unset by workers
-  // predating the field.
+  // Build slots with no build in them, without the one lookahead that
+  // `capacity` adds. Unset by workers predating the field.
   optional uint32 free_slots = 3;
 }
 
@@ -166,6 +165,8 @@ message SystemCaps {
 message Register {
   string worker_name = 1;
   repeated SystemCaps caps = 2;
+  // The worker's build-timeout-secs; absent when it sets no limit.
+  optional uint64 build_timeout_secs = 10;
   // Dedupe keys of builds this worker still holds (running or finished
   // but undelivered). A freshly started hub assigns resubmitted jobs
   // with these keys to this worker, credit-free, instead of building
@@ -174,11 +175,11 @@ message Register {
   // Advisory capacity, summed across workers to size the max-jobs of
   // the generated nix.conf fragment. Not the RequestJob dispatch path.
   uint32 max_jobs = 4;
-  // What its builds may use, which the hub's placement weighs builds
-  // against: CPUs (the worker's own affinity and quota, its agents'
-  // taken to be the same), and bytes of memory (MemTotal, or less where
-  // the agents' slice or a cgroup above the worker's caps it). Unset
-  // where the worker cannot tell, and by workers predating the fields.
+  // What the worker's builds share: its CPUs (affinity and quota), and
+  // bytes of memory (MemTotal, or a container's lower memory limit).
+  // Unset where the worker cannot tell, and by workers older than the
+  // fields. Logged at registration. The hub weighs both where it
+  // places a build.
   optional uint32 cores = 5;
   optional uint64 build_memory = 6;
   // Random, chosen by the worker per session: names its Control to its
@@ -209,6 +210,10 @@ message Heartbeat {
 
 message BuildAssignment {
   string build_id = 1;
+  // The name the hub knows the worker by (in tailscale mode the tailnet
+  // node name, not the worker's hostname), for the notes the worker
+  // sends the client. Empty from hubs predating the field.
+  string worker_name = 14;
   string system = 2;
   string builder = 3;
   repeated string args = 4;
@@ -218,16 +223,12 @@ message BuildAssignment {
   string tmp_dir_in_sandbox = 7; // "/build"
   string store_dir = 8; // "/nix/store"
   bool fixed_output = 9; // grants network inside the sandbox
-  // Hash of the full BuildRequest; stable across hub restarts, unlike
-  // build_id. Keys the worker's resume bookkeeping.
+  // Hash of the BuildRequest but its limits; stable across hub restarts,
+  // unlike build_id. Keys the worker's resume bookkeeping.
   string dedupe_key = 10;
   repeated Manifest inputs = 11;
   repeated string required_features = 12;
   bool local_networking = 13;
-  // The name the hub knows the worker by (in tailscale mode the tailnet
-  // node name, not the worker's hostname), for the notes the worker
-  // sends the client. Empty from hubs predating the field.
-  string worker_name = 14;
   // BuildRequest's limits. The worker takes the lesser of each and its
   // own; 0 (none, or from hubs predating the fields) leaves its own.
   uint64 timeout_secs = 15;
@@ -298,8 +299,8 @@ message BuildUsage {
   // censored when oom_killed.
   uint64 peak_memory_bytes = 3;
   bool oom_killed = 4;
-  // Of wall_ms, the time the build was frozen (by the worker's CPU
-  // arbiter, or anyone); 0 when unknown.
+  // Of wall_ms, the milliseconds the build was frozen, by the worker's
+  // CPU arbiter or from outside. 0 when not frozen, and when unknown.
   uint64 frozen_ms = 5;
   // How its parallelism and memory changed over its run; unset where the
   // worker's CPU arbiter did not sample it (off, no cgroup, an older
@@ -312,24 +313,23 @@ message BuildUsage {
 // a worker restart has only its later part): at most 64 points, oldest
 // first, each of the same number of consecutive samples, the last
 // possibly fewer. The four lists are parallel, one entry per point.
+// The hub stores it with the result and decides nothing by it.
 message BuildProfile {
-  // Running time the point covers, measured: the clock's advance less
-  // the build cgroup's own frozen time (cgroup.stat.local frozen_usec)
-  // over it. A point's share of the run, however late its samples came.
+  // Running time the point covers: the clock's advance less the build
+  // cgroup's own frozen time (cgroup.stat.local frozen_usec) over it.
   repeated uint64 running_usec = 1;
   // CPU time the build's cgroup used over the point (cpu.stat
-  // usage_usec): cores used, its running time times its cores. The
-  // first point also holds what the cgroup used before tracking began,
-  // so the points sum to the cgroup's count, BuildUsage.cpu_usec.
+  // usage_usec). The first point also holds what the cgroup used before
+  // tracking began, so the points sum to the cgroup's count.
   repeated uint64 cpu_usec = 2;
-  // Mean runnable threads (running or waiting for a CPU: demand) over
-  // the point's samples taken while the build was not frozen, in
-  // thousandths; 0 where every one was frozen. Against cpu_usec over
-  // running_usec, what the build wanted against what it got.
+  // Mean runnable threads (running or waiting for a CPU) over the
+  // point's samples taken while the build was not frozen, in
+  // thousandths; 0 where there was none (every one frozen, or only the
+  // last sample, taken after the build exited). A point of one sample
+  // is one instant, not the point's mean demand.
   repeated uint32 runnable_milli = 3;
   // Largest memory.current of the build's cgroup as sampled over the
-  // point: a lower bound on its peak there. The run's own peak is
-  // BuildUsage.peak_memory_bytes (memory.peak).
+  // point, 0 where none was read: a lower bound on its peak there.
   repeated uint64 memory_bytes = 4;
 }
 
@@ -344,8 +344,8 @@ service AttachHub {
 
 // The operator's commands, on the same local socket.
 service HubAdmin {
-  // Retire a worker that is not connected: the hub no longer knows it
-  // (SEMANTICS-7 U4). Fails for a connected or an unknown worker.
+  // Retire a worker that is not connected: the hub no longer knows it.
+  // Fails for a connected or an unknown worker.
   rpc Decommission(DecommissionRequest) returns (DecommissionReply);
 }
 
@@ -387,9 +387,7 @@ message RelayStarted {
 // Where a producer's attach fetches the run's listener: the worker's
 // handoff socket, with this token. `fresh`: the run was staged afresh
 // (not resumed), so a listener attach holds is of a run now gone, unless
-// the token is one of its own. A client joining after it (an attach
-// reconnecting to the same hub) is replayed the latest fresh one and each
-// resume's after it, as published.
+// the token is one of its own.
 message RelayReady {
   bytes handoff_token = 1;
   bool fresh = 2;
@@ -410,31 +408,31 @@ message BuildRequest {
   repeated string input_paths = 6;
   string tmp_dir_in_sandbox = 7;
   string store_dir = 8;
-  // Grants network in the sandbox (fixed-output or __impure).
+  // Attach told the build fixed-output by its output path (build_json.rs).
   bool fixed_output = 9;
   // requiredSystemFeatures, resolved by attach from env or .attrs.json.
   repeated string required_features = 10;
   // __darwinAllowLocalNetworking
   bool local_networking = 11;
   // Nix's timeout and max-silent-time for the build, from build.json; 0
-  // is none. The worker counts them in the build's running time: not the
-  // time it waits for a worker or an agent, nor the time it is frozen.
+  // is none. The worker counts them in the build's running time, not in
+  // the time it waits for a worker.
   uint64 timeout_secs = 12;
   uint64 max_silent_secs = 13;
   // Whether the client's own Nix builds it when declined (canLocal), as
   // its build.json says, false with network; unset when Nix does not say.
   // Not part of the build.
   optional bool can_local = 14;
-  // Who asked for the build: the client a fair share is kept for
-  // (hub/placement/objective.rs). Its build.json's, else the nix-daemon
+  // Who asked for the build: build.json's client, else the nix-daemon
   // connection running attach. Not part of the build.
   optional string client = 15;
   // A producer's (builder-rpc-v0): 16 random bytes per attach process,
   // kept across its reconnects. Part of the build: another client's goal
   // never joins this one's run.
   bytes attach_id = 16;
-  // The hub acknowledged this attach's RelayStarted: the run reached the
-  // client. Not part of the build.
+  // A producer's resubmission: its run reached the client before (the hub
+  // acknowledged RelayStarted), so no fresh run of it may follow. Not part
+  // of the build; refused on any other build.
   bool relay_started = 17;
   // build.json's drvPath, where Nix writes it: logged and recorded only,
   // never in the key or admission. Not part of the build.

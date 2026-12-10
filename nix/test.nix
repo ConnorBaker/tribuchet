@@ -14,6 +14,7 @@
   nixDyndrv ? null,
 }:
 {
+  config,
   pkgs,
   lib,
   nodes,
@@ -45,6 +46,16 @@ let
   inherit (nodes.worker.virtualisation) cores;
   auto = nodes.worker.services.tribuchet-worker.agents == "auto";
   agents = if auto then cores + 1 else nodes.worker.services.tribuchet-worker.agents;
+  # A phase whose filter matches no test fails before any VM boots,
+  # instead of passing with "0 passed".
+  listed = lib.optionalString (!upstreamPhase) ''
+    import subprocess
+    listed = subprocess.run(
+        ["${tribuchet.e2eTests}/bin/tribuchet-e2e", "${phase}::", "--list"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    assert ": test\n" in listed, "no e2e test matches ${phase}::"
+  '';
   # evaluated here so the container closure can be pre-seeded into both
   # VM stores; the hub re-evaluates the same expression at test time
   nspawn = import ./nspawn-container.nix { nixpkgs = pkgs.path; };
@@ -57,16 +68,6 @@ let
     pkgs.stdenvNoCC
     nspawn.toplevel
   ];
-  # A phase whose filter matches no test fails before any VM boots,
-  # instead of passing with "0 passed".
-  listed = lib.optionalString (!upstreamPhase) ''
-    import subprocess
-    listed = subprocess.run(
-        ["${tribuchet.e2eTests}/bin/tribuchet-e2e", "${phase}::", "--list"],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    assert ": test\n" in listed, "no e2e test matches ${phase}::"
-  '';
 
 in
 {
@@ -86,7 +87,8 @@ in
   defaults.services.openssh.settings.LogLevel = "ERROR";
   defaults.services.journald.settings.Journal.MaxLevelConsole = lib.mkForce "notice";
   defaults.boot.kernelParams = [ "loglevel=4" ];
-  # on both nodes: the worker's own nix-daemon builds the stock reference
+  # On both nodes: the worker's own nix-daemon builds the reference
+  # that build_syscalls compares a build through tribuchet with.
   defaults.environment.etc."tt/syscalls.nix".text = ''
     { variant }:
     import ${./tests/syscalls.nix} {
@@ -113,6 +115,8 @@ in
         environment.systemPackages = [
           tribuchet
           pkgs.socat
+          # the lifecycle test reads the hub's build record
+          pkgs.sqlite
         ];
         networking.firewall.allowedTCPPorts = [
           7437
@@ -195,6 +199,8 @@ in
             bash = "${pkgs.bash}";
             coreutils = "${pkgs.coreutils}";
             hubIp = "${nodes.hub.networking.primaryIPAddress}";
+            workerIp = "${nodes.worker.networking.primaryIPAddress}";
+            workerIp6 = "${nodes.worker.networking.primaryIPv6Address}";
           }
         '';
         environment.etc."tt/fod-dns.nix".text = ''
@@ -209,24 +215,11 @@ in
             host = "fod-hosts.test";
           }
         '';
-        # --argstr state STATE: the worker state the e2e harness set up
-        environment.etc."tt/fod-ipv6.nix".text = ''
-          { state }:
-          import ${./tests/fod-ipv6.nix} {
-            bash = "${pkgs.bash}";
-            coreutils = "${pkgs.coreutils}";
-            hubIp = "${nodes.hub.networking.primaryIPAddress}";
-            inherit state;
-          }
-        '';
         environment.etc."tt/logbomb.nix".text = ''
           import ${./tests/logbomb.nix} { bash = "${pkgs.bash}"; }
         '';
         environment.etc."tt/memhog.nix".text = ''
           import ${./tests/memhog.nix} { bash = "${pkgs.bash}"; }
-        '';
-        environment.etc."tt/oomscore.nix".text = ''
-          import ${./tests/oomscore.nix} { bash = "${pkgs.bash}"; }
         '';
         environment.etc."tt/drain.nix".text = ''
           import ${./tests/drain.nix} { bash = "${pkgs.bash}"; }
@@ -234,12 +227,22 @@ in
         environment.etc."tt/reload.nix".text = ''
           import ${./tests/reload.nix} { bash = "${pkgs.bash}"; }
         '';
+        environment.etc."tt/cancel.nix".text = ''
+          import ${./tests/cancel.nix} {
+            bash = "${pkgs.bash}";
+            name = "cancel";
+            seconds = 60;
+          }
+        '';
         environment.etc."tt/kept.nix".text = ''
           import ${./tests/cancel.nix} {
             bash = "${pkgs.bash}";
             name = "kept";
             seconds = 150;
           }
+        '';
+        environment.etc."tt/fill.nix".text = ''
+          import ${./tests/fill.nix} { bash = "${pkgs.bash}"; }
         '';
         environment.etc."tt/stop.nix".text = ''
           import ${./tests/stop.nix} { bash = "${pkgs.bash}"; }
@@ -255,6 +258,9 @@ in
         '';
         environment.etc."tt/ca.nix".text = ''
           import ${./tests/ca.nix} { bash = "${pkgs.bash}"; }
+        '';
+        environment.etc."tt/sources.nix".text = ''
+          import ${./tests/sources.nix} { bash = "${pkgs.bash}"; }
         '';
         environment.etc."tt/impure.nix".text = ''
           import ${./tests/impure.nix} { bash = "${pkgs.bash}"; }
@@ -297,7 +303,8 @@ in
               systems = config.services.tribuchet-hub.externalBuilders.systems;
               program = pkgs.writeShellScript "tt-attach" ''
                 set -e
-                cp "$1" "$(mktemp /var/lib/tt-buildjson/XXXXXX)"
+                ${lib.getExe' pkgs.coreutils "cp"} "$1" \
+                  "$(${lib.getExe' pkgs.coreutils "mktemp"} /var/lib/tt-buildjson/XXXXXX)"
                 exec ${lib.getExe' tribuchet "tribuchet"} attach "$1" \
                   --socket ${config.services.tribuchet-hub.socketPath}
               '';
@@ -309,12 +316,7 @@ in
       };
 
     worker =
-      {
-        config,
-        pkgs,
-        nodes,
-        ...
-      }:
+      { pkgs, nodes, ... }:
       {
         # Resolvable only via /etc/hosts; the FOD-via-files subtest
         # fetches the hub through this name.
@@ -336,31 +338,8 @@ in
         };
         systemd.tmpfiles.rules = [ "d /var/lib/dnsmasq-fod 0755 root root -" ];
         networking.nameservers = [ "127.0.0.1" ];
-        # Link-local IPv6 only: no IPv6 default route or global address
-        # until the e2e harness adds them. QEMU's user-mode network would
-        # advertise a default route, and the test VLAN's /64 on eth1 is
-        # an address of its own, so the worker gets neither and talks to
-        # the hub over IPv4.
-        #
-        # mkForce replaces qemu-vm.nix's definition, which differs from
-        # this one only by the forwardPorts and restrictNetwork options it
-        # splices in; the assertion keeps both unused here.
-        virtualisation.qemu.networkingOptions = lib.mkForce [
-          "-net nic,netdev=user.0,model=virtio"
-          "-netdev user,id=user.0,ipv6=off,\"$QEMU_NET_OPTS\""
-        ];
-        assertions = [
-          {
-            assertion = config.virtualisation.forwardPorts == [ ] && !config.virtualisation.restrictNetwork;
-            message = "the worker's networkingOptions drop forwardPorts and restrictNetwork";
-          }
-        ];
-        # The test framework sets the VLAN address, and the hosts entry
-        # other nodes get for it, at normal priority.
-        networking.interfaces.eth1.ipv6.addresses = lib.mkForce [ ];
-        networking.primaryIPv6Address = lib.mkForce "";
-        # The stock reference of build_syscalls: Nix since 2.35, as the
-        # farm runs, also answers the *listxattr calls ENOTSUP.
+        # The reference of build_syscalls: Nix answers the three
+        # listxattr calls ENOTSUP only since 2.35.
         nix.package = pkgs.nixVersions.latest;
         # Private store image instead of the shared host store, so input
         # paths the worker lacks really travel over the wire.
@@ -381,12 +360,19 @@ in
         ];
         services.tribuchet-worker = {
           enable = true;
+          # the generator's fixed count in one phase, as many as "auto";
+          # a default, so a phase may set its own count (history: 3)
+          agents = lib.mkDefault (if phase == "lifecycle" then 2 else "auto");
           package = tribuchet;
           keyFile = "/etc/tribuchet/tls/worker.key";
           settings = {
             hub = "https://hub:7437";
             cert = "/etc/tribuchet/tls/worker.crt";
             ca-cert = "/etc/tribuchet/tls/ca.crt";
+            # a declared limit (a lost key runs alone here): the driver's
+            # bound on the whole test, which no build outlives; a default,
+            # so a phase may set a shorter one (held: 600)
+            build-timeout-secs = lib.mkDefault config.globalTimeout;
             max-log-size = 1048576;
             # 2 GiB, exceeded only by the memhog subtest
             build-memory-max-bytes = 2147483648;
@@ -398,7 +384,7 @@ in
                 dst = "any";
                 ports = [ "8766" ];
               }
-              # the FOD subtests fetch from the hub on the test VLAN
+              # the hub's address is private: only a rule opens it
               {
                 action = "allow";
                 dst = "private";
@@ -432,6 +418,33 @@ in
             worker.succeed(f"cat > /etc/tribuchet/tls/{f} << 'PEMEOF'\n{pem}PEMEOF")
         worker.succeed("chmod 600 /etc/tribuchet/tls/worker.key")
 
+    with subtest("each agent's user"):
+        # The generator wrote userdb records at boot that resolve by
+        # name and by id, before any agent started.
+        users = worker.succeed(
+            "id -un 1325400062; id -gn 1325400062; id -u tribuchet-agent-2;"
+            " getent group tribuchet-agent-2 | cut -d: -f1,3"
+        )
+        assert users.split() == [
+            "tribuchet-agent-2",
+            "tribuchet-agent-2",
+            "1325400062",
+            "tribuchet-agent-2:1325400062",
+        ], users
+
+    with subtest("the worker refuses to start without its agents' users"):
+        # the check runs after user lookups are up
+        after = worker.succeed("systemctl show tribuchet-worker.service -P After")
+        assert "nss-user-lookup.target" in after.split(), after
+        worker.succeed("mv /run/userdb/tribuchet-agent-1.user /run/")
+        worker.succeed("systemctl start --no-block tribuchet-worker")
+        worker.wait_until_succeeds(
+            "journalctl -u tribuchet-worker | grep -q 'not in passwd: .* systemd 249 or later with systemd (nss-systemd)'"
+        )
+        worker.succeed("systemctl stop tribuchet-worker")
+        worker.succeed("mv /run/tribuchet-agent-1.user /run/userdb/")
+        worker.succeed("systemctl reset-failed tribuchet-worker")
+
     with subtest("worker registers at hub over mTLS"):
         hub.succeed("systemctl start tribuchet-hub.socket")
         hub.succeed("systemctl start tribuchet-hub")
@@ -441,25 +454,43 @@ in
             "grep -E '^Max open files +1048576 +1048576 ' /proc/$(systemctl show -P MainPID tribuchet-hub)/limits"
         )
         worker.succeed("systemctl start tribuchet-worker")
-        # agents = "auto": the generator made one agent socket per core and
-        # a spare, and the hub has the worker's max-jobs, one per core
+        # The worker's first query starts each agent as its own user.
+        worker.wait_until_succeeds(
+            "test \"$(stat -c '%U %G %u %g' /var/lib/tribuchet/a1)\" = "
+            "'tribuchet-agent-1 tribuchet-agent-1 1325400063 1325400063'"
+        )
+        # what DynamicUser implied for the agents and they keep
+        confined = worker.succeed(
+            "systemctl show tribuchet-agent@1.service -p PrivateTmp -p RemoveIPC"
+            " -p ProtectSystem -p ProtectHome -p NoNewPrivileges"
+        )
+        assert sorted(confined.split()) == [
+            "NoNewPrivileges=yes",
+            "PrivateTmp=yes",
+            "ProtectHome=read-only",
+            "ProtectSystem=strict",
+            "RemoveIPC=yes",
+        ], confined
+        # the generator made one agent socket per core and a spare, or the
+        # phase's count (the lifecycle phase's 2); the hub has the
+        # worker's max-jobs, one per core
         worker.succeed(
             # one unit per call: with several, is-active succeeds if any is
             "systemctl is-active tribuchet-agent@1.socket && systemctl is-active tribuchet-agent@${toString agents}.socket"
         )
         worker.fail("systemctl is-active tribuchet-agent@${toString (agents + 1)}.socket")
-        # `grep -c`, not `grep -q`: an early exit would SIGPIPE journalctl
-        # and, under the driver's pipefail, fail on a line that is there.
         hub.wait_until_succeeds(
-            "[ $(journalctl -u tribuchet-hub | grep -c 'worker registered') -gt 0 ]"
+            "journalctl -u tribuchet-hub | grep -q 'worker registered'"
         )
-        ${lib.optionalString auto ''hub.wait_until_succeeds("[ $(printf 'GET /workers HTTP/1.0\\r\\n\\r\\n' | socat - TCP:127.0.0.1:9437 | grep -c '\"max_jobs\": ${toString cores},') -gt 0 ]", timeout=60)''}
+        # the worker reports this VM's cores
+        hub.succeed("journalctl -u tribuchet-hub | grep 'worker registered' | grep -cw 'cores=${toString cores}'")
         # The startup sweep activates every agent. Idle ones exit again so
         # they do not pin the binary they were started with.
         worker.wait_until_succeeds(
             "test $(systemctl list-units --state=active --no-legend 'tribuchet-agent@*.service' | wc -l) = 0",
             timeout=30,
         )
+        ${lib.optionalString auto ''hub.wait_until_succeeds("[ $(printf 'GET /workers HTTP/1.0\\r\\n\\r\\n' | socat - TCP:127.0.0.1:9437 | grep -c '\"max_jobs\": ${toString cores},') -gt 0 ]", timeout=60)''}
         # agent 1's state dir: its own, traverse-only for the worker and the uid block
         worker.wait_until_succeeds(
             "test \"$(stat -c '%a %U %G' /var/lib/tribuchet/a1)\" = '711 tribuchet-agent-1 tribuchet-agent-1'",
@@ -480,7 +511,6 @@ in
         "TT_SSH_CONFIG": "${pkgs.systemd}/lib/systemd/ssh_config.d/20-systemd-ssh-proxy.conf",
         "TT_HUB_SOCK": str(hub.vsock_host),
         "TT_WORKER_SOCK": str(worker.vsock_host),
-        "TT_SHARED": str(hub.shared_dir),
         "TT_BASH": "${pkgs.bash}",
     })
     e2e = "${tribuchet.e2eTests}/bin/tribuchet-e2e"

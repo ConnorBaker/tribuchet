@@ -3,9 +3,11 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::num::NonZero;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Instant;
+
+use std::os::fd::{AsRawFd, OwnedFd};
 
 use super::super::resume::{OutChunk, PackedOutput};
 use super::super::sandbox;
@@ -18,11 +20,21 @@ use crate::proto::MAX_NAR_BYTES;
 pub(in crate::worker) fn pack_outputs(
     dir: &Path,
     spec: &sandbox::SandboxSpec,
+    pack_root: Option<&OwnedFd>,
     deadline: Option<Instant>,
 ) -> Result<Vec<PackedOutput>> {
     let mut packed = Vec::new();
     for scratch in &spec.outputs {
-        let host_path = sandbox::output_host_path(spec, scratch);
+        let host_path = match pack_root {
+            // The mount clones spec.root, so the same relative path
+            // reaches the output with the worker as apparent owner.
+            Some(fd) => PathBuf::from(format!(
+                "/proc/self/fd/{}/{}",
+                fd.as_raw_fd(),
+                scratch.trim_start_matches('/')
+            )),
+            None => sandbox::output_host_path(spec, scratch),
+        };
         // lstat: a symlink output whose target only resolves inside
         // the sandbox is still a valid output.
         if host_path.symlink_metadata().is_err() {
@@ -120,5 +132,31 @@ impl FrameWriter {
             self.off += frame.len() as u64;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::errors::chain;
+
+    /// Packing past its deadline ends as timed out; packing has no
+    /// deadline where the build had no limit.
+    #[test]
+    fn packing_ends_at_its_deadline_and_has_none_without_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = dir.path().join("out");
+        fs::create_dir(&host).unwrap();
+        fs::write(host.join("data"), "data\n").unwrap();
+        let frames = dir.path().join("out.frames");
+        let pack = |deadline| {
+            let packed = pack_one_nar(&host, &frames, deadline);
+            packed.map(|chunks| chunks.len()).map_err(|e| chain(&e))
+        };
+        let late = pack(Some(Instant::now())).unwrap_err();
+        assert!(late.contains("build timed out"), "late: {late}");
+        assert_eq!(pack(None), Ok(1), "packing with no deadline");
     }
 }

@@ -149,7 +149,7 @@ impl Policy {
             .collect()
     }
 
-    /// The leader that last kept every CPU busy, if one did since.
+    /// The leader keeping every CPU busy at the last sample, if one did.
     pub(super) fn leader(&self) -> Option<&str> {
         self.saturated.as_ref().map(|(k, _)| k.as_str())
     }
@@ -174,10 +174,12 @@ mod tests {
     /// Changes, then this many 200 ms samples, and the actions over them:
     /// "+k" freezes k, "-k" thaws it.
     type Step = (&'static [Set], u64, &'static str);
-    const LF: &[(&str, u64, u32)] = &[("lead", 0, L), ("follow", 1, 6)];
+    /// Builds (key, start, runnable threads, its mean alike).
+    type Builds = &'static [(&'static str, u64, u32)];
+    const LF: Builds = &[("lead", 0, L), ("follow", 1, 6)];
 
-    /// Builds (key, start, runnable threads, its mean alike) and steps.
-    const TRACES: &[(&[(&str, u64, u32)], &[Step])] = &[
+    /// Builds and steps.
+    const TRACES: &[(Builds, &[Step])] = &[
         // The follower freezes once the leader filled every CPU for 5 s.
         (LF, &[(&[], 20, ""), (&[], 10, "+follow")]),
         // A burst of 23 threads (a JVM's GC) raises the mean to 5.4 for a
@@ -253,13 +255,35 @@ mod tests {
                 (&[Ends("lead")], 1, "-follow"),
             ],
         ),
+        // Between the two marks a leader keeps its phase and leads on; at
+        // the lower one it is serial, and its follower is thawed to lead.
+        (
+            LF,
+            &[
+                (&[], 30, "+follow"),
+                (&[Load("lead", L, 3.0)], 10, ""),
+                (&[Load("lead", L, 2.0)], 1, "-follow"),
+            ],
+        ),
+        // A thaw holds off the freeze of another build too: one parallel
+        // for 5 s by then waits until 5 s after the thaw.
+        (
+            &[("lead", 0, L), ("f1", 1, 6), ("f2", 2, 1)],
+            &[
+                (&[], 30, "+f1"),
+                (&[Load("f2", 6, 6.0)], 10, ""),
+                (&[Ineligible("f1")], 1, "-f1"),
+                (&[], 24, ""),
+                (&[], 1, "+f2"),
+            ],
+        ),
     ];
 
     #[test]
     fn every_trace_acts_as_the_table_says() {
         for (row, (builds, steps)) in TRACES.iter().enumerate() {
-            let (mut p, mut t) = (Policy::new(L), Instant::now());
-            let mut b: Vec<Build> = (builds.iter())
+            let (mut policy, mut now) = (Policy::new(L), Instant::now());
+            let mut all: Vec<Build> = (builds.iter())
                 .map(|&(key, order, n)| Build {
                     key,
                     order,
@@ -273,21 +297,21 @@ mod tests {
                 for set in sets {
                     match *set {
                         Load(k, n, mean) => {
-                            let x = b.iter_mut().find(|x| x.key == k).unwrap();
+                            let x = all.iter_mut().find(|x| x.key == k).unwrap();
                             (x.runnable, x.mean) = (n, mean);
                         }
                         Ineligible(k) => {
-                            b.iter_mut().find(|x| x.key == k).unwrap().eligible = false
+                            all.iter_mut().find(|x| x.key == k).unwrap().eligible = false;
                         }
-                        Ends(k) => b.retain(|x| x.key != k),
+                        Ends(k) => all.retain(|x| x.key != k),
                     }
                 }
                 let mut got = Vec::new();
                 for _ in 0..samples {
-                    t += Duration::from_millis(200);
-                    for a in p.step(t, &b) {
+                    now += Duration::from_millis(200);
+                    for a in policy.step(now, &all) {
                         let frozen = matches!(a, Action::Freeze(_));
-                        b.iter_mut().find(|x| x.key == a.key()).unwrap().frozen = frozen;
+                        all.iter_mut().find(|x| x.key == a.key()).unwrap().frozen = frozen;
                         got.push(format!("{}{}", if frozen { '+' } else { '-' }, a.key()));
                     }
                 }

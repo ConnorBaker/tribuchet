@@ -26,20 +26,24 @@ mod canlocal;
 mod client;
 mod daemon;
 mod dyndrv;
-mod fod_ipv6;
+mod fod;
+mod frozen;
 mod harness;
 mod held;
 mod history;
+mod kept;
+mod limits;
 mod oom;
 mod pairs;
 mod spread;
 mod syscalls;
 
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use harness::{
-    Node, assert_journal, bash, build_grep, count, fail, journal, more_than, run, succeed,
-    succeed_t, wait_journal, wait_until_succeeds, write_echo_deriv, write_file,
+    Node, assert_journal, bash, build_grep, count, fail, run, succeed, succeed_t, wait_journal,
+    wait_until_succeeds, write_echo_deriv, write_file,
 };
 
 #[test]
@@ -179,6 +183,8 @@ fn build_singleuid() {
     // the builder ran on a leased uid, not as the worker user
     let worker_uid = succeed(Node::Worker, "id -u tribuchet");
     assert_ne!(backing_uid, worker_uid.trim(), "{out}");
+    // a build runs at OOM score 0 and cannot lower it
+    assert!(out.contains("adj=0 lower=refused"), "{out}");
 }
 
 #[test]
@@ -196,6 +202,28 @@ fn build_ca() {
     build_grep("/etc/tt/ca.nix", "ca-ok");
 }
 
+/// The hub asks its daemon which inputs the build consumed by content
+/// and logs the digest of their sorted paths as it learns the run.
+#[test]
+fn build_sources() {
+    build_grep("/etc/tt/sources.nix", "sources-ok");
+    let paths = succeed(
+        Node::Hub,
+        "nix-instantiate --eval --strict --json -E \
+         'let d = import /etc/tt/sources.nix; in [ d.text d.fixed.outPath ]' \
+         | tr -d '[]\"' | tr , '\\n' | LC_ALL=C sort",
+    );
+    let digest = succeed(
+        Node::Hub,
+        &format!("printf %s '{}' | sha256sum | cut -d' ' -f1", paths.trim()),
+    );
+    let read = format!(
+        "run learned by its content-addressed inputs.*{}",
+        digest.trim()
+    );
+    wait_journal(Node::Hub, "tribuchet-hub", &read, 30);
+}
+
 #[test]
 fn build_impure() {
     // nix-build cannot print impure output paths, so use nix build.
@@ -205,6 +233,32 @@ fn build_impure() {
          -f /etc/tt/impure.nix --no-link --print-out-paths",
     );
     succeed(Node::Hub, &format!("grep -q impure-ok {}", out.trim()));
+}
+
+#[test]
+fn build_kvm() {
+    if run(Node::Worker, "test -e /dev/kvm").code == 0 {
+        build_grep("/etc/tt/kvm.nix", "kvm-ok");
+    } else {
+        // No worker serves the kvm feature and the hub cannot build it
+        // locally, so the declined build (exit 222) fails.
+        let err = fail(Node::Hub, "nix-build /etc/tt/kvm.nix --no-out-link 2>&1");
+        assert!(err.contains("exit code 222"), "{err}");
+    }
+}
+
+#[test]
+fn build_kvm_emulated() {
+    // An emulated system must not inherit the host's kvm feature.
+    let err = fail(
+        Node::Hub,
+        "nix-build /etc/tt/kvm-emulated.nix --no-out-link 2>&1",
+    );
+    assert!(err.contains("exit code 222"), "{err}");
+    // The hub's note is in the failed build's log.
+    let note = "worker builds for system aarch64-linux with the required features kvm";
+    assert!(err.contains(note), "{err}");
+    canlocal::declined("tt-kvm.*aarch64-linux", "aarch64-linux", false);
 }
 
 /// build-memory-max-bytes OOM-kills the builder, exit code 137, and
@@ -226,84 +280,6 @@ fn build_logbomb() {
         "nix-build /etc/tt/logbomb.nix --no-out-link 2>&1",
     );
     assert!(err.contains("exceeded the limit"), "{err}");
-}
-
-/// The fixed-output subtests share the hub's fodsrv and the worker's dnsmasq,
-/// the DNS variant restarts dnsmasq and the IPv6 ones change the worker's
-/// routes, so keep them in one test in the original order rather than racing
-/// tasks on shared network state.
-#[test]
-fn build_fod() {
-    // FOD source on the hub, fetched by the isolated sandbox through presto-pasta.
-    succeed(
-        Node::Hub,
-        "mkdir -p /srv/fod && echo hello-fod > /srv/fod/data",
-    );
-    succeed(
-        Node::Hub,
-        "systemd-run --unit=fodsrv socat -U TCP-LISTEN:8765,fork,reuseaddr OPEN:/srv/fod/data,rdonly",
-    );
-    wait_until_succeeds(
-        Node::Hub,
-        "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8765'",
-        30,
-    );
-    // A loopback service on the worker that must NOT be reachable from the
-    // isolated sandbox.
-    succeed(
-        Node::Worker,
-        "systemd-run --unit=loopsrv python3 -m http.server 9999 --bind 127.0.0.1",
-    );
-    wait_until_succeeds(
-        Node::Worker,
-        "timeout 1 bash -c 'exec 3<>/dev/tcp/127.0.0.1/9999'",
-        30,
-    );
-
-    // A second hub listener on a port the worker's fod-network policy
-    // denies; reachable from the worker's host netns, not the sandbox.
-    succeed(
-        Node::Hub,
-        "systemd-run --unit=fodsrv2 socat -U TCP-LISTEN:8766,fork,reuseaddr OPEN:/srv/fod/data,rdonly",
-    );
-    wait_until_succeeds(
-        Node::Worker,
-        "timeout 1 bash -c 'exec 3<>/dev/tcp/hub/8766'",
-        30,
-    );
-
-    // 1) fetch via the hub's IP, isolated from the worker's loopback socket
-    build_grep("/etc/tt/fod.nix", "hello-fod");
-    // 1a) --check runs it at another path, not told fixed-output: without
-    // network its output mismatches its hash, and its log says why.
-    let err = fail(Node::Hub, "nix-build /etc/tt/fod.nix --check 2>&1");
-    assert!(
-        err.contains("not at a path it derives from the outputHash"),
-        "{err}"
-    );
-
-    // 1b) fod-network policy: denied port unreachable, allowed port works
-    build_grep("/etc/tt/fod-policy.nix", "hello-fod");
-
-    // 2) resolve fod-hosts.test via the worker's /etc/hosts (files source)
-    succeed(Node::Worker, "grep -q fod-hosts.test /etc/hosts");
-    build_grep("/etc/tt/fod-hosts.nix", "hello-fod");
-
-    // 3) resolve fod-dns.test only via dnsmasq, through presto-pasta's DNS forwarder
-    let hubip = succeed(Node::Worker, "getent hosts hub | awk '{print $1}'")
-        .trim()
-        .to_string();
-    succeed(
-        Node::Worker,
-        &format!("echo '{hubip} fod-dns.test' > /var/lib/dnsmasq-fod/fod.hosts"),
-    );
-    succeed(Node::Worker, "systemctl restart dnsmasq");
-    wait_until_succeeds(Node::Worker, "getent hosts fod-dns.test", 30);
-    fail(Node::Worker, "grep -q fod-dns.test /etc/hosts");
-    build_grep("/etc/tt/fod-dns.nix", "hello-fod");
-
-    // 4) and 5): the worker's IPv6 states.
-    fod_ipv6::states();
 }
 
 #[test]
@@ -348,6 +324,18 @@ fn lifecycle() {
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
 
+    // --- a client's timeout and max-silent-time are the worker's to count --
+    limits::client_limits();
+
+    // --- the time a build's cgroup is frozen is not its running time ------
+    frozen::frozen_time();
+
+    // --- the oldest parallel build leads; the younger is frozen behind it --
+    arbiter::the_oldest_parallel_build_leads();
+
+    // --- no freeze outlives the worker that made it -----------------------
+    arbiter::no_freeze_outlives_its_worker();
+
     // --- hub restart: socket activation keeps clients connectable ---------
     succeed(Node::Hub, "systemctl restart tribuchet-hub");
     let out = succeed(
@@ -358,6 +346,14 @@ fn lifecycle() {
         Node::Hub,
         &format!("grep -q 'lifecycle-payload built-remotely' {}", out.trim()),
     );
+
+    // --- the build record keeps the first build across the restart --------
+    let rows = succeed(
+        Node::Hub,
+        "sqlite3 /var/lib/tribuchet/record.sqlite \
+         \"SELECT count(*) FROM result WHERE name = 'tt-life-build' AND exit_code = 0\"",
+    );
+    assert_eq!(rows.trim(), "1", "the build record lost the first build");
 
     // --- restart hub + restart worker mid-build cancels nothing -----------
     let assigned = count(Node::Worker, "tribuchet-worker", "build assigned");
@@ -449,85 +445,59 @@ fn lifecycle() {
     assert_journal(Node::Worker, "tribuchet-worker", "max_jobs: 3");
 
     // --- a build held from before a hub restart runs to completion ------
-    // Held by key on the worker across a hub restart, a build whose client
-    // went is never given up, though work waits for its slot, and a client
-    // asking 60 s later joins it (hub/tests/clientless_farm.rs; the other
-    // cases are clientless*.rs's).
-    // kept's dispatches as a new build
-    let fresh = || {
-        let cmd = format!(
-            "{} | grep 'dispatching build' | grep tt-kept | grep -c resumed=false || true",
-            journal("tribuchet-hub")
-        );
-        succeed(Node::Hub, &cmd).trim().parse::<i64>().unwrap()
-    };
-    let dispatched = fresh();
-    let resumed = count(Node::Worker, "tribuchet-worker", "build resumed");
-    let cancels = count(Node::Hub, "tribuchet-hub", "cancelling");
+    kept::a_held_build_runs_to_completion();
+
+    // --- killing the client cancels the build once another build waits ----
     succeed(
         Node::Hub,
-        "systemd-run --unit=kept1 bash -lc 'nix-build /etc/tt/kept.nix --no-out-link'",
+        "systemd-run --unit=cancelbuild bash -lc 'nix-build /etc/tt/cancel.nix --no-out-link'",
     );
-    wait_until_succeeds(Node::Worker, "pgrep -f 'kept-marker-runnin[g]'", 60);
-    succeed(Node::Hub, "systemctl kill --signal=SIGKILL kept1");
-    let registered = count(Node::Hub, "tribuchet-hub", "worker registered");
-    succeed(Node::Hub, "systemctl restart tribuchet-hub");
-    wait_until_succeeds(
+    // bracket trick: do not match the pgrep wrapper's own cmdline
+    wait_until_succeeds(Node::Worker, "pgrep -f 'cancel-marker-runnin[g]'", 60);
+    // max-jobs 3 is capped at the worker's two agents: two slots. The
+    // worker asks for its free slot plus one look-ahead build, and the
+    // hub, counting no build in flight, may send one more (see
+    // fill.nix); the fourth fill build then waits in the hub's queue, so
+    // the hub gives up the build nobody follows.
+    succeed(
         Node::Hub,
-        &more_than("tribuchet-hub", "worker registered", registered),
-        90,
+        "systemd-run --unit=fillbuild bash -lc \
+         'nix-build /etc/tt/fill.nix --no-out-link --max-jobs 4 && touch /tmp/fill.ok'",
     );
-    // Work for each other slot and one more, 60 s each.
-    let cancel = succeed(
-        Node::Hub,
-        "grep -o '/nix/store/[^ ]*-cancel.nix' /etc/tt/kept.nix",
-    );
-    for w in ["w1", "w2", "w3"] {
-        let expr = format!(
-            "import {} {{ bash = \"{}\"; name = \"{w}\"; seconds = 60; }}",
-            cancel.trim(),
-            bash()
-        );
-        write_file(Node::Hub, &format!("/root/{w}.nix"), &expr);
-        succeed(
-            Node::Hub,
-            &format!("systemd-run --unit={w} nix-build /root/{w}.nix"),
-        );
-    }
-    succeed(Node::Hub, "sleep 30");
-    let runs = |w: &str| run(Node::Worker, &format!("pgrep -f '{w}-marker-runnin[g]'")).code == 0;
-    assert!(
-        ["w1", "w2", "w3"].iter().any(|w| !runs(w)),
-        "no work waited"
-    );
-    succeed(Node::Hub, "sleep 30");
-    succeed(Node::Worker, "pgrep -f 'kept-marker-runnin[g]'");
-    let out = succeed_t(Node::Hub, "nix-build /etc/tt/kept.nix --no-out-link", 180);
-    succeed(Node::Hub, &format!("grep -q kept-done {}", out.trim()));
-    assert_eq!(fresh(), dispatched + 1, "kept ran again");
-    assert_eq!(
-        count(Node::Worker, "tribuchet-worker", "build resumed"),
-        resumed + 1,
-        "not resumed"
-    );
-    assert_eq!(
-        count(Node::Hub, "tribuchet-hub", "cancelling"),
-        cancels,
-        "given up"
-    );
-    let idle = "! systemctl is-active -q w1 w2 w3";
-    wait_until_succeeds(Node::Hub, idle, 120);
+    wait_until_succeeds(Node::Worker, "pgrep -f 'fill-marker-runnin[g]'", 60);
+    succeed(Node::Hub, "systemctl kill --signal=SIGKILL cancelbuild");
+    wait_until_succeeds(Node::Worker, "! pgrep -f 'cancel-marker-runnin[g]'", 60);
+    assert_journal(Node::Hub, "tribuchet-hub", "cancelling build");
+    wait_until_succeeds(Node::Hub, "test -f /tmp/fill.ok", 120);
+
+    // --- the cancelled derivation builds fine when asked again ------------
+    let out = succeed_t(Node::Hub, "nix-build /etc/tt/cancel.nix --no-out-link", 120);
+    succeed(Node::Hub, &format!("grep -q cancel-done {}", out.trim()));
 
     // --- concurrent builds share one worker session (quiet slot) ----------
+    // Each build writes its start and end on the worker's clock: the two
+    // overlapped iff each began before the other ended, however long the
+    // machine took (a failure names the wall time, which decides nothing).
     let t0 = Instant::now();
-    succeed(
+    let spans = succeed(
         Node::Hub,
-        "nix-build /etc/tt/par.nix --no-out-link --max-jobs 2",
+        "outs=$(nix-build /etc/tt/par.nix --no-out-link --max-jobs 2); cat $outs",
     );
     let elapsed = t0.elapsed().as_secs();
+    let span = |l: &str| {
+        let t: Vec<f64> = l
+            .split_whitespace()
+            .filter_map(|t| t.parse().ok())
+            .collect();
+        (t.len() == 2).then(|| (t[0], t[1]))
+    };
+    let spans: Vec<_> = spans.lines().map(span).collect();
+    let [Some((a0, a1)), Some((b0, b1))] = spans[..] else {
+        panic!("not two builds' spans: {spans:?}");
+    };
     assert!(
-        elapsed < 27,
-        "builds did not overlap: {elapsed}s (serial would be >=30s)"
+        a0 < b1 && b0 < a1,
+        "builds did not overlap in {elapsed}s: {spans:?}"
     );
 
     // --- finished builds leave no leased cgroup behind ---------------------
@@ -536,9 +506,9 @@ fn lifecycle() {
     wait_until_succeeds(Node::Worker, no_build_cgroups, 60);
 
     // --- stopping the worker mid-build leaves the build running -----------
-    // KillMode=process. The hub holds the job while no capable worker
-    // is connected and hands it back to the restarted worker by key.
-    // The retry loop only matters if the client fails anyway.
+    // KillMode=process. The hub fails the job while no capable worker
+    // is connected, so the client retries until the resubmission
+    // dedupes onto the surviving build.
     let adopted = count(Node::Worker, "tribuchet-worker", "adopted running build");
     succeed(
         Node::Hub,
@@ -548,10 +518,18 @@ fn lifecycle() {
     wait_until_succeeds(Node::Worker, "pgrep -f 'stop-marker-runnin[g]'", 60);
 
     // --- no worker: build is declined and falls back to a local build -----
+    let gone = count(Node::Hub, "tribuchet-hub", "worker disconnected worker=");
+    let fails = count(Node::Hub, "tribuchet-hub", "failing queued build");
     succeed(Node::Worker, "systemctl stop tribuchet-worker");
     succeed(Node::Worker, "pgrep -f 'stop-marker-runnin[g]'");
-    // Let the hub observe the session tear down so it no longer counts capable.
-    succeed(Node::Hub, "sleep 3");
+    // The hub logs this once it no longer counts the session capable.
+    wait_until_succeeds(
+        Node::Hub,
+        &format!(
+            "[ $(journalctl -u tribuchet-hub | grep -c 'worker disconnected worker=') -gt {gone} ]"
+        ),
+        60,
+    );
     write_echo_deriv(
         "/root/fallback.nix",
         "tt-fallback-build",
@@ -567,6 +545,12 @@ fn lifecycle() {
     canlocal::declined("tt-fallback-build", "x86_64-linux", true);
 
     // --- the restarted worker re-adopts and delivers the stopped build ----
+    // Once the hub has failed the stopped build's job, so its client resubmits.
+    wait_until_succeeds(
+        Node::Hub,
+        &format!("[ $(journalctl -u tribuchet-hub | grep -c 'failing queued build') -gt {fails} ]"),
+        60,
+    );
     succeed(Node::Worker, "systemctl start tribuchet-worker");
     wait_journal(Node::Hub, "tribuchet-hub", "worker registered", 60);
     wait_until_succeeds(Node::Hub, "test -f /tmp/stop.ok", 120);

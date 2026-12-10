@@ -2,7 +2,7 @@
 //! each failure on the wire is, against fake daemons that speak Nix's
 //! protocol 1.37 (texts as Nix 7587788 sends them, colour codes and
 //! all); and what a run of failed attempts comes to, against a fake
-//! journal. hub/tests/daemon.rs shows a staging build uses both.
+//! journal. staging/daemon_tests.rs shows a build's query keeps to both.
 
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
@@ -10,14 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use harmonia_store_path::StoreDir;
-use harmonia_store_remote::DaemonStore as _;
+use harmonia_store_remote::{DaemonStore as _, PoolConfig};
 use tokio::time::Instant;
 
+use super::fake::{Daemon, hub_scripted, hub_with, job};
 use super::*;
-use crate::hub::state::Replay;
-use crate::hub::tests::fake_daemon::{Daemon, hub_with};
-use crate::hub::tests::job;
-use crate::proto::{AttachEvent, DECLINE_EXIT_CODE, attach_event};
+use crate::proto::{AttachEvent, attach_event};
 use Failure::{Closed, Dropped, Refused, Retried, Unknown, Unspoken};
 
 /// The class of the first failure a daemon behaving as `daemon` gives:
@@ -68,10 +66,9 @@ async fn each_failure_on_the_wire_has_its_class() {
         assert_eq!(first_failure(daemon).await, class, "row {n}");
     }
     // No daemon listening, as while it restarts: waited on.
-    let down = HubState::for_test(Duration::ZERO)
-        .daemon_pool
-        .acquire()
-        .await;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = ConnectionPool::new(dir.path().join("no-daemon.sock"), PoolConfig::default());
+    let down = pool.acquire().await;
     assert_eq!(down.err().map(|e| classify(&e)), Some(Retried));
 }
 
@@ -85,17 +82,12 @@ const WHAT: &str = "what the attempt saw";
 /// The request every attempt but a connect's is made for.
 const P: &str = "p";
 
+/// The attempt at which a run fails and what its error says; None if
+/// it waits.
+type Verdict = Option<(usize, &'static str)>;
+
 /// A run that never fails: the build waits.
-const WAITS: Option<(usize, &str)> = None;
-
-/// A run that reaches θ with a count, no fact (cut-over 10): it never
-/// fails, and its client, whose Nix builds the key, is declined.
-const DECLINES: Option<(usize, &str)> = Some((0, ""));
-
-/// A run that fails at attempt `n`, its error saying `says`.
-fn fails(n: usize, says: &str) -> Option<(usize, &str)> {
-    Some((n, says))
-}
+const WAITS: Verdict = None;
 
 /// `k` attempts failing as `class` at `request`, the journal silent.
 fn n_of(class: Failure, request: &'static str, k: usize) -> Vec<Attempt> {
@@ -104,9 +96,8 @@ fn n_of(class: Failure, request: &'static str, k: usize) -> Vec<Attempt> {
 
 /// A wait fails at the attempt that brings run(c, r) to θ(c), saying why:
 /// θ is 1 for a refusal, an unspeakable handshake, a close the journal
-/// says refused the hub's user. At 2 unknown messages, or 3 drops the
-/// journal tells of as crashes, counts and no fact, it declines its client
-/// whose Nix builds the key and waits on. Else it waits, its clients told once. A
+/// says refused the hub's user; 2 for an unknown message; 3 for a drop the
+/// journal tells of as a crash. Else it waits, its clients told once. A
 /// run is one class on one request in a row (an unexplained drop breaks
 /// it); a crash line counts once, and only once its attempt began.
 #[tokio::test(start_paused = true)]
@@ -132,13 +123,14 @@ async fn a_run_of_failures_comes_to_its_verdict() {
     let me = hub_user();
     // A crash, a drop the journal does not explain, two crashes.
     let broken = [crashes(&[P]), n_of(Dropped, P, 1), crashes(&[P; 2])].concat();
-    let rows: Vec<(Vec<Attempt>, Option<(usize, &str)>)> = vec![
-        (n_of(Refused, P, 1), fails(1, WHAT)),
-        (n_of(Unspoken, CONNECT, 1), fails(1, "cannot speak")),
-        (refusing(&me), fails(1, "allowed-users")),
-        (n_of(Unknown, P, 2), DECLINES),
-        (crashes(&[P; 3]), DECLINES),
+    let rows: Vec<(Vec<Attempt>, Verdict)> = vec![
+        (n_of(Refused, P, 1), Some((1, WHAT))),
+        (n_of(Unspoken, CONNECT, 1), Some((1, "cannot speak"))),
+        (refusing(&me), Some((1, "allowed-users"))),
+        (n_of(Unknown, P, 2), Some((2, "does not know"))),
+        (crashes(&[P; 3]), Some((3, "crashes its worker every time"))),
         ([n_of(Unknown, P, 1), n_of(Retried, P, 1)].concat(), WAITS),
+        ([n_of(Unknown, P, 1), n_of(Unknown, "q", 1)].concat(), WAITS),
         (crashes(&[P; 2]), WAITS),
         (n_of(Retried, P, 13), WAITS),
         (n_of(Closed, CONNECT, 4), WAITS),
@@ -160,12 +152,12 @@ async fn a_run_of_failures_comes_to_its_verdict() {
     for (n, (attempts, verdict)) in rows.into_iter().enumerate() {
         let journal = Arc::new(Mutex::new(Vec::new()));
         state.daemon_evidence = Evidence::Text(journal.clone());
-        let j = job(n, Arc::new(Replay::default()));
+        let j = job(n);
         let mut client = j.replay.subscribe().await;
         let mut wait = DaemonWait::new(&j, &state);
         let mut failed = None;
         for (a, (failure, request, line)) in attempts.into_iter().enumerate() {
-            let began = unix_now();
+            let began = Instant::now();
             if let Some((ago, line)) = line {
                 let at = SystemTime::now() - Duration::from_secs(ago);
                 journal.lock().unwrap().push((at, line));
@@ -176,29 +168,20 @@ async fn a_run_of_failures_comes_to_its_verdict() {
             }
         }
         tokio::task::yield_now().await;
-        let mut events = Vec::new();
+        let mut told = 0;
         while let Ok(Ok(AttachEvent { event: Some(e) })) = client.try_recv() {
-            events.push(e);
-        }
-        let declined = events.contains(&attach_event::Event::ExitCode(DECLINE_EXIT_CODE));
-        let note = |e: &attach_event::Event| match e {
-            attach_event::Event::Log(l) => {
-                String::from_utf8_lossy(l).contains("the hub's nix-daemon")
+            if let attach_event::Event::Log(l) = e {
+                told += usize::from(String::from_utf8_lossy(&l).contains("the hub's nix-daemon"));
             }
-            _ => false,
-        };
-        let told = events.iter().filter(|e| note(e)).count();
+        }
         match (verdict, failed) {
-            (DECLINES, None) => assert_eq!((told, declined), (1, true), "row {n}"),
             (Some((at, says)), Some((a, e))) => {
                 assert!(a == at && e.contains(says), "row {n}: failed at {a}: {e}");
-                assert_eq!((told, declined), (usize::from(at > 1), false), "row {n}");
+                assert_eq!(told, usize::from(at > 1), "row {n}");
             }
-            (None, None) => assert_eq!((told, declined), (1, false), "row {n}"),
+            (None, None) => assert_eq!(told, 1, "row {n}"),
             (_, failed) => panic!("row {n}: {failed:?}"),
         }
-        let untold = j.replay.tell_waiting(Wait::Worker, "w\n".into()).await;
-        assert!(untold, "row {n}: the daemon's note silenced the worker's");
     }
 }
 
@@ -206,20 +189,89 @@ async fn a_run_of_failures_comes_to_its_verdict() {
 #[tokio::test(start_paused = true)]
 async fn the_backoff_doubles_to_30_s() {
     let state = HubState::for_test(Duration::ZERO);
-    let j = job(0, Arc::new(Replay::default()));
+    let j = job(0);
+    let _client = j.replay.subscribe().await;
     let mut wait = DaemonWait::new(&j, &state);
     for delay in [1, 2, 4, 8, 16, 30, 30] {
         let t = Instant::now();
-        wait.failed(Retried, unix_now(), "p", WHAT).await.unwrap();
+        wait.failed(Retried, t, "p", WHAT).await.unwrap();
         assert_eq!(t.elapsed(), Duration::from_secs(delay));
     }
 }
 
+/// A wait is told once per dispatch: told again once the build is
+/// dispatched anew.
+#[tokio::test]
+async fn a_build_is_told_of_its_wait_once_per_dispatch() {
+    let j = job(0);
+    let mut client = j.replay.subscribe().await;
+    for _ in 0..2 {
+        j.replay.tell_waiting(Wait::Daemon, "note\n".into()).await;
+    }
+    j.replay
+        .publish(attach_event::Event::Dispatched("w".into()))
+        .await;
+    j.replay.tell_waiting(Wait::Daemon, "note\n".into()).await;
+    tokio::task::yield_now().await;
+    let mut kinds = Vec::new();
+    while let Ok(Ok(AttachEvent { event: Some(e) })) = client.try_recv() {
+        kinds.push(match e {
+            attach_event::Event::Log(_) => "note",
+            attach_event::Event::Dispatched(_) => "dispatched",
+            _ => "other",
+        });
+    }
+    assert_eq!(kinds, ["note", "dispatched", "note"]);
+}
+
+/// An attempt that waited long for a free connection began, for the
+/// journal, at most ANSWER before the connection came: a refusal of the
+/// hub's user written before that is not this attempt's, so the close
+/// is waited on.
+#[tokio::test(start_paused = true)]
+async fn an_old_refusal_does_not_fail_a_new_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    // The busy connection drops at its first operation; every later one
+    // is closed before the handshake.
+    let script = |n| {
+        if n == 0 {
+            Daemon::Drops
+        } else {
+            Daemon::Closes
+        }
+    };
+    let (mut state, _) = hub_scripted(dir.path(), script, 1);
+    let refusal = format!(
+        "error: while processing connection: user '{}' is not allowed to connect to \
+         the Nix daemon",
+        hub_user()
+    );
+    let at = SystemTime::now() - Duration::from_secs(100);
+    state.daemon_evidence = Evidence::Text(Arc::new(Mutex::new(vec![(at, refusal)])));
+    let mut busy = state.daemon_pool.acquire().await.unwrap();
+    let path = StoreDir::default().parse("/nix/store/00000000000000000000000000000000-x");
+    let path = path.unwrap();
+    let j = job(0);
+    let _client = j.replay.subscribe().await;
+    let mut wait = DaemonWait::new(&j, &state);
+    let connect = wait.connect(&state.daemon_pool);
+    tokio::pin!(connect);
+    let queued = timeout(Duration::from_secs(150), &mut connect).await;
+    assert!(
+        queued.is_err(),
+        "connected while the only connection was busy"
+    );
+    // The busy connection fails and is discarded: the next is new.
+    assert!(busy.execute(|c| c.query_path_info(&path)).await.is_err());
+    drop(busy);
+    let next = timeout(Duration::from_secs(150), &mut connect).await;
+    let ended = next.map(|r| r.map(|_| ()).map_err(|e| e.to_string()));
+    assert!(ended.is_err(), "OLD-REFUSAL the attempt ended: {ended:?}");
+}
+
 /// What systemd 261.3 writes in the daemon's unit when the kernel's
 /// OOM killer kills in it (src/core/cgroup.c:3099-3102, unit.c:6267).
-/// The VM test oom_kill_in_the_daemons_unit (tests/e2e/daemon.rs) reads
-/// the first from nix-daemon's own journal; these rows are what the hub
-/// makes of them.
+/// These rows are what the hub makes of them.
 pub(super) const OOM: &str = "nix-daemon.service: The kernel OOM killer killed some processes in \
     this unit.\nnix-daemon.service: Failed with result 'oom-kill'.\n";
 /// SystemError of ENOSPC (error.hh:354).

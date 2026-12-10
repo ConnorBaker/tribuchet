@@ -17,7 +17,7 @@ use sandbox_proto::agent::{SCRATCH_DIR_PARAM, StartRequest};
 
 use super::sampler::PeakSampler;
 use super::{Build, Error, Options, make_readable, spawn_plain, stage_scratch};
-use crate::errors::{Result, err_ctx, err_msg};
+use crate::errors::{Result, err_ctx};
 use crate::fsutil::force_remove_dir_all;
 use crate::sd;
 
@@ -34,13 +34,13 @@ impl Confinement {
     pub(super) fn kill_block(&self) {}
 }
 
-/// Producers (builder-rpc-v0) run on Linux workers only (DD12).
+/// Producers (builder-rpc-v0) run on Linux workers only.
 pub(super) fn rpc_listener(
     _confinement: &Confinement,
     _build_dir: &Path,
     _name: &str,
-) -> Result<OwnedFd> {
-    Err(err_msg(
+) -> io::Result<OwnedFd> {
+    Err(io::Error::other(
         "producers (builder-rpc-v0) are built on Linux workers only",
     ))
 }
@@ -173,7 +173,7 @@ pub(super) fn sample_memory() -> impl FnOnce() -> u64 {
 
 /// No per-build cgroup on macOS: the reaped builder's rusage, which covers
 /// the descendants it waited for. Its peak memory is the largest single
-/// process, a lower bound for the build. No freezer, so never frozen.
+/// process, a lower bound for the build. No build is frozen: 0.
 pub(super) fn usage(
     _confinement: &Confinement,
     _build_id: &str,

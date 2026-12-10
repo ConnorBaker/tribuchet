@@ -1,9 +1,9 @@
-//! The handoff socket (DD10, DD11): a producer's (builder-rpc-v0) run gets a
+//! The handoff socket: a producer's (builder-rpc-v0) run gets a
 //! listening socket in its sandbox, at the path its NIX_REMOTE names; the
 //! agent hands its listener to the worker with StartReply, and the worker
 //! to the run's attach, which splices each connection to its client's
 //! socket. Served only where `handoff-socket` is set, on the hub's host:
-//! there alone does attach run beside the worker (DD12).
+//! there alone does attach run beside the worker.
 //!
 //! - The listener goes only to a request that presents the run's token,
 //!   which the hub sent the worker in the assignment and the attach in
@@ -34,7 +34,7 @@ use sandbox_proto::agent::{Empty, call, reply};
 use sandbox_proto::framing;
 
 use crate::config::WorkerConfig;
-use crate::errors::{Result, err_ctx};
+use crate::fsutil::io_ctx;
 
 /// How long a run's listener waits for its attach after the StartReply,
 /// or after a resume retokened it. Chosen, not measured: attach's
@@ -52,7 +52,7 @@ const HANDED_OFF: &str = "handed_off";
 pub(in crate::worker) const EXPIRED: &str = "no attach fetched the producer's listener in time";
 
 /// Said to a request whose token names no run here: a producer routed to
-/// another worker than its attach's host's (DD12).
+/// another worker than its attach's host's.
 pub(super) const NO_SUCH_RUN: &str = "no such run on the local worker";
 
 /// How long a handoff request may take to arrive once connected. Chosen:
@@ -182,15 +182,13 @@ impl Handoffs {
 }
 
 /// The handoffs this worker serves, where its config names a socket.
-pub(in crate::worker) fn start(opts: &WorkerConfig) -> Result<Option<Arc<Handoffs>>> {
+pub(in crate::worker) fn start(opts: &WorkerConfig) -> io::Result<Option<Arc<Handoffs>>> {
     let Some(path) = &opts.handoff_socket else {
         return Ok(None);
     };
     let handoffs = Arc::new(Handoffs::default());
-    serve(path, opts.handoff_gid, handoffs.clone()).map_err(err_ctx(format!(
-        "serving the handoff socket {}",
-        path.display()
-    )))?;
+    serve(path, opts.handoff_gid, handoffs.clone())
+        .map_err(io_ctx("serving the handoff socket", path))?;
     Ok(Some(handoffs))
 }
 

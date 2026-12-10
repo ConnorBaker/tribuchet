@@ -1,4 +1,4 @@
-//! The pool's laws after every step of any sequence, and leases taken at
+//! The pool's laws after every step of many sequences, and leases taken at
 //! once from many threads.
 
 use std::collections::BTreeSet;
@@ -8,11 +8,6 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::task::{Context, Wake, Waker};
 use std::thread;
-
-use proptest::collection::vec;
-use proptest::prop_oneof;
-use proptest::strategy::{Just, Strategy};
-use proptest::test_runner::{Config, RngSeed, TestRunner};
 
 use super::*;
 
@@ -33,10 +28,13 @@ fn on(lease: &Lease) -> Option<usize> {
 #[derive(Clone, Copy, Debug)]
 enum Op {
     Lease,
-    /// A build on agent k runs already: adopted, held, killed or swept.
+    /// A build on agent k runs already: adopted, held or swept.
     LeaseThis(usize),
     /// The lease at an index, modulo the leases, ends.
     Drop(usize),
+    /// The lease at an index ends with its agent set down (a held build
+    /// whose agent stayed silent).
+    EndDown(usize),
     /// Its agent does not answer the start; cancelled if none is free.
     Unreachable(usize),
     MarkDown(usize),
@@ -44,18 +42,30 @@ enum Op {
     Discover(usize),
 }
 
-fn ops() -> impl Strategy<Value = Vec<Op>> {
-    let (k, i) = (|| 0..CONFIGURED + 2, || 0..64usize);
-    let op = prop_oneof![
-        4 => Just(Op::Lease),
-        1 => k().prop_map(Op::LeaseThis),
-        3 => i().prop_map(Op::Drop),
-        2 => i().prop_map(Op::Unreachable),
-        2 => k().prop_map(Op::MarkDown),
-        2 => k().prop_map(Op::ProbeUp),
-        1 => k().prop_map(Op::Discover),
-    ];
-    vec(op, 1..60)
+/// A fixed sequence of numbers (xorshift64), so every run steps alike.
+struct Steps(u64);
+
+impl Steps {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % u64::try_from(n).unwrap()).unwrap()
+    }
+
+    fn op(&mut self) -> Op {
+        let (k, i) = (self.below(CONFIGURED + 2), self.below(64));
+        match self.below(16) {
+            0..=3 => Op::Lease,
+            4 => Op::LeaseThis(k),
+            5..=7 => Op::Drop(i),
+            8 => Op::EndDown(i),
+            9..=10 => Op::Unreachable(i),
+            11..=12 => Op::MarkDown(k),
+            13..=14 => Op::ProbeUp(k),
+            _ => Op::Discover(k),
+        }
+    }
 }
 
 /// The pool's agents by index: all, free, down.
@@ -71,15 +81,15 @@ fn seen(pool: &Pool) -> Seen {
     })
 }
 
-/// Apply `op` to the pool seen as `b` with room `r`, checking what its law
-/// says it returns; what its law says the agents become.
 /// Each lease with whether its build ran already (`lease_this`).
 type Leases = Vec<(Lease, bool)>;
 
+/// Apply `op` to the pool seen as `b` with room `r`, checking what its law
+/// says it returns; what its law says the agents become.
 fn step(pool: &Arc<Pool>, leases: &mut Leases, b: &Seen, r: Room, op: Op) -> Seen {
     let [all, free, _] = b;
     let mut want = b.clone();
-    let n = leases.len().max(1);
+    let count = leases.len().max(1);
     let held = |leases: &Leases, k, ran: bool| {
         let on_k = |(l, r): &(Lease, bool)| on(l) == Some(k) && (ran || !r);
         leases.iter().any(on_k)
@@ -102,17 +112,26 @@ fn step(pool: &Arc<Pool>, leases: &mut Leases, b: &Seen, r: Room, op: Op) -> See
         }
         // Its agent back to free if in the pool and no other lease has it.
         Op::Drop(i) if !leases.is_empty() => {
-            let k = on(&leases.remove(i % n).0);
+            let k = on(&leases.remove(i % count).0);
             if let Some(k) = k.filter(|k| all.contains(k) && !held(leases, *k, true)) {
                 want[1].insert(k);
             }
         }
+        // Its agent down instead, on the same terms.
+        Op::EndDown(i) if !leases.is_empty() => {
+            let (lease, _) = leases.remove(i % count);
+            let k = on(&lease);
+            lease.end_down();
+            if let Some(k) = k.filter(|k| all.contains(k) && !held(leases, *k, true)) {
+                want[2].insert(k);
+            }
+        }
         // Its agent down, and a free one taken in its place if there is one.
         // Only a lease from `lease()` starts.
-        Op::Unreachable(i) if !leases.is_empty() && !leases[i % n].1 => {
-            let lease = &mut leases[i % n].0;
+        Op::Unreachable(i) if !leases.is_empty() && !leases[i % count].1 => {
+            let lease = &mut leases[i % count].0;
             want[2].extend(on(lease));
-            let took = lease.next_agent(&|| true, &mut None::<fn()>).is_ok();
+            let took = lease.next_agent(&|| true, &mut None::<fn()>);
             assert_eq!(took, !free.is_empty(), "took an agent");
             assert!(!took || want[1].remove(&on(lease).unwrap()));
         }
@@ -177,13 +196,9 @@ fn laws(
     // The hub is asked for the free slots, and one more staged ahead with
     // an agent up.
     for lookahead in [false, true] {
-        let asked = r.request(lookahead, 0);
         let more = usize::from(lookahead && r.capacity > 0);
-        let want = (
-            u32::try_from(r.free + more).unwrap(),
-            u32::try_from(r.free).ok(),
-        );
-        assert_eq!((asked.capacity, asked.free_slots), want, "{lookahead}");
+        let want = u32::try_from(r.free + more).unwrap();
+        assert_eq!(r.request(lookahead, 0).capacity, want, "{lookahead}");
     }
 }
 
@@ -201,19 +216,16 @@ impl Wake for Woken {
     }
 }
 
-/// Any steps, max-jobs below, at and above the agents: each step's law
-/// and every state's; 256 cases under each of four seeds.
+/// Sequences of up to 60 steps, max-jobs below, at and above the agents:
+/// each step's law and every state's; 256 sequences from each of four
+/// seeds.
 #[test]
 fn the_pool_keeps_its_laws_after_any_steps() {
     for seed in [1, 42, 2026, 31_337] {
-        let config = Config {
-            cases: 256,
-            failure_persistence: None,
-            rng_seed: RngSeed::Fixed(seed),
-            ..Config::default()
-        };
-        let cases = (1..=CONFIGURED + 2, ops());
-        let ran = TestRunner::new(config).run(&cases, |(max_jobs, ops)| {
+        let mut steps = Steps(seed);
+        for _ in 0..256 {
+            let max_jobs = 1 + steps.below(CONFIGURED + 2);
+            let ops: Vec<Op> = (0..=steps.below(60)).map(|_| steps.op()).collect();
             let pool = Pool::new((0..CONFIGURED).map(path).collect(), max_jobs);
             let woken = Arc::new(Woken(pool.clone(), Mutex::new(None)));
             let waker = Waker::from(woken.clone());
@@ -221,25 +233,23 @@ fn the_pool_keeps_its_laws_after_any_steps() {
             for op in ops {
                 // Waiting, as the session loop: a wake left from an earlier
                 // step is taken first.
-                let mut wait = pin!(pool.changed.notified());
-                while wait
+                let mut notified = pin!(pool.changed.notified());
+                while notified
                     .as_mut()
                     .poll(&mut Context::from_waker(&waker))
                     .is_ready()
                 {
-                    wait.set(pool.changed.notified());
+                    notified.set(pool.changed.notified());
                 }
                 *woken.1.lock().unwrap() = None;
                 let (b, before) = (seen(&pool), pool.room());
                 let want = step(&pool, &mut leases, &b, before, op);
                 let a = seen(&pool);
-                assert_eq!(a, want, "after {op:?}");
+                assert_eq!(a, want, "after {op:?}, seed {seed}");
                 let found = woken.1.lock().unwrap().take();
                 laws(&leases, &a, pool.room(), before, found, max_jobs);
             }
-            Ok(())
-        });
-        assert!(ran.is_ok(), "seed {seed}: {ran:?}");
+        }
     }
 }
 

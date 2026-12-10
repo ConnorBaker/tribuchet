@@ -1,9 +1,8 @@
 /* What a build gets back from the system calls Nix's sandbox filters
  * (extended attributes: ENOTSUP; setuid/setgid mode changes: EPERM)
- * and from ones it leaves alone (openat2, plain chmod, creating with
- * a setuid mode, getpid through the i386 and x32 ABIs, which a filter
- * without those architectures kills). One "call answer" line each:
- * "ok" or the errno name. */
+ * and from ones it leaves alone (plain chmod, getpid through the i386
+ * and x32 ABIs, which a filter without those architectures kills).
+ * One "call answer" line each: "ok" or the errno name. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -44,11 +43,6 @@ int main(void)
         perror("f");
         return 1;
     }
-    struct open_how how = {
-        .flags = O_RDONLY | O_DIRECTORY,
-        .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
-    };
-    answer("openat2", syscall(SYS_openat2, AT_FDCWD, ".", &how, sizeof how));
     answer("setxattr", setxattr("f", "user.t", "v", 1, 0));
     answer("lsetxattr", lsetxattr("f", "user.t", "v", 1, 0));
     answer("fsetxattr", fsetxattr(fd, "user.t", "v", 1, 0));
@@ -64,12 +58,15 @@ int main(void)
     answer("fchmodat-setgid", fchmodat(AT_FDCWD, "f", 02755, 0));
     answer("fchmodat2-setuid", syscall(SYS_fchmodat2, AT_FDCWD, "f", 04755, 0));
     answer("chmod-plain", chmod("f", 0755));
-    answer("creat-setuid", open("g", O_WRONLY | O_CREAT | O_EXCL, 04755));
+    /* Nix's filter leaves these alone; systemd's RestrictSUIDSGID, which
+     * a build inherits from a DynamicUser unit, does not. */
+    struct open_how how = { .flags = O_RDONLY };
+    answer("openat2", syscall(SYS_openat2, AT_FDCWD, "f", &how, sizeof how));
+    answer("open-setuid", open("g", O_WRONLY | O_CREAT, 04755));
     answer("mkdir-setgid", mkdir("d", 02755));
     answer("i386-getpid", i386_getpid());
-    /* The filter judges it before the kernel: without x32 it kills the
-     * build. A kernel without the x32 ABI, as in the test VMs, then
-     * answers ENOSYS, so the call itself is not exercised. */
+    /* The filter judges the call before the kernel does; what the
+     * kernel then answers depends on whether it has the x32 ABI. */
     answer("x32-getpid", syscall(0x40000000 | SYS_getpid));
     return 0;
 }

@@ -8,12 +8,10 @@
 //! mapped root uid; that chown is what the agent keeps CAP_CHOWN for.
 
 use crate::errors::{Result, err_ctx, err_msg};
-use crate::fsutil::{io_ctx, stat_field};
-use crate::worker::arbiter::{frozen_usec, subgroups};
-use crate::worker::caps::own_cgroup;
+use crate::fsutil::io_ctx;
+use crate::worker::frozen::frozen_usec;
 use std::fs;
-use std::io;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::os::unix::fs::chown;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -26,7 +24,9 @@ use std::time::{Duration, Instant};
 /// the leaf. None when the unit is not delegated (development runs):
 /// builds then run without a cgroup of their own.
 pub(super) fn init() -> Option<PathBuf> {
-    let base = own_cgroup()?;
+    let cg = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = cg.lines().find_map(|l| l.strip_prefix("0::"))?;
+    let base = PathBuf::from(format!("/sys/fs/cgroup{}", path.trim()));
     let controllers = fs::read_to_string(base.join("cgroup.controllers")).ok()?;
     let leaf = base.join("agent");
     if fs::create_dir_all(&leaf).is_err() || fs::write(leaf.join("cgroup.procs"), "0").is_err() {
@@ -59,7 +59,7 @@ fn hand_over(
     dir: &Path,
     owner_uid: u32,
     mut chown: impl FnMut(&Path, Option<u32>, Option<u32>) -> io::Result<()>,
-) -> Result<()> {
+) -> io::Result<()> {
     for f in ["", "cgroup.subtree_control", "cgroup.threads"] {
         chown(&dir.join(f), Some(owner_uid), None)?;
     }
@@ -87,29 +87,30 @@ pub(super) fn enter(dir: &Path, pid: i32, owner_uid: u32) -> Result<()> {
 }
 
 /// The build's cgroup.freeze under `base`, write-only, for the worker to
-/// freeze and thaw it with while `lease` lasts; none if the thaw at the
-/// lease's end cannot be set up. Opened by the agent, which owns the file:
-/// the module's worker, not root, can open none itself.
-pub(super) fn freeze_handle(base: &Path, build_id: &str, lease: &UnixStream) -> Option<fs::File> {
+/// freeze and thaw it with while `lease` lasts, and the thread that thaws
+/// at the lease's end; none if that thaw cannot be set up. Opened by the
+/// agent, which owns the file: a worker that is not root can open none.
+pub(super) fn freeze_handle(
+    base: &Path,
+    build_id: &str,
+    lease: &UnixStream,
+) -> Option<(fs::File, thread::JoinHandle<()>)> {
     let path = base.join(format!("build-{build_id}/cgroup.freeze"));
     let freeze = fs::OpenOptions::new().write(true).open(path).ok()?;
     let thaw = (lease.try_clone().ok()?, freeze.try_clone().ok()?);
-    thaw_when_lease_ends(thaw.0, thaw.1, build_id);
-    Some(freeze)
-}
-
-/// Whether the build cgroup `dir`'s memory.max OOM-killed the build.
-pub(super) fn oom_killed(dir: &Path) -> bool {
-    let events = fs::read_to_string(dir.join("memory.events"));
-    events.is_ok_and(|e| stat_field(&e, "oom_kill").is_some_and(|n| n > 0))
+    Some((freeze, thaw_when_lease_ends(thaw.0, thaw.1, build_id)))
 }
 
 /// The worker freezes and thaws the build through `freeze`, its
 /// cgroup.freeze, sent with the lease; no freeze may outlive the lease,
 /// however the worker ends it, so the agent thaws the build at its end.
 /// The worker writes nothing on the connection after its call: a read
-/// returns only at the end.
-fn thaw_when_lease_ends(mut lease: UnixStream, mut freeze: fs::File, build_id: &str) {
+/// of `lease` returns only at the end.
+fn thaw_when_lease_ends(
+    mut lease: impl Read + Send + 'static,
+    mut freeze: fs::File,
+    build_id: &str,
+) -> thread::JoinHandle<()> {
     let id = build_id.to_owned();
     thread::spawn(move || {
         let ended = io::copy(&mut lease, &mut io::sink());
@@ -117,7 +118,7 @@ fn thaw_when_lease_ends(mut lease: UnixStream, mut freeze: fs::File, build_id: &
             Ok(()) => tracing::info!(id, ?ended, "the lease ended; build thawed"),
             Err(e) => tracing::debug!(id, "thawing the build as the lease ended: {e}"),
         }
-    });
+    })
 }
 
 /// Kill everything in the build cgroup, wait for it to drain and
@@ -139,8 +140,14 @@ pub(super) fn destroy(dir: &Path) -> Result<()> {
     let mut dirs = vec![dir.to_path_buf()];
     let mut i = 0;
     while i < dirs.len() {
-        let below = subgroups(&dirs[i]).map_err(io_ctx("listing", &dirs[i]))?;
-        dirs.extend(below);
+        for entry in fs::read_dir(&dirs[i])
+            .map_err(io_ctx("listing", &dirs[i]))?
+            .flatten()
+        {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(entry.path());
+            }
+        }
         i += 1;
     }
     for d in dirs.iter().rev() {
@@ -158,14 +165,21 @@ pub(super) struct Usage {
     pub(super) frozen_usec: u64,
 }
 
-/// A field is 0 when its file is missing: memory.peak where the memory
-/// controller is not enabled for build cgroups (see [`init`]), any of
-/// them once the cgroup is gone.
+/// `usage_usec` from a cpu.stat file.
+fn parse_cpu_usec(stat: &str) -> Option<u64> {
+    stat.lines()
+        .find_map(|l| l.strip_prefix("usage_usec "))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// A field is 0 when its file is missing (memory.peak needs Linux 5.19).
 pub(super) fn usage(dir: &Path) -> Usage {
     let read = |f: &str| fs::read_to_string(dir.join(f)).ok();
     Usage {
         cpu_usec: read("cpu.stat")
-            .and_then(|s| stat_field(&s, "usage_usec"))
+            .and_then(|s| parse_cpu_usec(&s))
             .unwrap_or(0),
         peak_memory_bytes: read("memory.peak")
             .and_then(|s| s.trim().parse().ok())
@@ -176,37 +190,48 @@ pub(super) fn usage(dir: &Path) -> Usage {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::sync::mpsc;
 
     use super::*;
 
-    #[test]
-    fn usage_reads_cpu_and_peak_memory_from_the_cgroup_files() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("cpu.stat"),
-            "usage_usec 1234567\nuser_usec 1000000\nsystem_usec 234567\n",
-        )
-        .unwrap();
-        fs::write(dir.path().join("memory.peak"), "8110292992\n").unwrap();
-        fs::write(
-            dir.path().join("cgroup.stat.local"),
-            "frozen_usec 75056841\n",
-        )
-        .unwrap();
-        assert_eq!(
-            usage(dir.path()),
-            Usage {
-                cpu_usec: 1_234_567,
-                peak_memory_bytes: 8_110_292_992,
-                frozen_usec: 75_056_841,
+    /// A lease that says when it is first read and ends when told to.
+    struct Lease(Option<mpsc::Sender<()>>, mpsc::Receiver<()>);
+
+    impl Read for Lease {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(reading) = self.0.take() {
+                let _ = reading.send(());
             }
-        );
+            let _ = self.1.recv();
+            Ok(0)
+        }
+    }
+
+    /// The agent thaws a build through the handle's file once the lease
+    /// has ended, and not while it waits for that end.
+    #[test]
+    fn a_build_is_thawed_when_its_lease_ends_and_not_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cgroup.freeze");
+        fs::write(&path, "").unwrap();
+        let mut handle = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let (reading, read) = mpsc::channel();
+        let (end, ended) = mpsc::channel();
+        let lease = Lease(Some(reading), ended);
+        handle.write_all(b"1").unwrap();
+        let thaw = thaw_when_lease_ends(lease, handle.try_clone().unwrap(), "b");
+        read.recv().expect("the lease is never read");
+        let frozen = fs::read_to_string(&path).unwrap();
+        assert_eq!(frozen, "1", "thawed while the lease lasts");
+        end.send(()).unwrap();
+        thaw.join().unwrap();
+        let thawed = fs::read_to_string(&path).unwrap();
+        assert_eq!(thawed, "10", "not thawed as the lease ended");
     }
 
     /// The worker's handle is on its build's cgroup.freeze, not the agent's
     /// own, write-only, and the agent thaws through it once the worker's
-    /// end of the lease closes, its own end still open, and not before.
+    /// end of the lease closes, its own end still open.
     #[test]
     fn the_freeze_handle_is_on_the_builds_own_cgroup_freeze() {
         let base = tempfile::tempdir().unwrap();
@@ -216,30 +241,14 @@ mod tests {
             fs::write(dir.join("cgroup.freeze"), "").unwrap();
         }
         let (worker, lease) = UnixStream::pair().unwrap();
-        let mut handle = freeze_handle(own, "b", &lease).expect("a handle");
+        let (mut handle, thaw) = freeze_handle(own, "b", &lease).expect("a handle");
         handle.write_all(b"1").unwrap();
         let read = |dir: &Path| fs::read_to_string(dir.join("cgroup.freeze")).unwrap();
         assert_eq!((read(&build), read(own)), ("1".into(), String::new()));
         assert!(handle.read(&mut [0]).is_err(), "readable");
-        thread::sleep(Duration::from_millis(200));
-        assert_eq!(read(&build), "1", "thawed while the lease lasts");
         drop(worker);
-        let end = Instant::now() + Duration::from_secs(10);
-        while read(&build) == "1" && Instant::now() < end {
-            thread::sleep(Duration::from_millis(10));
-        }
+        thaw.join().unwrap();
         assert_eq!(read(&build), "10", "not thawed as the lease ended");
-    }
-
-    /// A build was OOM-killed when its memory.events counts an oom_kill.
-    #[test]
-    fn oom_killed_reads_the_memory_events() {
-        let dir = tempfile::tempdir().unwrap();
-        let events = |text: &str| fs::write(dir.path().join("memory.events"), text).unwrap();
-        events("oom 1\noom_kill 0\noom_group_kill 1\n");
-        assert!(!oom_killed(dir.path()));
-        events("oom 1\noom_kill 2\noom_group_kill 1\n");
-        assert!(oom_killed(dir.path()));
     }
 
     /// The build's mapped root uid, and only its uid, is handed its cgroup
@@ -262,7 +271,28 @@ mod tests {
     }
 
     #[test]
-    fn usage_is_zero_where_a_file_is_missing() {
+    fn usage_reads_cpu_and_peak_memory_from_the_cgroup_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("cpu.stat"),
+            "usage_usec 1234567\nuser_usec 1000000\nsystem_usec 234567\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("memory.peak"), "8110292992\n").unwrap();
+        let frozen = dir.path().join("cgroup.stat.local");
+        fs::write(frozen, "frozen_usec 7250000\n").unwrap();
+        assert_eq!(
+            usage(dir.path()),
+            Usage {
+                cpu_usec: 1_234_567,
+                peak_memory_bytes: 8_110_292_992,
+                frozen_usec: 7_250_000,
+            }
+        );
+    }
+
+    #[test]
+    fn usage_is_zero_where_the_kernel_has_no_such_file() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(usage(dir.path()), Usage::default());
         fs::write(dir.path().join("cpu.stat"), "nr_periods 0\n").unwrap();

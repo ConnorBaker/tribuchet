@@ -1,31 +1,44 @@
-//! A build gets the system-call answers a stock nix-daemon's build gets
-//! in the same VM: Nix's filter (extended attributes ENOTSUP,
-//! setuid/setgid mode changes EPERM, the i386 and x32 ABIs allowed) and
-//! nothing narrower from the agent's unit (systemd's RestrictSUIDSGID
-//! fails every openat2 ENOSYS).
+//! A build gets the system-call answers a build by the worker's own
+//! nix-daemon gets in the same VM: those of Nix's filter (extended
+//! attributes ENOTSUP, setuid/setgid mode changes EPERM, the i386 ABI
+//! allowed) and nothing narrower from the agent's unit.
 
 use crate::harness::{Node, succeed};
 
 #[test]
 fn build_syscalls() {
-    let answers = |node, variant| {
+    let build = |node, variant: &str| {
         succeed(
             node,
             &format!(
                 // a failed build fails here, with its log, not as empty answers
-                "out=$(nix-build /etc/tt/syscalls.nix --argstr variant {variant} --no-out-link) && cat \"$out\""
+                "out=$(nix-build /etc/tt/syscalls.nix --argstr variant {variant} --option substituters '' --no-out-link) && cat \"$out\""
             ),
         )
     };
-    let stock = answers(Node::Worker, "stock");
+    let answers = build(Node::Hub, "tribuchet");
     for line in [
-        "openat2 ok",
         "setxattr EOPNOTSUPP",
+        "lsetxattr EOPNOTSUPP",
+        "fsetxattr EOPNOTSUPP",
+        "getxattr EOPNOTSUPP",
+        "lgetxattr EOPNOTSUPP",
+        "fgetxattr EOPNOTSUPP",
         "listxattr EOPNOTSUPP",
+        "llistxattr EOPNOTSUPP",
+        "flistxattr EOPNOTSUPP",
         "chmod-setuid EPERM",
+        "chmod-setgid EPERM",
+        "fchmod-setuid EPERM",
+        "fchmodat-setgid EPERM",
+        "fchmodat2-setuid EPERM",
+        "chmod-plain ok",
         "i386-getpid ok",
     ] {
-        assert!(stock.lines().any(|l| l == line), "{line} not in:\n{stock}");
+        assert!(
+            answers.lines().any(|l| l == line),
+            "{line} not in:\n{answers}"
+        );
     }
-    assert_eq!(answers(Node::Hub, "tribuchet"), stock);
+    assert_eq!(answers, build(Node::Worker, "stock"));
 }

@@ -1,11 +1,15 @@
 //! Hub session: connect, register, and drive the per-build message loop.
 
+#[cfg(test)]
+mod negotiate_tests;
+
 use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -13,25 +17,35 @@ use tonic::Streaming;
 use tonic::transport::{Certificate, ClientTlsConfig, Endpoint, Identity};
 
 use super::build::{ActiveBuild, Negotiation, StagingStatus, Wake, validate_assignment};
-use super::caps::{build_memory, cores, own_cgroup, system_caps};
+use super::caps::{build_memory, cores, system_caps};
 use super::lease::Lease;
 use super::resume::{
-    CANCELLED, ResumableBuild, ack_delivery, execute_to_finished, record_finished, release,
+    DeliveryState, ResumableBuild, ack_delivery, execute_to_finished, record_finished,
     serve_chunks, try_deliver,
 };
-use super::{WorkerCtx, hostname, loadavg1, msg};
+use super::{CANCELLED, WorkerCtx, hostname, loadavg1, msg};
 use crate::chunkio;
 use crate::config::{Auth, WorkerConfig};
 use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::proto::{
     BuildAssignment, BuildResult, CancelBuild, Heartbeat, HeldRun, HubMessage, MAX_MSG_SIZE, Need,
-    Register, Resumed, RunId, Started, WorkerMessage, hub_message,
-    worker_hub_client::WorkerHubClient, worker_message,
+    Register, Resumed, RunId, WorkerMessage, hub_message, worker_hub_client::WorkerHubClient,
+    worker_message,
 };
 use crate::sd;
 
+#[cfg(test)]
+mod takeover_tests;
+
 /// nix/flakelet-worker.nix greps the unit's StatusText for this.
 pub const CONNECTED_STATUS: &str = "connected to hub";
+
+#[cfg(test)]
+mod bulk_tests;
+#[cfg(test)]
+mod connect_tests;
+#[cfg(test)]
+mod started_tests;
 
 pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result<()> {
     let mut endpoint = Endpoint::from_shared(opts.hub.clone())?;
@@ -61,24 +75,25 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
     let mut session = vec![0; 16];
     getrandom::fill(&mut session).map_err(|e| err_msg(format!("randomness: {e}")))?;
 
-    let (out_tx, out_rx) = mpsc::channel::<WorkerMessage>(64);
+    let (out_tx, out) = chunkio::outbound();
     let lost = ctx.lost.lock().unwrap().clone();
     // Register must be the first message the hub reads; it fits in the
     // channel buffer, so queue it before the stream is consumed.
     out_tx
         .send(msg(worker_message::Msg::Register(Register {
             worker_name: hostname(),
-            caps: system_caps(opts, ctx),
-            resumable_keys: ctx.resumable_keys(),
-            max_jobs: u32::try_from(ctx.agents.room().capacity).unwrap_or(u32::MAX),
             cores: cores(),
             build_memory: build_memory(
-                Path::new("/sys/fs/cgroup"),
                 Path::new("/proc/meminfo"),
-                &own_cgroup().unwrap_or_default(),
+                Path::new("/sys/fs/cgroup"),
+                Path::new("/proc/self/cgroup"),
             ),
+            caps: system_caps(opts, ctx),
+            build_timeout_secs: opts.build_timeout_secs.map(NonZeroU64::get),
+            resumable_keys: ctx.resumable_keys(),
+            max_jobs: u32::try_from(ctx.agents.room().capacity).unwrap_or(u32::MAX),
             session: session.clone(),
-            held: ctx.held(),
+            held: ctx.held_runs(),
             lost: lost.clone(),
         })))
         .await?;
@@ -91,8 +106,9 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
         .send(msg(worker_message::Msg::Register(register)))
         .await?;
 
-    // Control first: the hub then expects its Session.
-    let mut inbound = (control.control(ReceiverStream::new(out_rx)).await?).into_inner();
+    // Control first: the hub then expects its Session. Control's
+    // outbound ends a session the hub takes nothing from (#239).
+    let mut inbound = (control.control(out).await?).into_inner();
     let mut bulk_in = (bulk.session(ReceiverStream::new(bulk_rx)).await?).into_inner();
     // The hub took the Register, both streams open: it has heard of the
     // runs lost then. Those lost since go in the heartbeats and the next.
@@ -104,28 +120,36 @@ pub(super) async fn session(opts: &WorkerConfig, ctx: &Arc<WorkerCtx>) -> Result
     let result = session_loop(
         (&mut inbound, &mut bulk_in),
         &mut active,
-        (&out_tx, &bulk_tx),
+        &out_tx,
+        &chunkio::Bulk(bulk_tx),
         ctx,
-        Duration::from_secs(opts.build_timeout_secs),
+        opts.build_timeout_secs
+            .map(|t| Duration::from_secs(t.get())),
     )
     .await;
+    // The hub asks nothing more on this session, the only one: its
+    // results are kept a TTL on. Its sender may stay open.
+    ResumableBuild::release_held(ctx, &out_tx);
     // Builds still staging when the session dies must not keep their
     // unpackers writing; executing builds finish on their own threads.
     for (_, build) in active.drain() {
         build.abort().await;
     }
-    release(ctx, &out_tx);
     result
 }
 
+#[cfg(test)]
+mod awaited_tests;
+
 /// Drive a session: `inbound` and `out_tx` are its Control, `bulk_in`
-/// and `bulk_tx` its Session.
+/// and `bulk` its Session.
 async fn session_loop(
     (inbound, bulk_in): (&mut Streaming<HubMessage>, &mut Streaming<HubMessage>),
     active: &mut HashMap<String, ActiveBuild>,
-    (out_tx, bulk_tx): (&mpsc::Sender<WorkerMessage>, &mpsc::Sender<WorkerMessage>),
+    out_tx: &mpsc::Sender<WorkerMessage>,
+    bulk: &chunkio::Bulk<WorkerMessage>,
     ctx: &Arc<WorkerCtx>,
-    build_timeout: Duration,
+    build_timeout: Option<Duration>,
 ) -> Result<()> {
     let env = LaunchEnv {
         ctx,
@@ -137,12 +161,11 @@ async fn session_loop(
     let mut ready: VecDeque<String> = VecDeque::new();
     let mut heartbeat = tokio::time::interval(chunkio::HEARTBEAT);
     let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<Wake>();
-    // Negotiations with the daemon, off the loop: it reads the hub meanwhile.
+    // Builds' negotiations with the daemon: the loop reads the hub meanwhile.
     let mut negotiations = tokio::task::JoinSet::<Negotiation>::new();
-    // The loop's sends wait on control alone: the bulk has its own stream.
-    out_tx.send(capacity(active, &ready, &env)).await?;
-    // When each of the hub's streams last said anything: a silent one may
-    // mean a hub gone, as the hub reads the worker's (chunkio).
+    declare_capacity(active, &ready, &env).await?;
+    // When the hub last said anything on its Control and on its Session,
+    // where it beats: either one silent may mean the hub is gone.
     let mut heard = [tokio::time::Instant::now(); 2];
     loop {
         let m = tokio::select! {
@@ -151,14 +174,13 @@ async fn session_loop(
             }
             () = ctx.agents.changed.notified() => {
                 grant_slots(active, &mut ready, &env);
-                out_tx.send(capacity(active, &ready, &env)).await?;
+                declare_capacity(active, &ready, &env).await?;
                 continue;
             }
             _ = heartbeat.tick() => {
-                active.values_mut().for_each(ActiveBuild::report_if_due);
-                let _ = bulk_tx.try_send(WorkerMessage::default());
+                drop(bulk.0.try_send(WorkerMessage::default()));
                 out_tx.send(beat(active, ctx)).await?;
-                out_tx.send(capacity(active, &ready, &env)).await?;
+                declare_capacity(active, &ready, &env).await?;
                 continue;
             }
             Some(w) = wake_rx.recv() => {
@@ -169,9 +191,10 @@ async fn session_loop(
                 continue;
             }
             Some(done) = negotiations.join_next() => {
-                let (id, dir, checked) = done?;
-                // Not cancelled, nor its id assigned again, meanwhile.
-                if let Some(build) = active.get_mut(&id).filter(|b| b.dir == dir) {
+                let (id, run, checked) = done?;
+                // An answer for a build cancelled meanwhile, or whose id
+                // was assigned again, is dropped with its connection.
+                if let Some(build) = active.get_mut(&id).filter(|b| Arc::ptr_eq(&b.run, &run)) {
                     let res = build.negotiated(checked);
                     advance_staging(active, &mut ready, &id, res, &env).await?;
                 }
@@ -190,10 +213,10 @@ async fn session_loop(
         match m {
             hub_message::Msg::Assignment(a) => {
                 env.assignments.fetch_add(1, Ordering::Relaxed);
-                if let Some(id) = handle_assignment(a, active, &wake_tx, &env).await? {
+                if let Some(id) = handle_assignment(a, active, &wake_tx, out_tx, ctx).await? {
                     negotiations.spawn(active[&id].negotiation());
                 }
-                out_tx.send(capacity(active, &ready, &env)).await?;
+                declare_capacity(active, &ready, &env).await?;
             }
             hub_message::Msg::TmpDir(t) => {
                 let id = t.build_id.clone();
@@ -218,15 +241,11 @@ async fn session_loop(
             }
             hub_message::Msg::Cancel(c) => {
                 handle_cancel(c, active, out_tx, ctx).await?;
-                out_tx.send(capacity(active, &ready, &env)).await?;
+                declare_capacity(active, &ready, &env).await?;
             }
             hub_message::Msg::Need(n) => {
-                serve_chunks(
-                    ctx,
-                    n.build_id,
-                    &n.hashes,
-                    (out_tx.clone(), bulk_tx.clone()),
-                );
+                let senders = (out_tx.clone(), bulk.0.clone());
+                serve_chunks(ctx, n.build_id, &n.hashes, senders);
             }
             hub_message::Msg::ResultAck(a) => {
                 ack_delivery(ctx, &a.dedupe_key, &a.build_id);
@@ -235,27 +254,16 @@ async fn session_loop(
     }
 }
 
-/// Free slots, plus one lookahead build staged while every slot is
-/// busy so a finishing build hands over without a round trip. None
-/// with no agent reachable.
-fn capacity(
-    active: &HashMap<String, ActiveBuild>,
-    ready: &VecDeque<String>,
-    env: &LaunchEnv<'_>,
-) -> WorkerMessage {
-    let lookahead = ready.is_empty() && active.values().all(|b| b.lease.is_some());
-    let assignments = env.assignments.load(Ordering::Relaxed);
-    let asked = env.ctx.agents.room().request(lookahead, assignments);
-    msg(worker_message::Msg::RequestJob(asked))
-}
-
-/// The worker's heartbeat: its state now.
-fn beat(active: &HashMap<String, ActiveBuild>, ctx: &WorkerCtx) -> WorkerMessage {
+/// The heartbeat, after each build not started says where it stands if
+/// its REPORT is due: the worker's state now, with the runs it holds
+/// (past staging, and the staging ones, which have not started) and
+/// those it lost.
+pub(super) fn beat(active: &mut HashMap<String, ActiveBuild>, ctx: &WorkerCtx) -> WorkerMessage {
+    active.values_mut().for_each(ActiveBuild::report_if_due);
     let staging = active.values().filter(|b| b.lease.is_some()).count();
     let room = ctx.agents.room();
     let running = room.leases.saturating_sub(staging);
-    let mut held = ctx.held();
-    // Staging, and so not started.
+    let mut held = ctx.held_runs();
     held.extend(active.values().filter_map(|b| {
         Some(HeldRun {
             run: Some(b.assignment.run?),
@@ -274,6 +282,23 @@ fn beat(active: &HashMap<String, ActiveBuild>, ctx: &WorkerCtx) -> WorkerMessage
     }))
 }
 
+/// Free slots, plus one lookahead build staged while every slot is
+/// busy so a finishing build hands over without a round trip. None
+/// with no agent reachable.
+async fn declare_capacity(
+    active: &HashMap<String, ActiveBuild>,
+    ready: &VecDeque<String>,
+    env: &LaunchEnv<'_>,
+) -> Result<()> {
+    let lookahead = ready.is_empty() && active.values().all(|b| b.lease.is_some());
+    let assignments = env.assignments.load(Ordering::Relaxed);
+    let asked = env.ctx.agents.room().request(lookahead, assignments);
+    env.out_tx
+        .send(msg(worker_message::Msg::RequestJob(asked)))
+        .await?;
+    Ok(())
+}
+
 /// Act on a staging step: forward a Need, launch, or abort.
 async fn advance_staging(
     active: &mut HashMap<String, ActiveBuild>,
@@ -285,7 +310,7 @@ async fn advance_staging(
     let status = match res {
         Err(e) => {
             abort_active(active, id, env.out_tx, &e).await?;
-            return Ok(env.out_tx.send(capacity(active, ready, env)).await?);
+            return declare_capacity(active, ready, env).await;
         }
         Ok((need, status)) => {
             if let Some(n) = need {
@@ -303,8 +328,8 @@ async fn advance_staging(
                 return Ok(());
             };
             let build = active.remove(id).unwrap();
-            launch_build(build, lease, env);
-            env.out_tx.send(capacity(active, ready, env)).await?;
+            launch_build(env.ctx, build, lease, env.out_tx, env.build_timeout);
+            declare_capacity(active, ready, env).await?;
         }
     }
     Ok(())
@@ -331,21 +356,23 @@ pub(super) async fn handle_cancel(
         // kill the next build sharing that dedupe key. The flag is
         // set while holding the registry lock so a build finishing
         // concurrently in record_finished cannot slip between the
-        // check and the insert. The entry remembers the cancel, which a
-        // later assignment of its key voids (adopt_assignment).
+        // check and the insert.
         let mut map = ctx.resumable.lock().unwrap();
-        let open = |e: &&mut ResumableBuild| e.finished.is_none() && !(e.cancelled && !e.adopting);
+        // Running or finished, its result is kept a TTL on: its dispatch
+        // wants it no longer. A cancel for an earlier adoption leaves it
+        // to the later.
+        let latest = |e: &&mut ResumableBuild| e.build_id == c.build_id;
+        if let Some(e) = map.get_mut(&c.dedupe_key).filter(latest) {
+            e.release();
+        }
+        // A run already cancelled gets no second flag, which an assignment
+        // would void to adopt the run its kill ends (adopt_assignment).
+        let open = |e: &&mut ResumableBuild| e.finished.is_none() && !e.cancelled;
         if let Some(e) = map.get_mut(&c.dedupe_key).filter(open) {
             e.cancelled = true;
-            ctx.cancelled.lock().unwrap().insert(c.dedupe_key.clone());
-        }
-        // A finished result is its run's outcome: the cancel says that its
-        // dispatch wants it no longer, not that no later one will. Kept for
-        // those (adopt_assignment), it is reaped a ttl on, as when its
-        // session closes; a cancel for an earlier adoption leaves it.
-        let held = |e: &&mut ResumableBuild| e.finished.is_some() && e.build_id == c.build_id;
-        if let Some(e) = map.get_mut(&c.dedupe_key).filter(held) {
-            e.released.get_or_insert_with(Instant::now);
+            ctx.cancelled.lock().unwrap().insert(c.dedupe_key);
+            // A build held for its agent fails at once (resume::held).
+            e.wake();
         }
         drop(map);
         // A build waiting for an agent looks at its cancel now.
@@ -357,8 +384,10 @@ pub(super) async fn handle_cancel(
 /// Everything needed to launch a staged build.
 struct LaunchEnv<'a> {
     ctx: &'a Arc<WorkerCtx>,
+    /// The session's Control, which a build's threads get too: a log and
+    /// Resumed must come before their result, which only one stream orders.
     out_tx: &'a mpsc::Sender<WorkerMessage>,
-    build_timeout: Duration,
+    build_timeout: Option<Duration>,
     /// Assignments received this session, declared with the capacity.
     assignments: AtomicU64,
 }
@@ -379,7 +408,7 @@ fn grant_slots(
             break;
         };
         let build = active.remove(&ready.pop_front().unwrap()).unwrap();
-        launch_build(build, lease, env);
+        launch_build(env.ctx, build, lease, env.out_tx, env.build_timeout);
     }
 }
 
@@ -388,35 +417,30 @@ async fn handle_assignment(
     a: BuildAssignment,
     active: &mut HashMap<String, ActiveBuild>,
     wake: &mpsc::UnboundedSender<Wake>,
-    env: &LaunchEnv<'_>,
+    out_tx: &mpsc::Sender<WorkerMessage>,
+    ctx: &Arc<WorkerCtx>,
 ) -> Result<Option<String>> {
-    let ctx = env.ctx;
     // A key we already hold means a hub (likely freshly restarted)
-    // re-dispatched a build we are running or have finished: adopt
-    // the new build_id and deliver the result when there is one,
-    // instead of building again.
-    if let Some(adoption) = ctx.adopt_assignment(&a, env.out_tx) {
+    // re-dispatched a build we run or have finished: adopt the new
+    // build_id and deliver the result when there is one, instead of
+    // building again. Resumed has its room first, so that the result
+    // cannot pass it.
+    let room = out_tx.reserve().await;
+    let room = room.map_err(|_| err_msg("hub connection lost"))?;
+    if let Some((adoption, finished)) = ctx.adopt_assignment(&a, out_tx) {
         tracing::info!(id = a.build_id, key = a.dedupe_key, "build resumed");
-        let (ctx, out_tx) = (ctx.clone(), env.out_tx.clone());
-        // Told first, off the loop. Read after the adoption: a run
-        // finished by then has its result delivered to it.
-        tokio::task::spawn_blocking(move || {
-            let held = (ctx.resumable.lock().unwrap().get(&a.dedupe_key))
-                .map(|e| (e.finished.is_some(), e.run));
-            let (finished, run) = held.unwrap_or_default();
-            let build_id = a.build_id.clone();
-            let resumed = Resumed {
-                build_id,
-                finished,
-                run,
-            };
-            let resumed = msg(worker_message::Msg::Resumed(resumed));
-            if out_tx.blocking_send(resumed).is_ok() {
-                try_deliver(&ctx, &a.dedupe_key, Some(adoption));
-            }
-        });
+        // The run it holds, which the assignment's run stands for.
+        let run = (ctx.resumable.lock().unwrap().get(&a.dedupe_key)).and_then(|e| e.run);
+        room.send(msg(worker_message::Msg::Resumed(Resumed {
+            build_id: a.build_id.clone(),
+            finished,
+            run,
+        })));
+        let ctx = ctx.clone();
+        tokio::task::spawn_blocking(move || try_deliver(&ctx, &a.dedupe_key, Some(adoption)));
         return Ok(None);
     }
+    drop(room);
     tracing::info!(id = a.build_id, "build assigned");
     // build ids are never reused; a duplicate is a confused hub
     if let Some(old) = active.remove(&a.build_id) {
@@ -431,7 +455,7 @@ async fn handle_assignment(
             Ok(Some(build_id))
         }
         Err(e) => {
-            fail_build(env.out_tx, (&build_id, run), &e).await?;
+            fail_build(out_tx, (&build_id, run), &e).await?;
             Ok(None)
         }
     }
@@ -440,33 +464,43 @@ async fn handle_assignment(
 /// Register a fully-staged build as resumable and run it on a blocking
 /// thread; the result is delivered via the resumable registry, so the
 /// build outlives this session.
-fn launch_build(build: ActiveBuild, mut lease: Lease, env: &LaunchEnv<'_>) {
-    let (ctx, out_tx, build_timeout) = (env.ctx.clone(), env.out_tx.clone(), env.build_timeout);
+fn launch_build(
+    ctx: &Arc<WorkerCtx>,
+    build: ActiveBuild,
+    mut lease: Lease,
+    out_tx: &mpsc::Sender<WorkerMessage>,
+    build_timeout: Option<Duration>,
+) {
+    let ctx = ctx.clone();
+    let out_tx = out_tx.clone();
     let key = build.assignment.dedupe_key.clone();
     ResumableBuild::launch(
         &ctx,
         key.clone(),
-        // No log tail: execute() streams the log live itself.
         ResumableBuild {
             build_id: build.assignment.build_id.clone(),
             run: build.assignment.run,
             out_tx: Some(out_tx.clone()),
+            awaited: true,
+            released: None,
+            finished: None,
+            adopting: false,
+            adopt_call: None,
+            delivery: DeliveryState::default(),
+            adoption: 0,
             dir: build.dir.clone(),
+            // execute() streams the log live itself
+            log_tail: None,
+            cancelled: false,
+            wait: None,
             worker_name: build.assignment.worker_name.clone(),
-            ..ResumableBuild::default()
         },
     );
-    // The run's first message, after the build's Needs, which the loop has
-    // sent on the same channel, and before its builder spawns. A session
-    // gone by then misses it, as one gone just after it would.
-    let (build_id, run) = (build.assignment.build_id.clone(), build.assignment.run);
-    let started = msg(worker_message::Msg::Started(Started { build_id, run }));
-    // A producer's attach, told at Started, waits for its listener (DD10).
+    // A producer's attach, told at Started, waits for its listener.
     if let Some(h) = &ctx.handoffs {
         h.expect(&key, &build.assignment.handoff_token, &build.dir);
     }
     tokio::task::spawn_blocking(move || {
-        let _ = out_tx.blocking_send(started);
         let fin = execute_to_finished(&build, &mut lease, &out_tx, build_timeout);
         drop((build, lease));
         if let Some(h) = &ctx.handoffs {
@@ -502,11 +536,11 @@ async fn fail_build(
     out_tx
         .send(msg(worker_message::Msg::Result(BuildResult {
             build_id: build_id.into(),
-            run,
             exit_code: 1,
             outputs: vec![],
             error: err,
             usage: None,
+            run,
             handoff_expired: false,
         })))
         .await?;
@@ -514,42 +548,12 @@ async fn fail_build(
 }
 
 #[cfg(test)]
-mod negotiate_tests;
+mod assignment_tests;
+
+#[cfg(test)]
+mod tests;
+
 #[cfg(test)]
 mod report_tests;
 #[cfg(test)]
-mod slow_link_tests;
-#[cfg(test)]
-mod started_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A declaration tells the hub which of its capacity are free slots,
-    /// apart from the one build staged ahead while every build holds a lease
-    /// and none waits for one: none ahead with a build ready.
-    #[tokio::test]
-    async fn a_declaration_tells_free_slots_from_the_lookahead() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let agents = ["1.sock", "2.sock"].map(|s| dir.path().join(s)).to_vec();
-        let ctx = WorkerCtx::for_test(dir.path(), 4, agents)?;
-        let _lease = ctx.agents.lease();
-        let (out_tx, _) = mpsc::channel(1);
-        let env = LaunchEnv {
-            ctx: &ctx,
-            out_tx: &out_tx,
-            build_timeout: Duration::ZERO,
-            assignments: AtomicU64::default(),
-        };
-        for (ready, want) in [(vec![], (2, Some(1))), (vec!["b".into()], (1, Some(1)))] {
-            let Some(worker_message::Msg::RequestJob(r)) =
-                capacity(&HashMap::new(), &VecDeque::from(ready), &env).msg
-            else {
-                panic!("expected RequestJob");
-            };
-            assert_eq!((r.capacity, r.free_slots), want);
-        }
-        Ok(())
-    }
-}
+mod wait_tests;

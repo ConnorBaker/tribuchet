@@ -1,9 +1,11 @@
-//! The handoff socket (DD10, DD11): DT8, DT9 and the worker's half of DT15.
+//! The handoff socket: the worker's half.
 
-use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 
 use super::*;
+use crate::proto::BuildAssignment;
+use crate::worker::WorkerCtx;
+use crate::worker::resume::ResumableBuild;
 use sandbox_proto::agent::HandoffRequest;
 
 const KEY: &str = "k";
@@ -24,9 +26,11 @@ fn served(dir: &Path) -> (Arc<Handoffs>, u64, PathBuf) {
 }
 
 /// What the handoff socket at `path` answers `token` with: a listener's
-/// inode, or the error.
+/// inode, or the error; no answer within 30 s is an error too.
 fn fetch(path: &Path, token: &[u8]) -> Result<u64, String> {
     let conn = UnixStream::connect(path).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
     let req = call::Call::Handoff(HandoffRequest {
         token: token.to_vec(),
     });
@@ -46,7 +50,7 @@ fn copies(inode: u64) -> usize {
         .count()
 }
 
-/// DT8 (DD11): the listener goes only to the holder of its run's token, and
+/// The listener goes only to the holder of its run's token, and
 /// once; the worker keeps no copy after; the run's dir records it.
 #[test]
 fn handoff_needs_the_runs_token_and_happens_once() {
@@ -68,7 +72,7 @@ fn handoff_needs_the_runs_token_and_happens_once() {
     assert!(!handoffs.lapsed(KEY, dir.path()), "a handed-off run lapsed");
 }
 
-/// DT8: the hub's dispatch of a resume gives its attach a token of its
+/// The hub's dispatch of a resume gives its attach a token of its
 /// own, which the worker takes in place of the first.
 #[test]
 fn a_resume_retokens_the_run() {
@@ -79,7 +83,7 @@ fn a_resume_retokens_the_run() {
     assert_eq!(fetch(&path, &[3; 16]), Ok(inode));
 }
 
-/// DT9 (DD10): a failed send records no handoff and keeps the listener for
+/// A failed send records no handoff and keeps the listener for
 /// the next request; a restarted worker (no entry) finds a run lapsed
 /// unless its dir records the handoff.
 #[test]
@@ -108,15 +112,20 @@ fn a_handoff_is_recorded_only_after_its_send() {
     );
 }
 
-/// DT15, the worker's half (DD10): a listener no attach fetched by its
+/// A listener no attach fetched by its
 /// deadline is closed, so the producer's connect() is refused rather than
-/// queued, and the run lapses; one fetched in time never does.
+/// queued, and the run lapses; one fetched in time never does. Closed is
+/// read from this process's fds: a connect would also reach a copy that a
+/// parallel test's fork holds until its exec.
 #[test]
 fn the_deadline_closes_an_unfetched_listener() {
     let dir = tempfile::tempdir().unwrap();
     let handoffs = Handoffs::default();
     let path = dir.path().join("rpc.sock");
     let listener = UnixListener::bind(&path).unwrap();
+    let inode = fs::metadata(format!("/proc/self/fd/{}", listener.as_raw_fd()))
+        .unwrap()
+        .ino();
     handoffs.ready(KEY, TOKEN, OwnedFd::from(listener), dir.path());
     assert!(
         !handoffs.lapsed(KEY, dir.path()),
@@ -128,11 +137,10 @@ fn the_deadline_closes_an_unfetched_listener() {
         handoffs.lapsed(KEY, dir.path()),
         "not lapsed at its deadline"
     );
-    let refused = UnixStream::connect(&path).unwrap_err();
-    assert_eq!(refused.kind(), ErrorKind::ConnectionRefused, "{refused}");
+    assert_eq!(copies(inode), 0, "the lapsed listener is still open");
 }
 
-/// DD11: an empty token names no run, not even one given none (by a hub
+/// An empty token names no run, not even one given none (by a hub
 /// that predates producers): no listener goes out for it.
 #[test]
 fn an_empty_token_names_no_run() {
@@ -147,7 +155,7 @@ fn an_empty_token_names_no_run() {
     assert!(refused, "an empty token was served: {got:?}");
 }
 
-/// DD10: the hub tells attach a run's token at Started, which the worker
+/// The hub tells attach a run's token at Started, which the worker
 /// sends once it expects the run, before the agent started its builder
 /// (which may wait for an agent): a request that comes first waits for
 /// the listener, and is served once it came; one for a run that ended
@@ -179,7 +187,7 @@ fn a_request_before_the_run_is_ready_waits_for_it() {
     assert!(unknown.contains(NO_SUCH_RUN), "{unknown}");
 }
 
-/// DD10, DD11: a resume retokens a run whose listener no attach fetched
+/// A resume retokens a run whose listener no attach fetched
 /// yet: its attach is told the new token now, so the listener waits
 /// HANDOFF_DEADLINE from the resume, not from the run's start. One handed
 /// off never lapses either way.
@@ -194,6 +202,30 @@ fn a_resume_gives_an_unfetched_listener_its_deadline_again() {
         "lapsed at the start's deadline after a resume"
     );
     assert_eq!(fetch(&path, &[3; 16]), Ok(inode));
+}
+
+/// A worker serves the handoff socket only where its config names one,
+/// at mode 0660: its owner and its group (handoff-gid) reach it.
+#[test]
+fn the_handoff_socket_is_served_only_where_set_for_its_group() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("handoff.sock");
+    let config = |extra: String| -> WorkerConfig {
+        toml::from_str(&format!("hub = \"http://hub\"\n{extra}")).unwrap()
+    };
+    let unset = start(&config(String::new())).unwrap();
+    assert!(unset.is_none(), "served with no handoff-socket");
+    let set = start(&config(format!(
+        "handoff-socket = {:?}",
+        path.display().to_string()
+    )));
+    assert!(set.is_ok_and(|h| h.is_some()), "not served where set");
+    let served = UnixStream::connect(&path).is_ok();
+    assert!(served, "nothing serves the socket");
+    let answer = fetch(&path, TOKEN).unwrap_err();
+    assert!(answer.contains(NO_SUCH_RUN), "{answer}");
+    let mode = fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o660, "the socket's mode");
 }
 
 /// A connection that sends no request is answered, and so let go, once
@@ -214,4 +246,29 @@ fn a_silent_connection_is_let_go() {
         .as_ref()
         .is_err_and(|e| e.contains("expected a handoff request"));
     assert!(answered, "the silent connection was held: {answer:?}");
+}
+
+/// A later dispatch of a run held here is adopted under the token the hub
+/// gave that dispatch's attach, which the listener then goes to.
+#[test]
+fn an_adoption_retokens_its_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = WorkerCtx::for_test(dir.path(), 1, vec![]).unwrap();
+    let handoffs = Arc::new(Handoffs::default());
+    Arc::get_mut(&mut ctx).unwrap().handoffs = Some(handoffs.clone());
+    let listener = UnixListener::bind(dir.path().join("rpc.sock")).unwrap();
+    handoffs.ready(KEY, TOKEN, OwnedFd::from(listener), dir.path());
+    ResumableBuild::insert(&ctx, KEY.into(), "b1".into(), dir.path().into(), None);
+    let a = BuildAssignment {
+        build_id: "b2".into(),
+        dedupe_key: KEY.into(),
+        handoff_token: vec![3; 16],
+        ..Default::default()
+    };
+    let (out_tx, _out_rx) = tokio::sync::mpsc::channel(8);
+    let adopted = ctx.adopt_assignment(&a, &out_tx);
+    assert!(matches!(adopted, Some((_, false))), "{adopted:?}");
+    assert!(handoffs.take(&[3; 16]).is_ok(), "not under the new token");
+    // Gone from the registry, the log tailer stops.
+    ctx.resumable.lock().unwrap().clear();
 }

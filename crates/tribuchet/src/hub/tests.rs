@@ -1,41 +1,20 @@
+use std::env;
+use std::fs;
+use std::io;
+use std::process::Command;
+
 use super::*;
-use std::collections::HashSet;
-use std::{fs, io};
 
-use hyper_util::rt::TokioIo;
-use tonic::transport::{Endpoint, Server, Uri};
-use tower::service_fn;
+mod lost;
+mod placement;
+mod reconnect;
 
-use crate::testlog::Captured;
-use state::{FLOOR, Replay};
-use submit::AttachSvc;
+use state::Replay;
 
 use crate::config::NixConfig;
-use crate::proto::attach_hub_client::AttachHubClient;
-use crate::proto::{
-    AttachEvent, BuildAssignment, BuildMessage, BuildRequest, Heartbeat, Need, Resumed, SystemCaps,
-    TmpDirChunk, attach_hub_server, build_message,
-};
-
-mod attempts;
-mod clientless;
-mod clientless_chain;
-mod clientless_farm;
-mod daemon;
-mod diverge;
-pub(super) mod fake_daemon;
-mod isolation;
-mod order;
-mod rank;
-mod reconnect;
-mod share;
-pub(crate) mod slow_link;
-use slow_link::spawn_session;
-mod unlisted;
-mod usage;
-
-/// 32-char base32 hash part for synthetic store paths.
-pub(super) const H: &str = "00000000000000000000000000000000";
+use crate::hub::link::one_stream;
+use crate::hub::relay::daemon::fake::{Daemon, hub_with};
+use crate::proto::{AttachEvent, BuildRequest, BuildResult, Heartbeat, SystemCaps};
 
 fn heartbeat(max_jobs: Option<u32>) -> WorkerMessage {
     WorkerMessage {
@@ -44,61 +23,6 @@ fn heartbeat(max_jobs: Option<u32>) -> WorkerMessage {
             ..Default::default()
         })),
     }
-}
-
-/// Submit `req` through the attach service on a connection of its own,
-/// as the attach program does: the build's events, as its client reads
-/// them.
-pub(super) async fn submit(state: &Arc<HubState>, req: BuildRequest) -> Streaming<AttachEvent> {
-    try_submit(state, req).await.unwrap()
-}
-
-/// What the attach service answers `req` with.
-pub(super) async fn try_submit(
-    state: &Arc<HubState>,
-    req: BuildRequest,
-) -> Result<Streaming<AttachEvent>, Status> {
-    let svc = attach_hub_server::AttachHubServer::new(AttachSvc {
-        state: state.clone(),
-    });
-    let (client, server) = tokio::io::duplex(1 << 16);
-    tokio::spawn(
-        Server::builder()
-            .add_service(svc)
-            .serve_with_incoming(tokio_stream::once(Ok::<_, io::Error>(server))),
-    );
-    let mut client = Some(client);
-    let channel = Endpoint::from_static("http://hub.invalid")
-        .connect_with_connector(service_fn(move |_: Uri| {
-            let io = client.take().map(TokioIo::new);
-            async move { io.ok_or_else(|| io::Error::other("connected once")) }
-        }))
-        .await
-        .unwrap();
-    let submission = [
-        build_message::Msg::Request(req),
-        build_message::Msg::TmpDir(TmpDirChunk {
-            zstd_chunk: Vec::new(),
-            eof: true,
-        }),
-    ]
-    .map(|msg| BuildMessage { msg: Some(msg) });
-    AttachHubClient::new(channel)
-        .build(tokio_stream::iter(submission))
-        .await
-        .map(tonic::Response::into_inner)
-}
-
-/// Heartbeats on `to_hub` every minute, as a worker sends them every
-/// 30 s. Without them the hub ends the session at WORKER_SILENCE_TIMEOUT,
-/// which long waits outlast, and a build whose session died is requeued.
-fn keep_alive(to_hub: &mpsc::Sender<WorkerMessage>) {
-    let to_hub = to_hub.clone();
-    tokio::spawn(async move {
-        while to_hub.send(heartbeat(None)).await.is_ok() {
-            tokio::time::sleep(Duration::from_mins(1)).await;
-        }
-    });
 }
 
 /// A heartbeat carries the worker's current capacity, e.g. after
@@ -133,7 +57,7 @@ async fn heartbeat_updates_the_advertised_capacity() {
         }
         conf().contains(&line)
     };
-    let guard = CapsGuard::new(state.clone(), caps);
+    let guard = CapsGuard::bare(state.clone(), caps);
     assert!(written(2).await, "{}", conf());
     let id = guard.id;
     let (tx, rx) = mpsc::channel(4);
@@ -141,13 +65,25 @@ async fn heartbeat_updates_the_advertised_capacity() {
     tx.send(heartbeat(None)).await.unwrap();
     drop(tx);
     let admission = Arc::new(Mutex::new(Admission::default()));
-    route_loop(rx, Router::default(), admission, state.clone(), id).await;
+    let out_tx = mpsc::channel(1).0;
+    route_loop(
+        rx,
+        Router::default(),
+        admission,
+        state.clone(),
+        id,
+        String::new(),
+        out_tx,
+    )
+    .await;
     let jobs = state.worker_caps.lock().unwrap()[&id].max_jobs;
     assert_eq!(jobs, 3);
     assert!(written(3).await, "{}", conf());
 }
 
-pub(super) fn caps(name: &str) -> WorkerCaps {
+mod losses;
+
+fn caps(name: &str) -> WorkerCaps {
     WorkerCaps {
         name: name.into(),
         connected_at: Instant::now(),
@@ -157,14 +93,16 @@ pub(super) fn caps(name: &str) -> WorkerCaps {
 }
 
 /// A worker session as worker_loop registers it.
-pub(super) fn register(state: &Arc<HubState>, name: &str, held: &[&str]) -> CapsGuard {
-    let guard = CapsGuard::new(state.clone(), caps(name));
-    let held: Vec<String> = held.iter().map(|k| (*k).to_owned()).collect();
-    state.hold(guard.id, &held, false);
+fn register(state: &Arc<HubState>, name: &str, held: &[&str]) -> CapsGuard {
+    let guard = CapsGuard::bare(state.clone(), caps(name));
+    let keys = held.iter().map(|k| (*k).to_owned()).collect();
+    state.held.lock().unwrap().insert(guard.id, keys);
     guard
 }
 
-pub(super) fn job(n: usize, replay: Arc<Replay>) -> Job {
+mod dispatch_line;
+
+fn job(n: usize, replay: Arc<Replay>) -> Job {
     Job {
         id: format!("{n:032x}"),
         key: format!("k{n}"),
@@ -174,154 +112,22 @@ pub(super) fn job(n: usize, replay: Arc<Replay>) -> Job {
         },
         tmp_dir_pack: Arc::new(Vec::new()),
         features: vec![],
+        path: Duration::ZERO,
         replay,
-        listing: Arc::default(),
+        listing: Mutex::default(),
         attempts: 0,
         transport_losses: 0,
         queued_at: Instant::now(),
         loss: None,
         deferred: None,
-        expected: placement::Expected::prior(false),
-        expected_at: None,
         sources: None,
-        placed: Default::default(),
     }
 }
 
-/// Dispatch `job` to `worker`, which says `said` about it, if anything,
-/// before its session dies, as when the worker unit restarts while the
-/// build runs.
-async fn lose_session(
-    state: &Arc<HubState>,
-    job: Job,
-    worker: CapsGuard,
-    said: impl IntoIterator<Item = worker_message::Msg>,
-) {
-    let router = Router::default();
-    let in_rx = router.register(&job.id);
-    for m in said {
-        router.route(m).await;
-    }
-    let (out_tx, _out_rx) = mpsc::channel(64);
-    let session = (worker.id, worker.caps.name.clone());
-    router.close_all();
-    drop(worker);
-    let sess = Arc::new(WorkerSession::new("w".into(), out_tx.clone()));
-    let admission = Arc::new(Mutex::new(Admission::default()));
-    supervise_job(
-        state.clone(),
-        job,
-        router,
-        out_tx,
-        in_rx,
-        sess,
-        session,
-        admission,
-    )
-    .await;
-}
-
-/// The worker says it holds a run of build `build_id`, `finished` or not.
-fn resumed(build_id: &str, finished: bool) -> worker_message::Msg {
-    let build_id = build_id.into();
-    worker_message::Msg::Resumed(Resumed {
-        build_id,
-        finished,
-        run: None,
-    })
-}
-
-#[tokio::test]
-async fn restarted_worker_gets_its_build_back() {
-    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
-    let _other = register(&state, "w2", &[]);
-    let replay = Arc::new(Replay::default());
-    let _client = replay.subscribe().await;
-    lose_session(&state, job(1, replay), register(&state, "w1", &[]), None).await;
-    assert!(
-        state.take_job(&caps("w2"), None).await.is_none(),
-        "build handed to another worker while its own reconnects"
-    );
-    let back = register(&state, "w1", &["k1"]);
-    assert!(state.take_job(&caps("w2"), None).await.is_none());
-    // Not counted: the dispatch to the worker that lost it settles it.
-    let resumed = state.take_job_by_key(back.id).await;
-    assert_eq!(
-        resumed.map(|j| (j.attempts, j.loss.is_some())),
-        Some((0, true))
-    );
-}
-
-#[tokio::test]
-async fn build_goes_elsewhere_once_the_grace_ends() {
-    let state = Arc::new(HubState::for_test(Duration::from_secs(1)));
-    let _other = register(&state, "w2", &[]);
-    let replay = Arc::new(Replay::default());
-    let _client = replay.subscribe().await;
-    lose_session(&state, job(1, replay), register(&state, "w1", &[]), None).await;
-    assert!(state.take_job(&caps("w2"), None).await.is_none());
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    assert!(state.take_job(&caps("w2"), None).await.is_some());
-}
-
-/// The worker came back without the build (it was still staging):
-/// no reason to keep it from the others any longer.
-#[tokio::test]
-async fn build_is_released_when_its_worker_returns_without_it() {
-    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
-    let _other = register(&state, "w2", &[]);
-    let replay = Arc::new(Replay::default());
-    let _client = replay.subscribe().await;
-    lose_session(&state, job(1, replay), register(&state, "w1", &[]), None).await;
-    let _back = register(&state, "w1", &[]);
-    assert!(state.take_job(&caps("w2"), None).await.is_some());
-}
-
-/// No worker returns and none other serves the system: the build is
-/// held, not failed, and its client is told it waits. A capable
-/// worker that registers later gets it.
-#[tokio::test(start_paused = true)]
-async fn client_waits_when_no_worker_returns() {
-    let mut state = Arc::new(HubState::for_test(Duration::from_millis(200)));
-    Arc::get_mut(&mut state).unwrap().started_at =
-        Instant::now().checked_sub(Duration::from_mins(1)).unwrap();
-    let replay = Arc::new(Replay::default());
-    let mut client = replay.subscribe().await;
-    let worker = register(&state, "w1", &[]);
-    let lost = tokio::time::Instant::now();
-    lose_session(&state, job(1, replay), worker, None).await;
-    let told = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(AttachEvent { event: Some(e) })) = client.recv().await {
-            match e {
-                attach_event::Event::Error(e) => return Err(e),
-                attach_event::Event::Log(l) if String::from_utf8_lossy(&l).contains("waiting") => {
-                    return Ok(());
-                }
-                _ => {}
-            }
-        }
-        Err("stream ended".to_owned())
-    })
-    .await
-    .expect("the client was told nothing");
-    assert_eq!(told, Ok(()));
-    // Told a second past the 200 ms grace (hold_unservable), not before.
-    let waited = lost.elapsed().as_millis();
-    assert!(waited >= 1200, "told after {waited} ms");
-    let _back = register(&state, "w2", &[]);
-    assert!(
-        state.take_job(&caps("w2"), None).await.is_some(),
-        "the held build was not handed out"
-    );
-}
-
-/// A queued build with a client attached, which a test session's worker
-/// has no free slot for: work that wants a slot. Returns its client.
-async fn wanting_a_slot(state: &HubState, n: usize) -> mpsc::Receiver<Result<AttachEvent, Status>> {
-    let j = job(n, Arc::new(Replay::default()));
-    let client = j.replay.subscribe().await;
-    state.queue.lock().await.push_back(j);
-    client
+fn queued(n: usize) -> Vec<Job> {
+    (0..n)
+        .map(|i| job(i, Arc::new(Replay::default())))
+        .collect()
 }
 
 fn request_job(capacity: u32, assignments: Option<u64>) -> WorkerMessage {
@@ -334,93 +140,71 @@ fn request_job(capacity: u32, assignments: Option<u64>) -> WorkerMessage {
     }
 }
 
-/// A hub session the test drives as a worker.
-pub(super) struct Worker {
-    to_hub: mpsc::Sender<WorkerMessage>,
-    from_hub: mpsc::Receiver<Result<HubMessage, Status>>,
-    hub: tokio::task::JoinHandle<()>,
-}
-
-/// Worker `name`, with `slots`, registered holding the builds `held`.
-pub(super) fn connect(state: &Arc<HubState>, name: &str, slots: u32, held: &[&str]) -> Worker {
-    let register = Register {
-        worker_name: name.into(),
-        caps: vec![SystemCaps {
-            system: "x86_64-linux".into(),
-            features: vec![],
-        }],
-        resumable_keys: held.iter().map(|k| (*k).to_owned()).collect(),
-        max_jobs: slots,
-        ..Register::default()
-    };
-    let (out_tx, from_hub) = mpsc::channel(256);
-    let (to_hub, in_rx) = mpsc::channel(64);
-    let hub = spawn_session(state.clone(), register, out_tx, in_rx);
-    Worker {
-        to_hub,
-        from_hub,
-        hub,
-    }
-}
-
-impl Worker {
-    /// The next assignment, if one comes within two seconds.
-    async fn assignment(&mut self) -> Option<BuildAssignment> {
-        let wait = Duration::from_secs(2);
-        while let Ok(Some(m)) = tokio::time::timeout(wait, self.from_hub.recv()).await {
-            if let Ok(HubMessage {
-                msg: Some(hub_message::Msg::Assignment(a)),
-            }) = m
-            {
-                return Some(a);
-            }
-        }
-        None
-    }
-
-    async fn send(&self, msg: worker_message::Msg) {
-        self.to_hub
-            .send(WorkerMessage { msg: Some(msg) })
-            .await
-            .unwrap();
-    }
-}
-
 /// A hub session for a two-slot worker with `jobs` queued builds,
 /// each with a client attached.
 struct Session {
     state: Arc<HubState>,
     to_hub: mpsc::Sender<WorkerMessage>,
     from_hub: mpsc::Receiver<Result<HubMessage, Status>>,
-    hub: tokio::task::JoinHandle<()>,
     clients: Vec<mpsc::Receiver<Result<AttachEvent, Status>>>,
 }
 
-async fn session(jobs: Vec<Job>) -> Session {
-    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
+/// The worker registers holding the builds `held`. The channels are as
+/// the Session handler makes them. No nix-daemon answers this hub.
+async fn session(jobs: Vec<Job>, held: &[&str]) -> Session {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = HubState::for_test(Duration::from_secs(30));
+    state.daemon_pool = harmonia_store_remote::ConnectionPool::new(
+        dir.path().join("no-daemon.sock"),
+        harmonia_store_remote::PoolConfig::default(),
+    );
+    let state = Arc::new(state);
     let mut clients = Vec::new();
     for j in jobs {
         clients.push(j.replay.subscribe().await);
         state.queue.lock().await.push_back(j);
     }
-    let Worker {
-        to_hub,
-        from_hub,
-        hub,
-    } = connect(&state, "w", 2, &[]);
+    let register = Register {
+        worker_name: "w".into(),
+        caps: vec![SystemCaps {
+            system: "x86_64-linux".into(),
+            features: vec![],
+        }],
+        resumable_keys: held.iter().map(|k| (*k).to_owned()).collect(),
+        max_jobs: 2,
+        cores: None,
+        build_memory: None,
+        build_timeout_secs: None,
+        held: vec![],
+        lost: vec![],
+        session: vec![],
+    };
+    let (out_tx, from_hub) = mpsc::channel(64);
+    let (to_hub, in_rx) = mpsc::channel(64);
+    let (ctl, bulk) = ((out_tx.clone(), in_rx), one_stream(out_tx));
+    tokio::spawn(worker_loop(state.clone(), register, ctl, bulk));
     Session {
         state,
         to_hub,
         from_hub,
-        hub,
         clients,
     }
 }
 
-fn queued(n: usize) -> Vec<Job> {
-    (0..n)
-        .map(|i| job(i, Arc::new(Replay::default())))
-        .collect()
+/// Read `client`'s events until its build is dispatched, then drop it:
+/// the client leaves. The bound (a client's verdict, as
+/// clientless_tests) ends a form that never dispatches.
+async fn leave_once_dispatched(mut client: mpsc::Receiver<Result<AttachEvent, Status>>) {
+    let dispatched = async {
+        while let Some(Ok(AttachEvent { event })) = client.recv().await {
+            if matches!(event, Some(attach_event::Event::Dispatched(_))) {
+                return true;
+            }
+        }
+        false
+    };
+    let dispatched = tokio::time::timeout(Duration::from_mins(1), dispatched).await;
+    assert_eq!(dispatched, Ok(true), "the build was not dispatched");
 }
 
 /// Assignments the hub sends until it is quiet for `quiet`.
@@ -440,160 +224,310 @@ async fn assignments(
     ids
 }
 
-const QUIET: Duration = Duration::from_millis(500);
+/// Longer than worker_loop sleeps between two looks at the queue.
+const QUIET: Duration = Duration::from_secs(2);
 
-/// What is left of a worker's declaration (worker/session.rs
-/// declare_capacity): its capacity less the assignments sent that it
-/// had not seen. A worker re-declares as the first assignment takes a
-/// slot, and again on its first heartbeat tick, before the others in
-/// flight reach it; neither may be granted on top of what was sent. A
-/// worker predating the count declares what is left as is.
-#[test]
-fn a_declaration_leaves_free_what_the_worker_has_not_been_sent() {
-    let rows = [
-        (0, 3, Some(0), 3),
-        (3, 2, Some(1), 0),
-        (3, 3, Some(0), 0),
-        (3, 1, Some(3), 1),
-        (5, 1, Some(0), 0),
-        (2, 1, None, 1),
-    ];
-    for (sent, capacity, assignments, free) in rows {
-        let mut a = Admission {
-            sent,
-            ..Admission::default()
-        };
-        a.declare(&RequestJob {
-            capacity,
-            assignments,
-            free_slots: None,
-        });
-        assert_eq!(
-            a.free, free,
-            "{sent} sent; {capacity} declared, {assignments:?} seen"
-        );
-    }
-}
-
-/// A two-slot worker's session: three free get three builds; a
-/// declaration that has seen one of them, none more; one that has seen
-/// all three, a slot freed, the next at once, well inside the one-second
-/// queue poll, naming the worker as the hub knows it (in tailscale mode
-/// the tailnet node name) for the notes the worker sends the client.
-#[tokio::test]
-async fn a_session_sends_what_its_declarations_leave_free() {
-    let mut s = session(queued(6)).await;
+/// A worker declares its capacity again as each assignment arrives
+/// (worker/session.rs, declare_capacity). The hub may have sent more
+/// before such a declaration reaches it. Those are part of what the
+/// worker declared earlier, and are not granted a second time.
+#[tokio::test(start_paused = true)]
+async fn a_declaration_does_not_grant_again_what_is_in_flight() {
+    let mut s = session(queued(8), &[]).await;
+    // Two slots and one lookahead, nothing received yet.
     s.to_hub.send(request_job(3, Some(0))).await.unwrap();
     assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 3);
-    s.to_hub.send(request_job(2, Some(1))).await.unwrap();
-    assert_eq!(
-        assignments(&mut s.from_hub, QUIET).await,
-        Vec::<String>::new()
-    );
+    // Counted as the first, the second and the third of them arrived.
+    for (capacity, received) in [(2, 1), (1, 2), (0, 3)] {
+        let declared = request_job(capacity, Some(received));
+        s.to_hub.send(declared).await.unwrap();
+        let again = assignments(&mut s.from_hub, QUIET).await;
+        assert_eq!(again.len(), 0, "{capacity} granted a second time");
+    }
+    // A build ended: one slot is free and all three were counted.
     s.to_hub.send(request_job(1, Some(3))).await.unwrap();
-    let next = tokio::time::timeout(Duration::from_millis(300), async {
-        loop {
-            if let Some(Ok(HubMessage {
-                msg: Some(hub_message::Msg::Assignment(a)),
-            })) = s.from_hub.recv().await
-            {
-                break a.worker_name;
-            }
-        }
-    })
-    .await;
-    s.hub.abort();
-    assert_eq!(next.as_deref(), Ok("w"), "the freed slot");
+    assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 1);
 }
 
-/// A build whose assignment could not be prepared (here: the local
-/// daemon cannot be asked about a cached input, and the client left
-/// while the hub waited for it) is given up unsent. The worker never
-/// counted it, so it must not keep holding one of the worker's slots.
+/// A worker that predates the count sends none. Its declaration stands
+/// as it is, as before.
 #[tokio::test(start_paused = true)]
-async fn an_assignment_never_sent_holds_no_capacity() {
-    let input = format!("/nix/store/{H}-cached");
+async fn a_declaration_without_a_count_stands_as_it_is() {
+    let mut s = session(queued(8), &[]).await;
+    s.to_hub.send(request_job(3, None)).await.unwrap();
+    assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 3);
+    s.to_hub.send(request_job(2, None)).await.unwrap();
+    assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 2);
+}
+
+/// A build the worker holds from before a hub restart is assigned to it
+/// whatever it declared. The worker counts that assignment like any
+/// other, so the hub counts it as sent.
+#[tokio::test(start_paused = true)]
+async fn an_assignment_by_key_is_counted_as_sent() {
+    let mut s = session(queued(8), &["k0"]).await;
+    let by_key = assignments(&mut s.from_hub, QUIET).await;
+    assert_eq!(by_key, [format!("{:032x}", 0)]);
+    s.to_hub.send(request_job(2, Some(1))).await.unwrap();
+    assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 2);
+    // Counted when the second of the three assignments had arrived.
+    s.to_hub.send(request_job(1, Some(2))).await.unwrap();
+    let again = assignments(&mut s.from_hub, QUIET).await;
+    assert_eq!(again.len(), 0, "the third was granted a second time");
+}
+
+/// Two builds assigned by key are in flight when the worker, both slots
+/// taken by them, declares its one lookahead: more is in flight than it
+/// offers, so nothing is granted. A count above what the hub has sent
+/// takes nothing off.
+#[tokio::test(start_paused = true)]
+async fn a_declaration_grants_nothing_below_what_is_in_flight() {
+    let mut s = session(queued(8), &["k0", "k1"]).await;
+    assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 2);
+    s.to_hub.send(request_job(1, Some(0))).await.unwrap();
+    let more = assignments(&mut s.from_hub, QUIET).await;
+    assert_eq!(more.len(), 0, "granted with two in flight for one offered");
+    s.to_hub.send(request_job(1, Some(5))).await.unwrap();
+    let one = assignments(&mut s.from_hub, QUIET).await;
+    assert_eq!(one.len(), 1, "a count above the hub's took capacity off");
+}
+
+/// An assignment the hub could not prepare is never sent (here its
+/// daemon does not answer for an input whose recipe is cached). The
+/// worker never counts it, so it is not taken off the worker's next
+/// declaration.
+#[tokio::test(start_paused = true)]
+async fn an_assignment_never_sent_is_not_counted() {
+    let input = "/nix/store/00000000000000000000000000000000-input".to_owned();
     let mut unsendable = job(0, Arc::new(Replay::default()));
     unsendable.req.input_paths = vec![input.clone()];
     let sendable = job(1, Arc::new(Replay::default()));
-    let mut s = session(vec![unsendable, sendable]).await;
-    keep_alive(&s.to_hub);
-    s.state
-        .chunks
-        .store_recipe(input, vec![0], Arc::new(Vec::new()));
+    let mut s = session(vec![unsendable, sendable], &[]).await;
+    s.state.chunks.store_recipe(input, vec![], Arc::default());
     s.to_hub.send(request_job(1, Some(0))).await.unwrap();
+    let unsent = assignments(&mut s.from_hub, QUIET).await;
+    assert_eq!(unsent.len(), 0, "the first build was sent");
     // Dispatched, so the hub is past the abandoned-client check and
     // waits for its daemon; the client leaves.
-    let mut client = s.clients.remove(0);
-    while let Some(Ok(AttachEvent { event })) = client.recv().await {
-        if matches!(event, Some(attach_event::Event::Dispatched(_))) {
-            break;
-        }
-    }
-    drop(client);
+    leave_once_dispatched(s.clients.remove(0)).await;
     // Given up once the client has been gone FLOOR, the other build
     // wanting the slot, checked every 2 s.
-    tokio::time::sleep(FLOOR + Duration::from_secs(6)).await;
+    tokio::time::sleep(state::clientless::FLOOR + Duration::from_secs(6)).await;
     s.to_hub.send(request_job(1, Some(0))).await.unwrap();
     let sent = assignments(&mut s.from_hub, QUIET).await;
-    s.hub.abort();
-    assert_eq!(sent, vec![format!("{:032x}", 1)]);
+    assert_eq!(
+        sent,
+        [format!("{:032x}", 1)],
+        "the unsent one was taken off"
+    );
 }
 
-/// The dispatch line names the derivation and carries the session's
-/// last capacity declaration and what is left of it.
-#[tokio::test]
-async fn the_dispatch_line_names_the_derivation_and_the_declaration() {
-    let log = Captured::default();
-    let _guard = log.install();
-    let mut named = job(0, Arc::new(Replay::default()));
-    named.req.outputs = [("out".to_owned(), format!("/nix/store/{H}-hello-2.12"))].into();
-    let mut s = session(vec![named]).await;
-    s.to_hub.send(request_job(3, Some(0))).await.unwrap();
+/// A build that ended was sent, and the worker goes on counting its
+/// assignment. Only an assignment never sent leaves the hub's count.
+async fn stays_counted_as_sent(exit_code: i32) {
+    let mut s = session(queued(8), &[]).await;
+    s.to_hub.send(request_job(1, Some(0))).await.unwrap();
+    let first = assignments(&mut s.from_hub, QUIET).await;
+    assert_eq!(first.len(), 1);
+    // The worker reports the build's end, so its run ends on the hub.
+    let ended = worker_message::Msg::Result(BuildResult {
+        build_id: first[0].clone(),
+        exit_code,
+        ..Default::default()
+    });
+    let ended = WorkerMessage { msg: Some(ended) };
+    s.to_hub.send(ended).await.unwrap();
+    // Its slot is free again, and its assignment was counted.
+    s.to_hub.send(request_job(1, Some(1))).await.unwrap();
     assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 1);
-    s.hub.abort();
-    let line = log.line("dispatching build");
-    for field in [
-        r#"drv="hello-2.12""#,
-        "worker=",
-        "resumed=false",
-        "capacity=3",
-        "assignments=0",
-        "free=2",
-        "sent=1",
-    ] {
-        assert!(line.contains(field), "{field} missing from {line}");
+    // Declared again before the second arrived, as a heartbeat does.
+    s.to_hub.send(request_job(1, Some(1))).await.unwrap();
+    let again = assignments(&mut s.from_hub, QUIET).await;
+    assert_eq!(again.len(), 0, "the second was granted a second time");
+}
+
+/// The build failed on the worker: its run ends in a verdict.
+#[tokio::test(start_paused = true)]
+async fn an_ended_build_stays_counted_as_sent() {
+    stays_counted_as_sent(1).await;
+}
+
+/// The worker reports what is no exit code: the run ends in an error.
+#[tokio::test(start_paused = true)]
+async fn a_build_ended_by_an_error_stays_counted_as_sent() {
+    stays_counted_as_sent(256).await;
+}
+
+/// A declaration of nothing reaches the hub between worker_loop's look
+/// at what is left and its take of a build. That build is sent, and the
+/// take stops at nothing: no further build is.
+#[tokio::test(start_paused = true)]
+async fn a_take_after_a_declaration_of_nothing_stops_at_nothing() {
+    let mut s = session(queued(8), &[]).await;
+    let others_run = || tokio::time::sleep(Duration::from_millis(1));
+    // The session's read of strays at its registration takes the queue
+    // first: it ends, and worker_loop waits with nothing declared.
+    others_run().await;
+    // The queue is held: worker_loop waits for it in take_job_by_key.
+    let queue = s.state.queue.lock().await;
+    s.to_hub.send(request_job(1, Some(0))).await.unwrap();
+    others_run().await;
+    // The queue goes to worker_loop and comes back here (the lock is
+    // fair): it found no build by key, saw one left and waits in take_job.
+    drop(queue);
+    let queue = s.state.queue.lock().await;
+    s.to_hub.send(request_job(0, Some(0))).await.unwrap();
+    others_run().await;
+    drop(queue);
+    let sent = assignments(&mut s.from_hub, QUIET).await;
+    assert_eq!(sent.len(), 1, "the take went below nothing");
+}
+
+/// An assignment never sent leaves the hub's count by one: the build
+/// sent before it stays counted.
+#[tokio::test(start_paused = true)]
+async fn an_assignment_never_sent_leaves_the_others_counted() {
+    let input = "/nix/store/00000000000000000000000000000000-input".to_owned();
+    let mut jobs = queued(4);
+    jobs[1].req.input_paths = vec![input.clone()];
+    let mut s = session(jobs, &[]).await;
+    s.state.chunks.store_recipe(input, vec![], Arc::default());
+    s.to_hub.send(request_job(2, Some(0))).await.unwrap();
+    let first = assignments(&mut s.from_hub, QUIET).await;
+    assert_eq!(first, [format!("{:032x}", 0)], "the second build was sent");
+    // Declared again before the first arrived: one of the two is on its
+    // way, the other never will be. Dispatched, it waits for the hub's
+    // daemon; its client leaves, and once gone FLOOR, the other builds
+    // wanting the slot, checked every 2 s, it is given up unsent.
+    leave_once_dispatched(s.clients.remove(1)).await;
+    tokio::time::sleep(state::clientless::FLOOR + Duration::from_secs(6)).await;
+    s.to_hub.send(request_job(2, Some(0))).await.unwrap();
+    let sent = assignments(&mut s.from_hub, QUIET).await;
+    assert_eq!(sent, [format!("{:032x}", 2)], "one unsent, one in flight");
+}
+
+/// The DEBUG lines this thread emits while `capture`'s guard lives.
+#[derive(Clone, Default)]
+struct DebugLog(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for DebugLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
-/// An older worker may advertise recursive-nix; the hub never
-/// hands it a build that requires it, and still hands it one that
-/// requires a feature it serves.
-#[tokio::test]
-async fn a_worker_advertising_recursive_nix_gets_no_build_requiring_it() {
-    let state = Arc::new(HubState::for_test(Duration::from_secs(30)));
-    let features = ["recursive-nix", "big-parallel"].map(str::to_owned);
-    let mut clients = Vec::new();
-    for (n, feature) in features.iter().enumerate() {
-        let mut j = job(n, Arc::new(Replay::default()));
-        j.features = vec![feature.clone()];
-        clients.push(j.replay.subscribe().await);
-        state.queue.lock().await.push_back(j);
+impl DebugLog {
+    fn capture(&self) -> tracing::dispatcher::DefaultGuard {
+        let log = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || log.clone())
+            .finish();
+        tracing::dispatcher::set_default(&tracing::Dispatch::new(subscriber))
     }
-    let register = Register {
-        worker_name: "old".into(),
-        caps: vec![SystemCaps {
-            system: "x86_64-linux".into(),
-            features: features.to_vec(),
-        }],
-        max_jobs: 2,
-        ..Register::default()
+
+    fn lines(&self, needle: &str) -> Vec<String> {
+        let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        log.lines()
+            .filter(|l| l.contains(needle))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// Each declaration is logged with what the worker sent and what the
+/// hub has left of it once it took off the assignments in flight. Run
+/// alone in a process (the test below): a callsite caches the interest
+/// of the thread that registers it, so no other thread may reach first.
+#[tokio::test(start_paused = true)]
+#[ignore = "run alone, in its own process, by the test below"]
+async fn declarations_alone() {
+    let log = DebugLog::default();
+    let _guard = log.capture();
+    let mut s = session(queued(8), &[]).await;
+    s.to_hub.send(request_job(3, Some(0))).await.unwrap();
+    assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 3);
+    // Counted as the first of the three arrived: two are in flight.
+    s.to_hub.send(request_job(2, Some(1))).await.unwrap();
+    assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 0);
+    let lines = log.lines("capacity declared");
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    let declared = [
+        ["capacity=3", "assignments=0", "free=3"],
+        ["capacity=2", "assignments=1", "free=0"],
+    ];
+    for (line, fields) in lines.iter().zip(declared) {
+        assert!(
+            line.contains(" DEBUG ") && line.contains("session="),
+            "{line}"
+        );
+        for field in fields {
+            assert!(line.contains(field), "{field} missing from {line}");
+        }
+    }
+}
+
+/// `declarations_alone` in a process of its own, its only test thread.
+#[test]
+fn a_declaration_is_logged_with_what_is_left_of_it() {
+    let out = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "hub::tests::declarations_alone"])
+        .args(["--ignored", "--test-threads=1"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("1 passed"), "{text}");
+}
+
+/// A build its worker has not said it started is reported with the
+/// session's idle slots: three of four free, one since sent.
+#[tokio::test(start_paused = true)]
+async fn a_report_names_the_sessions_idle_slots() {
+    testlog::capture();
+    let mut s = session(queued(1), &[]).await;
+    let declared = RequestJob {
+        capacity: 4,
+        assignments: Some(0),
+        free_slots: Some(3),
     };
-    let (out_tx, mut from_hub) = mpsc::channel(256);
-    let (to_hub, in_rx) = mpsc::channel(64);
-    let hub = spawn_session(state.clone(), register, out_tx, in_rx);
-    to_hub.send(request_job(2, Some(0))).await.unwrap();
-    let sent = assignments(&mut from_hub, QUIET).await;
-    hub.abort();
-    assert_eq!(sent, [format!("{:032x}", 1)]);
+    let msg = Some(worker_message::Msg::RequestJob(declared));
+    s.to_hub.send(WorkerMessage { msg }).await.unwrap();
+    assert_eq!(assignments(&mut s.from_hub, QUIET).await.len(), 1);
+    // Past one report, heard from within the silence timeout.
+    for _ in 0..5 {
+        let msg = Some(worker_message::Msg::Heartbeat(Heartbeat::default()));
+        s.to_hub.send(WorkerMessage { msg }).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(150)).await;
+    }
+    let line = testlog::line("build not started");
+    assert!(line.contains("idle=Some(2)"), "{line}");
+    // Its two slots as it registered, so some agent is free.
+    for field in ["slots=Some(2)", r#"worker_agents="some_free""#] {
+        assert!(line.contains(field), "{field} in {line}");
+    }
+}
+
+/// Each dispatch is a run of its own: its assignment names a run id no
+/// assignment had before.
+#[tokio::test(start_paused = true)]
+async fn each_assignment_is_a_run_of_its_own() {
+    let mut s = session(queued(2), &[]).await;
+    s.to_hub.send(request_job(2, Some(0))).await.unwrap();
+    let mut runs = Vec::new();
+    while let Ok(Some(m)) = tokio::time::timeout(QUIET, s.from_hub.recv()).await {
+        if let Ok(HubMessage {
+            msg: Some(hub_message::Msg::Assignment(a)),
+        }) = m
+        {
+            runs.push(a.run.expect("an assignment names its run"));
+        }
+    }
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_ne!(runs[0], runs[1], "one run id for two dispatches");
 }

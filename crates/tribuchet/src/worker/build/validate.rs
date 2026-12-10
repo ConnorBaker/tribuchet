@@ -37,14 +37,14 @@ pub(in crate::worker) fn validate_assignment(a: &BuildAssignment) -> Result<()> 
 }
 
 /// The basename of a producer's (builder-rpc-v0) socket in its tmp dir
-/// (DD3): its NIX_REMOTE must be `unix://<tmp_dir_in_sandbox>/<name>`,
+/// its NIX_REMOTE must be `unix://<tmp_dir_in_sandbox>/<name>`,
 /// as Nix sets it; anything else is refused. None for every other build,
-/// whatever its NIX_REMOTE (a recursive-nix build has one too, DD1).
-pub(in crate::worker) fn rpc_socket(a: &BuildAssignment) -> Result<Option<String>> {
+/// whatever its NIX_REMOTE (a recursive-nix build has one too).
+pub(in crate::worker) fn rpc_socket(a: &BuildAssignment) -> Result<Option<String>, String> {
     if !producer(&a.required_features) {
         return Ok(None);
     }
-    let remote = a.env.get("NIX_REMOTE").map(String::as_str).unwrap_or("");
+    let remote = a.env.get("NIX_REMOTE").map_or("", String::as_str);
     let path = remote.strip_prefix("unix://").map(Path::new);
     let name = path.and_then(|p| {
         let in_tmp = p.parent() == Some(Path::new(&a.tmp_dir_in_sandbox));
@@ -56,9 +56,7 @@ pub(in crate::worker) fn rpc_socket(a: &BuildAssignment) -> Result<Option<String
         (in_tmp && single).then(|| p.file_name()?.to_str().map(str::to_owned))?
     });
     name.map(Some).ok_or_else(|| {
-        err_msg(format!(
-            "a producer's NIX_REMOTE must name a socket in its tmp dir, not {remote:?}"
-        ))
+        format!("a producer's NIX_REMOTE must name a socket in its tmp dir, not {remote:?}")
     })
 }
 
@@ -79,7 +77,7 @@ mod tests {
         }
     }
 
-    /// DT12 (DD1, DD3): a producer gets the socket its NIX_REMOTE names in its
+    /// A producer gets the socket its NIX_REMOTE names in its
     /// tmp dir, whatever the name; one outside it, or none, is refused. A
     /// recursive-nix build or a plain one gets none, NIX_REMOTE or not.
     #[test]

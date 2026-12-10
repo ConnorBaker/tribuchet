@@ -11,24 +11,35 @@ use tonic::Status;
 
 use super::{Inbox, msg_name, recv, send};
 use crate::chunker::{Recipe, decode_chunk, parse_recipe};
-use crate::chunkstore::Hash;
+use crate::chunkstore::{Hash, PinGuard};
 use crate::errors::{Error, Result, err_ctx, err_msg};
 use crate::hub::chunkcache::ChunkCache;
-use crate::hub::state::{HubState, Job, KeptOutputs};
+use crate::hub::state::{Delivery, HubState, Job};
 use crate::proto::{
     HubMessage, Manifest, Need, OutputNar, attach_event, hub_message, worker_message,
 };
 
+#[cfg(test)]
+mod late;
+
 pub(super) struct Announced {
     store_path: String,
-    recipe: Arc<Recipe>,
+    recipe: Recipe,
 }
 
 impl Announced {
     fn new(store_path: String, hashes: &[u8], sizes: &[u64]) -> Result<Self> {
-        let recipe = Arc::new(parse_recipe(&store_path, hashes, sizes)?);
+        let recipe = parse_recipe(&store_path, hashes, sizes)?;
         Ok(Self { store_path, recipe })
     }
+}
+
+/// What the replay keeps of a delivery for a client that joins late. The
+/// pin goes with it: repeats still read back from the cache.
+fn delivery(state: &HubState, pin: PinGuard, outputs: &[Announced]) -> Delivery {
+    let named = |a: &Announced| (a.store_path.clone(), a.recipe.clone());
+    let delivered = outputs.iter().map(named).collect();
+    Delivery::new(state.chunks.clone(), pin, delivered)
 }
 
 /// Checked to be exactly the requested set: a missing output is a
@@ -68,19 +79,23 @@ struct ChunkSource<'a> {
 impl ChunkSource<'_> {
     /// The chunk's zstd frame, plaintext verified against the recipe.
     /// The delivery's hashes are pinned, so repeats read back from the
-    /// cache. Cache I/O runs on the blocking pool, off this worker.
+    /// cache. Cache I/O runs on the blocking pool.
     async fn get(&mut self, hash: &Hash, size: usize) -> Result<Vec<u8>> {
+        let (cache, h) = (self.cache.clone(), *hash);
         let frame = if self.needed.remove(hash) {
             let frame = self.receive(hash).await?;
             decode_chunk(&frame, hash, size).map_err(err_ctx("output chunk"))?;
-            let cache = self.cache.clone();
-            let hash = *hash;
-            spawn_blocking(move || cache.admit(hash, &frame).map(|()| frame))
+            spawn_blocking(move || cache.admit(h, &frame).map(|()| frame))
                 .await
                 .map_err(err_ctx("cache admit task panicked"))?
                 .map_err(|e| err_msg(format!("caching output chunk: {e}")))?
         } else {
-            self.cache.read_checked(hash, size).await?
+            let frame = spawn_blocking(move || cache.locate(&h).and_then(|f| f.read().ok()))
+                .await
+                .map_err(err_ctx("cache read task panicked"))?
+                .ok_or_else(|| err_msg("pinned output chunk missing from the cache"))?;
+            decode_chunk(&frame, hash, size).map_err(err_ctx("cached output chunk"))?;
+            frame
         };
         Ok(frame)
     }
@@ -122,24 +137,25 @@ pub(super) async fn deliver_outputs(
     outputs: Vec<Announced>,
 ) -> Result<()> {
     let cache = &state.chunks;
-    let all = || outputs.iter().flat_map(|a| a.recipe.iter());
-    // Held by the replay, past this delivery when a client missed it.
-    let pin = cache.pin(all().map(|(h, _)| *h));
-    let kept = outputs
+    let all: Vec<Hash> = outputs
         .iter()
-        .map(|a| (a.store_path.clone(), a.recipe.clone()))
+        .flat_map(|a| a.recipe.iter().map(|(h, _)| *h))
         .collect();
-    job.replay
-        .keep_outputs(KeptOutputs::new(state.chunks.clone(), kept, pin))
-        .await;
-    let mut needed = HashSet::new();
-    let mut hashes = Vec::new();
-    for (h, _) in all() {
-        if !needed.contains(h) && cache.locate(h).is_none() {
-            needed.insert(*h);
-            hashes.extend_from_slice(h);
+    let c = cache.clone();
+    let (pin, needed, hashes) = spawn_blocking(move || {
+        let pin = c.pin(all.iter().copied());
+        let mut needed = HashSet::new();
+        let mut hashes = Vec::new();
+        for h in &all {
+            if !needed.contains(h) && c.locate(h).is_none() {
+                needed.insert(*h);
+                hashes.extend_from_slice(h);
+            }
         }
-    }
+        (pin, needed, hashes)
+    })
+    .await
+    .map_err(err_ctx("cache lookup task panicked"))?;
     tracing::debug!(
         id = job.id,
         needed = needed.len(),
@@ -154,13 +170,14 @@ pub(super) async fn deliver_outputs(
         }),
     )
     .await?;
+    job.replay.deliver(delivery(state, pin, &outputs)).await;
     let mut src = ChunkSource {
         cache,
         needed,
         in_rx,
     };
     for a in &outputs {
-        for (hash, size) in a.recipe.iter() {
+        for (hash, size) in &a.recipe {
             let frame = src.get(hash, *size).await?;
             job.replay
                 .publish(attach_event::Event::Output(OutputNar {
@@ -182,4 +199,65 @@ pub(super) async fn deliver_outputs(
 }
 
 #[cfg(test)]
-mod stall_tests;
+mod tests {
+    use std::sync::Mutex as StdMutex;
+    use std::time::{Duration, Instant};
+
+    use zstd::bulk::compress;
+
+    use super::*;
+    use crate::chunkstore::probe;
+    use crate::hub::state::Replay;
+    use crate::proto::{BuildRequest, ChunkFrame};
+
+    /// Delivery admits a received chunk and reads its repeat back on the
+    /// blocking pool: the runtime's thread, the test's own, does no store
+    /// I/O and takes no store lock.
+    #[tokio::test]
+    async fn delivery_keeps_store_io_off_the_runtime() {
+        let state = HubState::for_test(Duration::ZERO);
+        let job = Job {
+            id: "b1".into(),
+            key: "k1".into(),
+            req: BuildRequest::default(),
+            tmp_dir_pack: Arc::new(Vec::new()),
+            features: vec![],
+            path: Duration::ZERO,
+            replay: Arc::new(Replay::default()),
+            listing: StdMutex::default(),
+            attempts: 0,
+            transport_losses: 0,
+            queued_at: Instant::now(),
+            loss: None,
+            deferred: None,
+            sources: None,
+        };
+        let data = b"an output chunk".to_vec();
+        let hash: Hash = *blake3::hash(&data).as_bytes();
+        let size = data.len() as u64;
+        let out = "/nix/store/00000000000000000000000000000000-out".to_string();
+        let announced = Announced::new(out, &[hash, hash].concat(), &[size, size]).unwrap();
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let (in_tx, bulk) = mpsc::channel(8);
+        let ctl = mpsc::unbounded_channel().1;
+        let mut in_rx = Inbox { ctl, bulk };
+        for (zstd, eof) in [(compress(&data, 3).unwrap(), false), (Vec::new(), true)] {
+            let c = ChunkFrame {
+                build_id: "b1".into(),
+                hash: hash.to_vec(),
+                zstd,
+                eof,
+            };
+            in_tx.send(worker_message::Msg::Chunk(c)).await.unwrap();
+        }
+        let io_here = probe::record(|| true);
+        deliver_outputs(&state, &job, &out_tx, &mut in_rx, vec![announced])
+            .await
+            .unwrap();
+        assert!(io_here.borrow().is_empty(), "store I/O on the runtime");
+        let Some(hub_message::Msg::Need(need)) = out_rx.recv().await.unwrap().unwrap().msg else {
+            panic!("expected a Need");
+        };
+        assert_eq!(need.hashes, hash.to_vec(), "the Need lists the chunk once");
+    }
+}

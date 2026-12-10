@@ -1,7 +1,8 @@
 //! The `dyndrv` phase (nix/tests/phase-dyndrv.nix): dynamic-derivation
 //! producers (builder-rpc-v0) built through Tribuchet, the hub's Nix being
 //! the farm's. In order, in one test, since each step sets the workers up
-//! for the next (DESIGN.md, "Dynamic-derivation producers": R1, DD8a, OQ1):
+//! for the next (DESIGN.md: R1 in the opening section; "Dynamic-derivation
+//! producers": DD8a, OQ1):
 //!
 //! - Step 8: both workers advertise builder-rpc-v0. Under a scripted load,
 //!   a producer whose build.json carries drvPath and one whose does not are
@@ -297,8 +298,11 @@ fn can_build_locally(drv: &str) -> String {
 }
 
 fn step9() {
+    // p9's own line: the earlier steps' producers reached their clients too.
+    let reached = "producer.s run reached its client";
+    let before = count(Node::Hub, HUB, reached);
     produce("p9", "--arg other true --arg seconds 60");
-    wait_journal(Node::Hub, HUB, "producer.s run reached its client", 300);
+    wait_until_succeeds(Node::Hub, &more_than(HUB, reached, before), 300);
     assert_eq!(can_build_locally("p9"), "true", "step 9's client");
     // Lose the run: the hub's worker goes, its agent and the run with it,
     // and the worker comes back without it.
@@ -338,7 +342,13 @@ fn step9() {
             "relayed producer.s run is lost; no fresh run"
         ) > 0
     );
-    assert!(count(Node::Hub, HUB, "hub cannot build it; declining") > 0);
+    assert!(
+        count(
+            Node::Hub,
+            HUB,
+            "build declined: the producer.s run was lost"
+        ) > 0
+    );
     assert!(
         !log.contains("Attempted to submit duplicate output"),
         "{log}"

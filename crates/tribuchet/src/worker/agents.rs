@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::io;
+use std::net::Shutdown;
 use std::time::Duration;
 
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -27,9 +28,10 @@ use sandbox_proto::framing;
 use crate::errors::{Error, Result, chain, err_ctx, err_msg};
 use crate::sockpath;
 
-/// How long the worker waits on an agent call it bounds (Adopt, Status,
-/// Shutdown): a worker starting up does not wait on a stopped agent
-/// (unbounded, startup stayed unregistered 30.4 s and 71.4 s in VM runs).
+/// How long the worker waits on an agent call it bounds (Status,
+/// Shutdown, the reply to Adopt), and on every connect: neither a
+/// starting worker, the startup sweep nor a rescan waits on an agent
+/// that accepts a connection and never answers, or accepts none.
 pub(super) const AGENT_ANSWER: Duration = Duration::from_secs(7);
 
 /// SBPL string literal escaping: a quote or backslash in an
@@ -117,16 +119,36 @@ pub(super) fn seatbelt_profile(
 /// socket unit leaves its file behind (RemoveOnStop=no). `connect` is
 /// the only step of an agent call that yields a context-wrapped
 /// io::Error. Or the connection dropped unanswered: the agent service
-/// failed. An error the agent replies with is not this.
+/// failed. Or the agent's listen queue stayed full (`silent`). An
+/// error the agent replies with is not this.
 pub(super) fn unreachable(e: &Error) -> bool {
     match e {
         Error::Context { source, .. } => source.downcast_ref::<io::Error>().is_some_and(|e| {
             matches!(
                 e.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::WouldBlock
             )
         }),
         Error::Framing(framing::Error::ConnectionClosed | framing::Error::Io { .. }) => true,
+        _ => false,
+    }
+}
+
+/// The agent took the connection and did not answer in time: it is
+/// stopped, or busy (it serves Kill, Finish and Cleanup one at a time).
+/// Or it took none while its listen queue stayed full. What it has, it
+/// still has.
+pub(super) fn silent(e: &Error) -> bool {
+    match e {
+        Error::Framing(framing::Error::Io { source, .. }) => matches!(
+            source.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ),
+        Error::Context { source, .. } => source
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::WouldBlock),
         _ => false,
     }
 }
@@ -144,25 +166,32 @@ pub(super) struct AgentBuild {
 }
 
 impl AgentBuild {
-    /// Start a build on the agent behind `socket`. The fds carry the
-    /// packed tmp dir and the builder's stdout/stderr.
+    /// Start a build on the agent behind `socket`, waiting `within` for
+    /// its answer: a limit of zero has run out before the call. The fds
+    /// carry the packed tmp dir and the builder's stdout/stderr.
     pub(super) fn start(
         socket: &Path,
         req: &StartRequest,
         tmp_pack: &fs::File,
         log: &fs::File,
+        within: Option<Duration>,
     ) -> Result<Self> {
-        let conn = connect(socket)?;
+        if within == Some(Duration::ZERO) {
+            return Err(err_msg("build timed out before its agent started it"));
+        }
+        let conn = connect(socket, AGENT_ANSWER)?;
+        bound(&conn, within)?;
         framing::send_call(
             &conn,
             call::Call::Start(Box::new(req.clone())),
             &[tmp_pack.as_raw_fd(), log.as_raw_fd()],
         )?;
-        let (reply, fds) = framing::recv_reply(&conn)?;
+        let (reply, mut fds) = framing::recv_reply(&conn)?;
+        // The lease waits for the exit notice, however late.
+        bound(&conn, None)?;
         let reply::Reply::Start(reply) = reply else {
             return Err(err_msg(format!("unexpected agent reply {reply:?}")));
         };
-        let mut fds = fds;
         let listener = if reply.rpc_listener { fds.pop() } else { None };
         Ok(Self {
             conn,
@@ -175,23 +204,39 @@ impl AgentBuild {
 
     /// Reattach to a build a previous worker generation started.
     /// Returns the build plus its exit code if it already finished.
-    /// The agent answers within AGENT_ANSWER, or the call fails as
-    /// unreachable.
+    /// The reply is waited for AGENT_ANSWER at most; the exit notice
+    /// after it comes when the build ends, so the lease has no bound.
     pub(super) fn adopt(socket: &Path, build_id: &str) -> Result<(Self, Option<i32>)> {
-        let conn = connect_bounded(socket)?;
+        Self::adopt_within(socket, build_id, AGENT_ANSWER, |_| {}).map_err(|e| *e)
+    }
+
+    /// `adopt`, waiting `within` for the agent's reply. `asked` gets the
+    /// call's connection once the call is sent: shutting it down ends
+    /// the wait with an error.
+    pub(super) fn adopt_within(
+        socket: &Path,
+        build_id: &str,
+        within: Duration,
+        asked: impl FnOnce(&UnixStream),
+    ) -> Result<(Self, Option<i32>), Box<Error>> {
+        let conn = connect(socket, within)?;
+        bound(&conn, Some(within))?;
         framing::send_call(
             &conn,
             call::Call::Adopt(AdoptRequest {
                 build_id: build_id.into(),
             }),
             &[],
-        )?;
-        let (reply, fds) = framing::recv_reply(&conn)?;
-        let reply::Reply::Adopt(reply) = reply else {
-            return Err(err_msg(format!("unexpected agent reply {reply:?}")));
-        };
-        // The lease connection then waits for the exit notice, unbounded.
+        )
+        .map_err(Error::from)?;
+        asked(&conn);
+        let (reply, fds) = framing::recv_reply(&conn).map_err(Error::from)?;
         bound(&conn, None)?;
+        let reply::Reply::Adopt(reply) = reply else {
+            return Err(Box::new(err_msg(format!(
+                "unexpected agent reply {reply:?}"
+            ))));
+        };
         let build = Self {
             conn,
             pid: reply.pid,
@@ -210,20 +255,30 @@ impl AgentBuild {
         };
         Ok(notice)
     }
+
+    /// Stop waiting on the lease: a `wait_exit` blocked on it returns
+    /// an error.
+    pub(super) fn close(&self) {
+        let _ = self.conn.shutdown(Shutdown::Both);
+    }
 }
 
-fn connect(socket: &Path) -> Result<UnixStream> {
-    sockpath::connect(socket).map_err(err_ctx(format!(
+/// Connect within `within`, waiting at most that long on an agent
+/// whose listen queue is full. The stream then has no bound.
+fn connect(socket: &Path, within: Duration) -> Result<UnixStream> {
+    let conn = sockpath::connect_within(socket, within).map_err(err_ctx(format!(
         "connecting to the build agent at {}",
         socket.display()
-    )))
+    )))?;
+    bound(&conn, None)?;
+    Ok(conn)
 }
 
 /// A connection whose reads and writes give up after AGENT_ANSWER,
 /// for calls the agent answers at once. A timeout is a framing I/O
 /// error, which `unreachable` counts.
 fn connect_bounded(socket: &Path) -> Result<UnixStream> {
-    let conn = connect(socket)?;
+    let conn = connect(socket, AGENT_ANSWER)?;
     bound(&conn, Some(AGENT_ANSWER))?;
     Ok(conn)
 }
@@ -234,9 +289,12 @@ fn bound(conn: &UnixStream, within: Option<Duration>) -> Result<()> {
         .map_err(err_ctx("bounding an agent call"))
 }
 
-/// Fire a control call that replies with an empty message.
-fn control(socket: &Path, call: call::Call) -> Result<()> {
-    control_on(&connect(socket)?, call)
+/// Fire a control call that replies with an empty message, within
+/// `within` if given (the connect within AGENT_ANSWER).
+fn control(socket: &Path, within: Option<Duration>, call: call::Call) -> Result<()> {
+    let conn = connect(socket, AGENT_ANSWER)?;
+    bound(&conn, within)?;
+    control_on(&conn, call)
 }
 
 fn control_on(conn: &UnixStream, call: call::Call) -> Result<()> {
@@ -257,20 +315,23 @@ pub(super) fn current_build(socket: &Path) -> Result<Option<String>> {
     Ok(reply.current)
 }
 
-/// Kill the build's processes. The agent keeps the build until Cleanup.
+/// Kill the build's processes, within AGENT_ANSWER: the agent sends
+/// the signals and answers. It keeps the build until Cleanup.
 pub(super) fn kill(socket: &Path, build_id: &str) -> Result<()> {
-    control(
-        socket,
+    control_on(
+        &connect_bounded(socket)?,
         call::Call::Kill(KillRequest {
             build_id: build_id.into(),
         }),
     )
 }
 
-/// Make the finished build's outputs readable by the worker.
-pub(super) fn finish(socket: &Path, build_id: &str) -> Result<()> {
+/// Make the finished build's outputs readable by the worker, within
+/// `within` where the build has a time limit.
+pub(super) fn finish(socket: &Path, build_id: &str, within: Option<Duration>) -> Result<()> {
     control(
         socket,
+        within,
         call::Call::Finish(FinishRequest {
             build_id: build_id.into(),
         }),
@@ -278,25 +339,30 @@ pub(super) fn finish(socket: &Path, build_id: &str) -> Result<()> {
 }
 
 /// Remove the build's scratch dir and scratch outputs; the agent
-/// forgets the build.
-pub(super) fn cleanup(socket: &Path, build_id: &str) -> Result<()> {
+/// forgets the build. Within `within` where the build has a time limit.
+pub(super) fn cleanup(socket: &Path, build_id: &str, within: Option<Duration>) -> Result<()> {
     control(
         socket,
+        within,
         call::Call::Cleanup(CleanupRequest {
             build_id: build_id.into(),
         }),
     )
 }
 
-/// Have the agent at `socket` forget build `id` (Cleanup), then exit
-/// (Shutdown), warning of the first that fails: a failed Cleanup as
-/// `what` failed.
-pub(super) fn retire(socket: &Path, id: &str, what: &str) {
-    if let Err(e) = cleanup(socket, id) {
+/// Have the agent at `socket` forget build `id` (Cleanup, within
+/// `within`), then exit (Shutdown), warning of the first that fails: a
+/// failed Cleanup as `what` failed. Whether a bounded Cleanup found the
+/// agent unreachable.
+pub(super) fn retire(socket: &Path, id: &str, within: Option<Duration>, what: &str) -> bool {
+    let cleaned = cleanup(socket, id, within);
+    let hung = within.is_some() && cleaned.as_ref().is_err_and(unreachable);
+    if let Err(e) = cleaned {
         tracing::warn!(id, "{what} failed: {}", chain(&e));
     } else if let Err(e) = shutdown(socket) {
         tracing::warn!(id, "agent shutdown failed: {}", chain(&e));
     }
+    hung
 }
 
 /// Ask an idle activated agent to exit, within AGENT_ANSWER. Sent
@@ -310,164 +376,4 @@ pub(super) fn shutdown(socket: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
-    use super::*;
-    use std::collections::HashMap;
-    use std::os::fd::IntoRawFd;
-    use std::{env, thread};
-
-    use crate::tmpdir::pack_zstd_dir;
-    use crate::worker::agent;
-
-    pub(in crate::worker) mod pool;
-
-    /// A dev-mode agent: self-bound socket, same uid.
-    pub(in crate::worker) fn spawn_agent(socket: &Path, state_dir: PathBuf) -> Result<()> {
-        let listener = sockpath::bind(socket)?;
-        thread::spawn(move || {
-            let _ = agent::run(&agent::Options {
-                socket: None,
-                listen_fd: Some(listener.into_raw_fd()),
-                state_dir,
-                worker_uid: None,
-                uid_base: None,
-                dedicated_uid: false,
-            });
-        });
-        Ok(())
-    }
-
-    /// A dev-mode agent plus a staged tmp dir pack for it, shared by
-    /// the tests below.
-    pub(in crate::worker) fn spawn_test_agent(dir: &Path) -> Result<(PathBuf, PathBuf)> {
-        let socket = dir.join("agent.sock");
-        spawn_agent(&socket, dir.join("state"))?;
-        // build dir carrying .attrs.json, like the client pack
-        let build = dir.join("top/build");
-        fs::create_dir_all(&build)?;
-        fs::write(build.join(".attrs.json"), "{}")?;
-        let pack_path = dir.join("top.tmpdir.zst");
-        fs::write(&pack_path, pack_zstd_dir(&build)?)?;
-        Ok((socket, pack_path))
-    }
-
-    pub(in crate::worker) fn start_request(
-        build_id: &str,
-        script: String,
-        outputs: Vec<String>,
-    ) -> StartRequest {
-        StartRequest {
-            build_id: build_id.into(),
-            builder: "/bin/sh".into(),
-            args: vec!["-c".into(), script],
-            // A real assignment's env carries PATH; the scripts here
-            // need it for mkdir.
-            env: HashMap::from([
-                ("NIX_BUILD_TOP".into(), "/build".into()),
-                ("PATH".into(), env::var("PATH").unwrap_or_default()),
-            ]),
-            tmp_dir_in_sandbox: "/build".into(),
-            profile: String::new(),
-            sandbox_json: None,
-            outputs,
-            rpc_socket: None,
-            memory_max_bytes: None,
-        }
-    }
-
-    /// Full lifecycle against a real agent on the same uid, without a
-    /// seatbelt profile (not permitted inside the Nix build sandbox):
-    /// Start with a tmp dir tar, exit notice, Adopt of the finished
-    /// build, Finish, Cleanup.
-    #[test]
-    fn agent_runs_a_build_end_to_end() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (socket, pack_path) = spawn_test_agent(dir.path())?;
-        let build_id = "0123456789abcdef0123456789abcdef";
-        let output = dir.path().join("fake-output");
-        let req = start_request(
-            build_id,
-            format!(
-                "test -f .attrs.json || exit 2; \
-                 test \"$NIX_BUILD_TOP\" = \"$PWD\" || exit 3; \
-                 echo built; mkdir {out}; echo data > {out}/file",
-                out = output.display()
-            ),
-            vec![output.to_string_lossy().into_owned()],
-        );
-        let log_path = dir.path().join("build.log");
-        let log_w = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)?;
-        let build = AgentBuild::start(&socket, &req, &fs::File::open(&pack_path)?, &log_w)?;
-        assert!(build.pid > 0);
-        let exit = build.wait_exit()?;
-        assert_eq!(exit.exit_code, 0);
-        assert!(exit.peak_memory_bytes > 0, "no memory reported");
-
-        let log = fs::read_to_string(&log_path)?;
-        assert!(log.contains("built"), "log: {log}");
-
-        let (_, exit) = AgentBuild::adopt(&socket, build_id)?;
-        assert_eq!(exit, Some(0));
-
-        finish(&socket, build_id)?;
-        assert_eq!(fs::read_to_string(output.join("file"))?, "data\n");
-
-        cleanup(&socket, build_id)?;
-        assert!(!output.exists());
-        assert!(!build.scratch_dir.exists());
-        Ok(())
-    }
-
-    /// The generated seatbelt profile, applied by a real agent: the
-    /// derivation env arrives, worker secrets are unreadable, writes
-    /// stay confined to the scratch dir and the declared output.
-    /// Skipped inside the Nix build sandbox (sandbox_init is not
-    /// permitted there); `nix develop -c cargo test` runs it.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn seatbelt_profile_confines_the_builder() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let (socket, pack_path) = spawn_test_agent(dir.path())?;
-        let build_id = "00000000000000000000000000000001";
-        // Canonical paths: the profile's path filters only match
-        // canonical paths and macOS temp dirs live under the /var
-        // symlink. Real outputs are /nix/store paths, already canonical.
-        let dir_path = dir.path().canonicalize()?;
-        let output = dir_path.join("fake-output");
-        let secret = dir_path.join("secret");
-        fs::write(&secret, "key-material")?;
-        let outside = dir_path.join("outside");
-        let outputs = vec![output.to_string_lossy().into_owned()];
-        let mut req = start_request(
-            build_id,
-            // Each escape attempt exits with its own code so a failure
-            // names the broken rule.
-            format!(
-                "test \"$NIX_BUILD_TOP\" = \"$PWD\" || exit 3; \
-                 cat {secret} 2>/dev/null && exit 4; \
-                 echo escaped > {outside} 2>/dev/null && exit 5; \
-                 echo scratch > scratch-file || exit 6; \
-                 mkdir {out} && echo data > {out}/file",
-                secret = secret.display(),
-                outside = outside.display(),
-                out = output.display()
-            ),
-            outputs.clone(),
-        );
-        req.profile = seatbelt_profile(&outputs, &[secret], false)?;
-        let log_w = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir_path.join("build.log"))?;
-        let build = AgentBuild::start(&socket, &req, &fs::File::open(&pack_path)?, &log_w)?;
-        assert_eq!(build.wait_exit()?.exit_code, 0);
-        assert!(!outside.exists());
-        finish(&socket, build_id)?;
-        assert_eq!(fs::read_to_string(output.join("file"))?, "data\n");
-        cleanup(&socket, build_id)?;
-        Ok(())
-    }
-}
+pub(super) mod tests;

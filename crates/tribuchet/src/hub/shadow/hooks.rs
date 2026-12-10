@@ -3,16 +3,15 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use super::{CLIENTS, Client, Mirror, Shadow, Sys, answers, id, key, serves, today};
-use crate::hub::losses::{Loss, Run};
+use super::{CLIENTS, Client, Mirror, Shadow, Sys, answers, id, key, serves};
 use crate::hub::semantics::{self as sem, Answer, Event, Outcome, Phase};
-use crate::hub::state::{HubState, Job};
+use crate::hub::state::Job;
 use crate::proto::{Register, RunId};
 
 impl Shadow {
     /// A client asks for `key`; it leaves as the returned Client drops.
     pub(in crate::hub) fn submit(self: &Arc<Self>, k: &str, sys: Sys, can_local: bool) -> Client {
-        let mut c = Client::untracked(can_local);
+        let mut c = Client::untracked();
         let Some(key) = key(k) else { return c };
         (c.key, c.id) = (key, CLIENTS.fetch_add(1, Relaxed) + 1);
         self.with(|m| {
@@ -32,19 +31,14 @@ impl Shadow {
         c
     }
 
-    /// No worker serves `key`, and the hub defers the client if its Nix can
-    /// build the key, else refuses it (L11): the core's Defer or Refuse.
+    /// No worker serves `key`, and the hub defers the client, whether or
+    /// not its Nix can build the key: the core's Defer (D2).
     pub(in crate::hub) fn declined(&self, k: &str, sys: Sys, can_local: bool) {
         self.with(|m| {
             let (Some(key), sys) = (key(k), m.system(sys.0, sys.1)) else {
                 return;
             };
             let client = CLIENTS.fetch_add(1, Relaxed) + 1;
-            let (choice, answer) = if can_local {
-                (Event::Defer { key, client }, Answer::Defer)
-            } else {
-                (Event::Refuse { key }, Answer::Refuse)
-            };
             let evs = vec![
                 Event::Submit {
                     key,
@@ -52,10 +46,10 @@ impl Shadow {
                     sys,
                     can_local,
                 },
-                choice,
+                Event::Defer { key, client },
                 Event::Leave { key, client },
             ];
-            m.feed("no capable worker", &[(key, answer)], evs);
+            m.feed("no capable worker", &[(key, Answer::Defer)], evs);
         });
     }
 
@@ -117,21 +111,22 @@ impl Shadow {
             m.on_run("started", id("started", run), &[], |run| Event::Ran {
                 run,
                 now,
-            })
+            });
         });
     }
 
-    /// The worker no longer holds `run` (ResultGone, or unlisted).
+    /// The worker no longer holds `run` (unlisted).
     pub(in crate::hub) fn gone(&self, point: &str, run: Option<&RunId>) {
         self.with(|m| {
             m.on_run(point, id(point, run), &[], |run| Event::Ran {
                 run,
                 now: None,
-            })
+            });
         });
     }
 
-    pub(in crate::hub) fn result(&self, job: &Job, run: Option<&RunId>, code: i32) {
+    /// `run`'s result, `code`, comes; `waiting` of `job`'s clients read it.
+    pub(in crate::hub) fn result(&self, job: &Job, run: Option<&RunId>, code: i32, waiting: usize) {
         let o = if code == 0 {
             Outcome::Built
         } else {
@@ -140,24 +135,24 @@ impl Shadow {
         let today = if code == 0 {
             vec![]
         } else {
-            today(job, Answer::Give(o))
+            answers(job, Answer::Give(o), waiting)
         };
         let now = Some(Phase::Finished(o));
         self.with(|m| {
             m.on_run("result", id("result", run), &today, |run| Event::Ran {
                 run,
                 now,
-            })
+            });
         });
     }
 
-    /// The hub holds `run`'s outputs and answers Built.
-    pub(in crate::hub) fn fetched(&self, job: &Job, run: Option<&RunId>) {
-        let today = today(job, Answer::Give(Outcome::Built));
+    /// The hub holds `run`'s outputs and answers Built to `waiting` clients.
+    pub(in crate::hub) fn fetched(&self, job: &Job, run: Option<&RunId>, waiting: usize) {
+        let today = answers(job, Answer::Give(Outcome::Built), waiting);
         self.with(|m| {
             m.on_run("fetched", id("fetched", run), &today, |run| {
                 Event::Fetched { run }
-            })
+            });
         });
     }
 
@@ -222,7 +217,7 @@ impl Shadow {
     }
 
     /// The hub sends the `clients` of `job` back to their own Nix (exit 222)
-    /// at `point`: a loss cap, its own verdict, or no capable worker.
+    /// at `point`: a loss cap, or its own verdict.
     pub(in crate::hub) fn deferred(&self, point: &str, job: &Job, clients: &[sem::Client]) {
         self.with(|m| {
             let Some(key) = key(&job.key) else { return };
@@ -232,44 +227,11 @@ impl Shadow {
         });
     }
 
-    /// No known worker serves queued `job`: the hub refuses its clients
-    /// still waiting, `waiting` of them (L11′).
-    pub(in crate::hub) fn refused(&self, job: &Job, waiting: usize) {
-        let today = answers(job, Answer::Refuse, waiting);
-        self.with(|m| {
-            let Some(key) = key(&job.key) else { return };
-            m.feed("no known worker", &today, vec![Event::Refuse { key }]);
-        });
-    }
-
-    /// The operator retires `worker` (U4).
+    /// The operator retires `worker`.
     pub(in crate::hub) fn decommissioned(&self, worker: &str) {
         self.with(|m| {
             let worker = m.name(worker);
             m.feed("decommission", &[], vec![Event::Decommission { worker }]);
         });
-    }
-
-    pub(in crate::hub) fn suspect(&self, worker: &str) {
-        self.with(|m| {
-            let worker = m.name(worker);
-            m.feed("grace over", &[], vec![Event::Suspect { worker }]);
-        });
-    }
-}
-
-impl HubState {
-    /// The hub stops waiting on `loss`'s worker, its session gone and the
-    /// worker not back: the core's Suspect. A started run of `key` there
-    /// ended with no known cause (D4).
-    pub(in crate::hub) fn given_up_on(&self, loss: &Loss, key: &str) {
-        let holding = self.holding.lock().unwrap();
-        let workers = self.worker_caps.lock().unwrap();
-        if !workers.contains_key(&loss.session) && !loss.back(&workers, &holding) {
-            if loss.run == Run::Started {
-                self.lost.mark(key);
-            }
-            self.shadow.suspect(&loss.worker);
-        }
     }
 }

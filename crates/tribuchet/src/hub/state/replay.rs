@@ -1,67 +1,58 @@
 //! Buffered per-build event replay for dedupe subscribers.
 
-use std::collections::{HashMap, VecDeque};
-use std::mem;
+use std::collections::{BTreeSet, VecDeque};
+use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::time::Instant;
 use tonic::Status;
 
-use super::{EventTx, MAX_REPLAY_BYTES, SUB_CHANNEL_SLACK};
-use crate::chunkstore::Hash;
-use crate::hub::shadow::Client;
-use crate::proto::{AttachEvent, DECLINE_EXIT_CODE, OutputNar, attach_event};
-pub(in crate::hub) use kept::KeptOutputs;
-use kept::unpin_after;
-use listener::Listener;
+#[path = "replay/caught_up.rs"]
+mod caught_up;
+#[path = "replay/delivery.rs"]
+mod delivery;
+#[cfg(test)]
+#[path = "replay/late.rs"]
+mod late;
+#[path = "replay/reader.rs"]
+mod reader;
 
-/// Said to a client that missed log lines, before what follows them.
+use caught_up::{caught_up, is_verdict};
+pub(in crate::hub) use delivery::Delivery;
+use reader::read;
+
+const SUB_STALL: Duration = Duration::from_mins(1);
+
+/// Said to a subscriber that joined after the cap pushed events out of
+/// the buffer, or that the cap overtook, before what follows its gap.
 const TRUNCATED: &str =
     "tribuchet: part of this build's log was dropped for this client; outputs follow in full\n";
 
-/// Said to a client behind what the log keeps while the build runs: a
-/// resubmit would come back to this same log (upstream's status and words).
-const EXHAUSTED: &str = "build output exceeded the replay buffer; retry after it finishes";
+use super::{EventTx, MAX_REPLAY_BYTES, SUB_CHANNEL_SLACK};
+use crate::hub::semantics as sem;
+use crate::hub::shadow::{Bind, Client};
+use crate::proto::{AttachEvent, attach_event};
 
 /// Buffered event log of one in-flight build; late identical submissions
 /// (dedupe) replay the buffer and then follow live. The buffer holds the
-/// compressed output chunks too, capped at MAX_REPLAY_BYTES. Each client
-/// reads at its own pace (`read`), publish waits for none; past the cap it
-/// may miss log lines, told so, but gets each chunk from the cache, unless
-/// it is behind even what the log keeps of those: then it is refused
-/// while the build runs, and resubmits once it ended.
+/// compressed output chunks too, capped at MAX_REPLAY_BYTES. Each
+/// subscriber has a reader that copies the buffer to it at its own pace;
+/// publish waits for none. A subscriber that joins after the cap pushed
+/// events out, or that the cap overtakes, misses log lines; it gets the
+/// outputs that went from the chunk cache.
 #[derive(Default)]
 pub(in crate::hub) struct Replay {
-    /// The build's id, for the warnings.
-    id: String,
-    inner: Mutex<ReplayInner>,
-    /// Woken at each event and at the build's end.
-    grew: Notify,
+    shared: Arc<Shared>,
     /// The waits (`Wait` bits) the clients were told of since the build
     /// was last dispatched.
     told_waiting: AtomicU8,
     /// Since when it has had no client, and when its current run
     /// started: kept across its dispatches (state/clientless.rs).
     hold: StdMutex<Hold>,
-    /// Each client, and whether its own Nix can build the key (canLocal):
-    /// a client's, not the build's, since clients sharing a key may differ.
-    clients: StdMutex<Vec<Listener>>,
-    /// Its answer was decided (close): no client joins. Set and read under
-    /// `clients`' lock.
-    closed: AtomicBool,
-    /// One past the last event published.
-    published: AtomicUsize,
-    /// Out of placement until a client joins, which brings back an input
-    /// the hub's store lacked (SEMANTICS-7 cut-over 10).
-    held: AtomicBool,
-    /// Clients that joined so far.
-    joins: AtomicUsize,
-    /// A producer's run as its attach relays it (hub/producer.rs, DD8,
-    /// DD8a): one lock, so that a RelayStarted and a loss are ordered.
+    /// A producer's run as its attach relays it (hub/producer.rs).
     pub(in crate::hub) relay: StdMutex<RelayRun>,
 }
 
@@ -82,427 +73,434 @@ struct Hold {
     run: Option<Instant>,
 }
 
+/// What a Replay shares with its subscribers' readers.
+#[derive(Default)]
+struct Shared {
+    /// The build's id, for the log lines.
+    id: String,
+    inner: Mutex<ReplayInner>,
+    /// The Replay is gone: like `done`, for a build nobody finished. From
+    /// then on a reader gives up on a client that stopped reading.
+    dropped: AtomicBool,
+    /// Wakes the readers: an event was published or the log ended.
+    grew: Notify,
+}
+
+/// A subscriber whose reader runs, and whether its own Nix can build the
+/// key (canLocal): a client's, not the build's, since clients sharing a
+/// key may differ. And its number in the shadow's log (Client::id).
+struct Sub {
+    tx: EventTx,
+    /// The number of the event its reader takes next.
+    next: usize,
+    /// The number of the first event published after it joined.
+    joined: usize,
+    can_local: bool,
+    /// The name its request gave it (BuildRequest.client).
+    owner: Option<Arc<str>>,
+    client: sem::Client,
+    /// Declined (`decide`): the number of the first event after its
+    /// decline, and the events of its decline. It is sent the log before
+    /// that, then those, and its stream ends.
+    declined: Option<(usize, Arc<Vec<AttachEvent>>)>,
+    /// Whether it can once a run of the key reached it (Client::relayed).
+    relayed: bool,
+    /// What tells the core it no longer can.
+    bind: Bind,
+}
+
+impl Sub {
+    /// Still listening, and not declined.
+    fn waits(&self) -> bool {
+        !self.tx.is_closed() && self.declined.is_none()
+    }
+
+    /// A run of the key reached it: its own Nix builds the key from now on
+    /// only as `relayed` says, and the core is told.
+    fn reached(&mut self) {
+        if self.can_local && !self.relayed {
+            self.can_local = false;
+            self.bind.bound();
+        }
+    }
+}
+
 /// What a build can wait for, told to its clients once per dispatch.
 #[derive(Clone, Copy)]
 pub(in crate::hub) enum Wait {
-    /// A connected worker that builds its system.
-    Worker = 1,
     /// The hub's own nix-daemon.
-    Daemon = 2,
+    Daemon = 1,
 }
-
-/// What an event held costs beyond the bytes it holds (`cost`).
-const HELD: usize = mem::size_of::<Held>();
 
 #[derive(Default)]
 struct ReplayInner {
-    /// The log from `base` on; the events before it went past the cap.
-    events: VecDeque<Held>,
+    /// The events from number `base` on.
+    events: VecDeque<AttachEvent>,
+    /// How many events the cap pushed out. Not zero: the backlog is
+    /// incomplete, so late dedupe subscribers start at the delivery
+    /// under way, read from the chunk cache, or else at the later of
+    /// `base` and `fresh`.
     base: usize,
-    /// Of those that went, all but the log lines and the chunks a restart
-    /// superseded: a chunk without its bytes (read back from the cache),
-    /// restarts, ends, verdicts.
-    went: VecDeque<Held>,
-    /// One past the last log line that went.
-    lost: usize,
-    /// One past the last event that went from `went` too, once it alone
-    /// was past the cap: a client behind it cannot have the outputs whole.
-    forgot: usize,
-    /// The `cost` of what `events` and `went` hold, at most `cap` (else
-    /// MAX_REPLAY_BYTES). Not counted: the two deques' spare room, which
-    /// neither gives back; at worst about 2.7 times the cap (a cap's worth
-    /// of empty lines, then of chunk records).
     bytes: usize,
+    /// Tests set a small cap in place of MAX_REPLAY_BYTES.
     cap: Option<usize>,
-    /// Per output: its last restart, and its chunks since.
-    paths: HashMap<String, Output>,
-    /// The latest delivery's outputs, read from the cache for a chunk
-    /// whose bytes went.
-    outputs: Option<Arc<KeptOutputs>>,
-    /// When the build ended (`finish`).
+    subs: Vec<Sub>,
+    /// When the log ended (`finish`), the first time.
     ended: Option<Instant>,
-    subs: Vec<EventTx>,
-    /// The cap was reached: warned once.
-    overflowed: bool,
-    /// The place in the log of the latest fresh RelayReady.
+    /// The delivery under way, from its first event until a requeue.
+    delivery: Option<Arc<Delivery>>,
+    /// The number after the last OutputRestart: what a requeue took
+    /// back is of no use to a subscriber that joins after it.
+    fresh: usize,
+    /// The outputs a requeue restarted.
+    restarted: Vec<String>,
+    /// Its answer was decided (`decide`): no client joins.
+    closed: bool,
+    /// The number of the latest fresh RelayReady.
     last_fresh: Option<usize>,
 }
 
-struct Held {
-    /// Its place in the log.
-    seq: usize,
-    event: AttachEvent,
-    /// A chunk's place in its output since the output's last restart.
-    nth: usize,
-}
-
-/// What holding `ev` costs: the event and the bytes it holds.
-fn cost(ev: &AttachEvent) -> usize {
-    HELD + match ev.event.as_ref() {
-        Some(attach_event::Event::Log(l)) => l.len(),
-        Some(attach_event::Event::Output(o)) => o.store_path.len() + o.zstd_nar_chunk.len(),
-        Some(
-            attach_event::Event::Error(s)
-            | attach_event::Event::OutputRestart(s)
-            | attach_event::Event::Dispatched(s),
-        ) => s.len(),
-        Some(attach_event::Event::RelayReady(r)) => r.handoff_token.len(),
-        Some(attach_event::Event::RelayStartedAck(t)) => t.len(),
-        _ => 0,
-    }
-}
-
-#[derive(Default)]
-struct Output {
-    restart: usize,
-    chunks: usize,
-}
-
-fn event(ev: attach_event::Event) -> AttachEvent {
-    AttachEvent { event: Some(ev) }
-}
-
-/// Where one client is in the log.
-#[derive(Default)]
-struct Cursor {
-    at: usize,
-    /// Told of the lines missed since the last line sent.
-    told: bool,
-    /// It missed some of the log, or came after the build's end.
-    behind: bool,
-    /// One past the last event published as it joined.
-    joined: usize,
-}
-
+/// What a reader does next.
 enum Next {
     Send(AttachEvent),
-    /// A chunk whose bytes went, from the cache.
-    Read(Arc<KeptOutputs>, String, Hash, usize),
-    /// The verdict, and when the build ended if the client is behind.
-    Verdict(AttachEvent, Option<Instant>),
-    Resubmit,
-    /// Behind what the log keeps, the build still on.
-    Exhausted,
-    /// Declined, and sent all the log before its decline but for the
-    /// restarts of these outputs, which it is sent now.
-    Declined(Vec<String>),
+    /// The subscriber is behind the buffer: this event of the delivery
+    /// is read from the chunk cache.
+    Cached(Arc<Delivery>, usize),
+    /// The subscriber is behind the buffer and no delivery under way
+    /// holds its next event: it goes on from where one joining now
+    /// starts, after a restart of these outputs it may hold part of.
+    Missed(Vec<String>),
+    /// Nothing to read yet.
     Wait,
+    /// The log ended and the subscriber has all of it, or it left.
+    End,
+    /// Declined, it was sent the log before its decline: these events
+    /// follow, and its stream ends.
+    Declined(Arc<Vec<AttachEvent>>),
+}
+
+fn event_size(ev: &attach_event::Event) -> usize {
+    match ev {
+        attach_event::Event::Log(d) => d.len(),
+        attach_event::Event::Output(o) => o.zstd_nar_chunk.len(),
+        attach_event::Event::OutputRestart(p) | attach_event::Event::Dispatched(p) => p.len(),
+        attach_event::Event::Error(e) => e.len(),
+        attach_event::Event::RelayReady(r) => r.handoff_token.len(),
+        attach_event::Event::RelayStartedAck(t) => t.len(),
+        attach_event::Event::ExitCode(_) => 0,
+    }
+    .saturating_add(64)
 }
 
 impl ReplayInner {
-    /// The step after `c`, for a client declined at `declined` if it was.
-    fn next(&self, c: &mut Cursor, declined: Option<usize>) -> Next {
-        loop {
-            if declined.is_some_and(|d| c.at >= d) {
-                return Next::Declined(Vec::new());
-            }
-            let (held, gone) = if c.at < self.base {
-                if c.at < self.forgot {
-                    // Declined, it needs none of the log, only to drop
-                    // every output it may have part of.
-                    if declined.is_some() {
-                        return Next::Declined(self.paths.keys().cloned().collect());
-                    }
-                    return match self.ended {
-                        Some(_) => Next::Resubmit,
-                        None => Next::Exhausted,
-                    };
-                }
-                if c.at < self.lost && !c.told {
-                    (c.told, c.behind) = (true, true);
-                    return Next::Send(event(attach_event::Event::Log(TRUNCATED.into())));
-                }
-                let i = self.went.partition_point(|h| h.seq < c.at);
-                match self.went.get(i) {
-                    Some(held) => (held, true),
-                    None => {
-                        c.at = self.base;
-                        continue;
-                    }
-                }
-            } else {
-                match self.events.get(c.at - self.base) {
-                    Some(held) => (held, false),
-                    None => break,
-                }
-            };
-            let i = held.seq;
-            // What a trimmed log kept next may come after the decline.
-            if let Some(d) = declined.filter(|&d| i >= d) {
-                c.at = d;
-                continue;
-            }
-            c.at = i + 1;
-            match held.event.event.as_ref() {
-                Some(attach_event::Event::Log(_)) => {
-                    c.told = false;
-                    return Next::Send(held.event.clone());
-                }
-                Some(attach_event::Event::Output(o)) => {
-                    let path = &o.store_path;
-                    // One a later restart superseded: that restart follows.
-                    if self.superseded(path, i) {
-                        continue;
-                    }
-                    if !gone || o.eof {
-                        return Next::Send(held.event.clone());
-                    }
-                    let recipe = self.outputs.as_ref().and_then(|kept| {
-                        let (_, recipe) = kept.outputs.iter().find(|(p, _)| p == path)?;
-                        Some((kept.clone(), *recipe.get(held.nth)?))
-                    });
-                    return match recipe {
-                        Some((kept, (hash, size))) => Next::Read(kept, path.clone(), hash, size),
-                        None => Next::Resubmit,
-                    };
-                }
-                Some(attach_event::Event::ExitCode(_) | attach_event::Event::Error(_)) => {
-                    let ended = self.ended.filter(|_| c.behind);
-                    return Next::Verdict(held.event.clone(), ended);
-                }
-                // Published before the client joined (a producer's attach
-                // reconnecting): none of a run a fresh start replaced. The
-                // latest fresh start's and each resume after go as
-                // published: attach keeps a listener it holds (DD10).
-                Some(attach_event::Event::RelayReady(_))
-                    if i < c.joined && self.last_fresh.is_some_and(|f| i < f) =>
-                {
-                    continue;
-                }
-                _ => return Next::Send(held.event.clone()),
-            }
-        }
-        if self.ended.is_some() {
-            Next::Resubmit
-        } else {
-            Next::Wait
-        }
-    }
-
-    /// Whether a restart of `path` after `i` superseded its event `i`.
-    fn superseded(&self, path: &str, i: usize) -> bool {
-        self.paths.get(path).is_some_and(|p| i < p.restart)
-    }
-
-    /// Past the cap, drop the oldest events: a log line for good, a chunk's
-    /// bytes to be read back from the cache; then, if what went alone is
-    /// past it, the oldest of that, a client behind it resubmitting.
-    fn trim(&mut self, id: &str) {
-        while self.bytes > self.cap.unwrap_or(MAX_REPLAY_BYTES) {
-            if let Some(mut held) = self.events.pop_front() {
-                self.base += 1;
-                self.bytes -= cost(&held.event);
-                match held.event.event.as_mut() {
-                    Some(attach_event::Event::Log(_)) => self.lost = held.seq + 1,
-                    Some(attach_event::Event::Output(o))
-                        if self.superseded(&o.store_path, held.seq) => {}
-                    ev => {
-                        if let Some(attach_event::Event::Output(o)) = ev {
-                            o.zstd_nar_chunk = Vec::new();
-                        }
-                        self.bytes += cost(&held.event);
-                        self.went.push_back(held);
-                    }
-                }
-            } else if let Some(held) = self.went.pop_front() {
-                self.bytes -= cost(&held.event);
-                self.forgot = held.seq + 1;
-            } else {
-                return;
-            }
-            if !mem::replace(&mut self.overflowed, true) {
+    /// Push out the oldest events until `sz` more bytes fit; a
+    /// subscriber that has not taken them is behind the buffer.
+    fn make_room(&mut self, sz: usize, id: &str) {
+        let cap = self.cap.unwrap_or(MAX_REPLAY_BYTES);
+        while self.bytes + sz > cap
+            && let Some(oldest) = self.events.front()
+        {
+            if self.base == 0 {
                 tracing::warn!(
                     id,
-                    "replay buffer cap reached; clients behind it miss its oldest log lines, \
-                     and once only chunk records are left, are refused until the build ends"
+                    "replay buffer cap reached; subscribers behind it miss log lines"
                 );
             }
+            self.bytes -= oldest.event.as_ref().map_or(0, event_size);
+            self.events.pop_front();
+            self.base += 1;
         }
     }
-}
 
-/// One client reading the log from the start at its own pace, until the
-/// verdict. Its stream ends without one once the build ended without one,
-/// or a chunk it needs left the cache: attach then resubmits (attach.rs).
-/// Behind what the log keeps while the build runs, it is refused
-/// (EXHAUSTED), which attach does not retry. Declined, it is sent the log
-/// before its decline, then exit 222. The client leaves as it ends.
-async fn read(
-    replay: Arc<Replay>,
-    tx: EventTx,
-    (_client, joined): (Client, usize),
-    declined: Arc<OnceLock<usize>>,
-) {
-    let id = &replay.id;
-    let mut c = Cursor {
-        behind: replay.inner.lock().await.ended.is_some(),
-        joined,
-        ..Cursor::default()
-    };
-    loop {
-        let grew = replay.grew.notified();
-        tokio::pin!(grew);
-        grew.as_mut().enable();
-        let next = replay
-            .inner
-            .lock()
-            .await
-            .next(&mut c, declined.get().copied());
-        let ev = match next {
-            Next::Send(ev) => ev,
-            Next::Read(kept, path, hash, size) => {
-                let Ok(frame) = kept.cache.read_checked(&hash, size).await else {
-                    tracing::warn!(
-                        id,
-                        path,
-                        "output chunk left the hub's cache; client resubmits"
-                    );
-                    break;
-                };
-                event(attach_event::Event::Output(OutputNar {
-                    store_path: path,
-                    zstd_nar_chunk: frame,
-                    eof: false,
-                }))
-            }
-            Next::Verdict(ev, ended) => {
-                if tx.send(Ok(ev)).await.is_ok()
-                    && let Some(ended) = ended
-                {
-                    tracing::info!(
-                        id,
-                        after_end_ms =
-                            u64::try_from(ended.elapsed().as_millis()).unwrap_or(u64::MAX),
-                        "attach subscriber caught up"
-                    );
-                }
-                break;
-            }
-            Next::Resubmit => break,
-            Next::Declined(restarts) => {
-                let restarts = restarts.into_iter().map(attach_event::Event::OutputRestart);
-                for ev in restarts.chain([attach_event::Event::ExitCode(DECLINE_EXIT_CODE)]) {
-                    if tx.send(Ok(event(ev))).await.is_err() {
-                        break;
-                    }
-                }
-                break;
-            }
-            Next::Exhausted => {
-                let _ = tx.send(Err(Status::resource_exhausted(EXHAUSTED))).await;
-                break;
-            }
-            Next::Wait => {
-                tokio::select! {
-                    () = &mut grew => continue,
-                    () = tx.closed() => break,
-                }
-            }
+    /// The next step of the reader of the subscriber on `tx`.
+    fn next(&mut self, tx: &EventTx, dropped: bool) -> Next {
+        let start = self.start();
+        let Some(sub) = self.subs.iter_mut().find(|s| s.tx.same_channel(tx)) else {
+            return Next::End;
         };
-        if tx.send(Ok(ev)).await.is_err() {
-            break;
+        if let Some((at, events)) = &sub.declined
+            && sub.next >= *at
+        {
+            return Next::Declined(events.clone());
+        }
+        if sub.next < self.base {
+            if let Some(delivery) = &self.delivery
+                && delivery.start <= sub.next
+            {
+                let i = sub.next - delivery.start;
+                sub.next += 1;
+                return Next::Cached(delivery.clone(), i);
+            }
+            let restarts = if sub.next < self.fresh {
+                self.restarted.clone()
+            } else {
+                Vec::new()
+            };
+            sub.next = start;
+            return Next::Missed(restarts);
+        }
+        loop {
+            let i = sub.next;
+            let Some(ev) = self.events.get(i - self.base) else {
+                return if self.ended.is_some() || dropped {
+                    Next::End
+                } else {
+                    Next::Wait
+                };
+            };
+            sub.next += 1;
+            // Published before it joined (a producer's attach
+            // reconnecting): none of a run a fresh start replaced. The
+            // latest fresh start's and each resume after go as published:
+            // attach keeps a listener it holds.
+            let replaced = matches!(ev.event, Some(attach_event::Event::RelayReady(_)))
+                && i < sub.joined
+                && self.last_fresh.is_some_and(|f| i < f);
+            if !replaced {
+                return Next::Send(ev.clone());
+            }
         }
     }
-    let mut inner = replay.inner.lock().await;
-    inner.subs.retain(|s| !s.same_channel(&tx));
+
+    /// Where a subscriber behind the buffer goes on: at the delivery
+    /// under way, read from the chunk cache, or else at the later of
+    /// `base` and `fresh`.
+    fn start(&self) -> usize {
+        match &self.delivery {
+            Some(delivery) if delivery.start < self.base => delivery.start,
+            _ => self.base.max(self.fresh),
+        }
+    }
 }
 
 impl Replay {
-    pub(in crate::hub) fn new(id: String) -> Self {
-        Self {
-            id,
-            ..Self::default()
-        }
-    }
-
-    /// Append `ev` to the log; waits for no client.
+    /// Append `ev` to the log and wake the readers; waits for no
+    /// subscriber. At the cap the oldest events go: a subscriber that has
+    /// not taken them is kept, behind the buffer.
     pub(in crate::hub) async fn publish(&self, ev: attach_event::Event) {
+        let sz = event_size(&ev);
         if matches!(ev, attach_event::Event::Dispatched(_)) {
             self.told_waiting.store(0, Ordering::Relaxed);
         }
         let ev = AttachEvent { event: Some(ev) };
-        let mut inner = self.inner.lock().await;
-        let (i, mut nth) = (inner.base + inner.events.len(), 0);
-        match &ev.event {
-            Some(attach_event::Event::Output(o)) if !o.eof => {
-                let out = inner.paths.entry(o.store_path.clone()).or_default();
-                (nth, out.chunks) = (out.chunks, out.chunks + 1);
+        let mut inner = self.shared.inner.lock().await;
+        inner.make_room(sz, &self.shared.id);
+        if let Some(attach_event::Event::OutputRestart(path)) = &ev.event {
+            if !inner.restarted.contains(path) {
+                inner.restarted.push(path.clone());
             }
-            Some(attach_event::Event::RelayReady(r)) if r.fresh => inner.last_fresh = Some(i),
-            Some(attach_event::Event::OutputRestart(path)) => {
-                let restart = Output {
-                    restart: i,
-                    ..Output::default()
-                };
-                inner.paths.insert(path.clone(), restart);
-                // The chunks it supersedes need not be read back.
-                let mut freed = 0;
-                inner.went.retain(|h| match h.event.event.as_ref() {
-                    Some(attach_event::Event::Output(o)) if o.store_path == *path => {
-                        freed += cost(&h.event);
-                        false
-                    }
-                    _ => true,
-                });
-                inner.bytes -= freed;
-            }
-            _ => {}
+            inner.delivery = None;
+            inner.fresh = inner.base + inner.events.len() + 1;
         }
-        inner.bytes += cost(&ev);
-        inner.events.push_back(Held {
-            seq: i,
-            event: ev,
-            nth,
-        });
-        self.published.store(i + 1, Ordering::Release);
-        inner.trim(&self.id);
+        inner.bytes += sz;
+        if matches!(&ev.event, Some(attach_event::Event::RelayReady(r)) if r.fresh) {
+            inner.last_fresh = Some(inner.base + inner.events.len());
+        }
+        inner.events.push_back(ev);
         drop(inner);
-        self.grew.notify_waiters();
+        self.shared.grew.notify_waiters();
+    }
+
+    /// Note the delivery whose events are published next. Its chunks
+    /// stay pinned until a requeue, CATCH_UP_PIN after the build ends,
+    /// or the Replay and its last reader are gone, whichever is first.
+    pub(in crate::hub) async fn deliver(&self, mut delivery: Delivery) {
+        let mut inner = self.shared.inner.lock().await;
+        delivery.start = inner.base + inner.events.len();
+        inner.delivery = Some(Arc::new(delivery));
+    }
+
+    /// Hold the log busy, as a publish or a reader does, until the guard
+    /// drops (cef's tests lock the log itself: replay/hold.rs:25, :55).
+    #[cfg(test)]
+    pub(in crate::hub) async fn busy(&self) -> impl Sized + '_ {
+        self.shared.inner.lock().await
     }
 
     #[cfg(test)]
-    pub(in crate::hub) async fn subscribe(
-        self: &Arc<Self>,
-    ) -> mpsc::Receiver<Result<AttachEvent, Status>> {
-        self.subscribe_as(Client::untracked(true)).await
+    pub(in crate::hub) async fn subscribe(&self) -> mpsc::Receiver<Result<AttachEvent, Status>> {
+        self.subscribe_as(true).await
     }
 
-    /// A client subscribes, whose own Nix can build the key or not.
+    /// A client subscribes, whose own Nix can build the key or not, with no
+    /// number in the shadow's log.
+    #[cfg(test)]
     pub(in crate::hub) async fn subscribe_as(
-        self: &Arc<Self>,
-        client: Client,
+        &self,
+        can_local: bool,
     ) -> mpsc::Receiver<Result<AttachEvent, Status>> {
-        (self.join(|| client).await).expect("a build answered before it was listed")
+        self.subscribe_named(can_local, None).await
     }
 
-    /// The client `client` makes joins the build, unless its answer was
-    /// decided (`close`): then none is made, and the build is unlisted.
+    /// The same of a client named `owner` (BuildRequest.client).
+    #[cfg(test)]
+    pub(in crate::hub) async fn subscribe_named(
+        &self,
+        can_local: bool,
+        owner: Option<Arc<str>>,
+    ) -> mpsc::Receiver<Result<AttachEvent, Status>> {
+        let joined = self.join(can_local, owner, Client::untracked).await;
+        joined.expect("a build answered before it was listed").0
+    }
+
+    /// The client `client` makes, named `owner`, joins the build, whose
+    /// own Nix can build the key or not, unless its answer was decided
+    /// (`decide`): then none is made, and the build is being unlisted.
     pub(in crate::hub) async fn join(
-        self: &Arc<Self>,
+        &self,
+        can_local: bool,
+        owner: Option<Arc<str>>,
         client: impl FnOnce() -> Client,
-    ) -> Option<mpsc::Receiver<Result<AttachEvent, Status>>> {
-        let (tx, rx) = mpsc::channel(SUB_CHANNEL_SLACK);
-        let (client, declined) = {
-            let mut clients = self.clients.lock().unwrap();
-            if self.closed.load(Ordering::Relaxed) {
-                return None;
-            }
-            let client = client();
-            let (mut listener, declined) = Listener::new(&tx, &client);
-            // Joining a build whose run reached its client (DD8a).
-            if self.relay.lock().unwrap().started {
-                listener.reached();
-            }
-            clients.push(listener);
-            self.held.store(false, Ordering::Relaxed);
-            self.joins.fetch_add(1, Ordering::Relaxed);
-            ((client, self.published.load(Ordering::Acquire)), declined)
-        };
+    ) -> Option<(mpsc::Receiver<Result<AttachEvent, Status>>, Client)> {
+        let mut inner = self.shared.inner.lock().await;
+        if inner.closed {
+            return None;
+        }
+        let client = client();
         self.hold.lock().unwrap().clientless = None;
-        // Before the reader, which takes it out when it ends.
-        self.inner.lock().await.subs.push(tx.clone());
-        tokio::spawn(read(self.clone(), tx, client, declined));
-        Some(rx)
+        let late = inner.base > 0;
+        if late {
+            let (tx, rx) = mpsc::channel(SUB_CHANNEL_SLACK);
+            let _ = tx.try_send(Ok(AttachEvent {
+                event: Some(attach_event::Event::Log(TRUNCATED.into())),
+            }));
+            let (next, joined) = (inner.start(), inner.base + inner.events.len());
+            tokio::spawn(read(self.shared.clone(), tx.clone(), late));
+            let sub = Sub {
+                tx,
+                next,
+                joined,
+                can_local,
+                owner,
+                client: client.id,
+                declined: None,
+                relayed: client.relayed,
+                bind: client.bind(),
+            };
+            inner.subs.push(self.reached_if_started(sub));
+            return Some((rx, client));
+        }
+        // Enough capacity for the whole backlog plus live slack (and
+        // one error slot), so the snapshot below cannot drop events.
+        let (tx, rx) = mpsc::channel(inner.events.len() + SUB_CHANNEL_SLACK);
+        for (i, ev) in inner.events.iter().enumerate() {
+            // A producer's attach reconnecting: none of a run a fresh
+            // start replaced. The latest fresh start's and each resume
+            // after go as published: attach keeps a listener it holds.
+            let replaced = matches!(ev.event, Some(attach_event::Event::RelayReady(_)))
+                && inner.last_fresh.is_some_and(|f| i < f);
+            if !replaced {
+                let _ = tx.try_send(Ok(ev.clone()));
+            }
+        }
+        if inner.ended.is_some() {
+            // Finished without a verdict in the backlog (e.g. the job
+            // was dropped as abandoned between the dedupe lookup and
+            // this subscribe): an error beats a silently empty stream.
+            if inner.events.iter().any(is_verdict) {
+                caught_up(&self.shared.id, inner.ended);
+            } else {
+                let _ = tx.try_send(Err(Status::unavailable(
+                    "build is no longer in flight; resubmit",
+                )));
+            }
+        } else {
+            let next = inner.events.len();
+            tokio::spawn(read(self.shared.clone(), tx.clone(), late));
+            let sub = Sub {
+                tx,
+                next,
+                joined: next,
+                can_local,
+                owner,
+                client: client.id,
+                declined: None,
+                relayed: client.relayed,
+                bind: client.bind(),
+            };
+            inner.subs.push(self.reached_if_started(sub));
+        }
+        Some((rx, client))
+    }
+
+    /// `sub`, switched (Sub::reached) if it joins a build whose run
+    /// reached its client.
+    fn reached_if_started(&self, mut sub: Sub) -> Sub {
+        if self.relay.lock().unwrap().started {
+            sub.reached();
+        }
+        sub
+    }
+
+    /// Whether a run of the build reached its client, as `reached` decides
+    /// under the clients' lock: if so, each client's answer is switched to
+    /// what its Nix builds once so reached before the lock goes, so no
+    /// decision reads it in between.
+    pub(in crate::hub) async fn reached_when(&self, reached: impl FnOnce() -> bool) -> bool {
+        let mut inner = self.shared.inner.lock().await;
+        let reached = reached();
+        if reached {
+            inner.subs.iter_mut().for_each(Sub::reached);
+        }
+        reached
+    }
+
+    /// The clients' lock, held: no answer is decided or switched meanwhile.
+    #[cfg(test)]
+    pub(in crate::hub) fn hold_clients(&self) -> impl Sized + '_ {
+        self.shared
+            .inner
+            .try_lock()
+            .expect("the clients' lock is free")
+    }
+
+    /// Decide the build's answer now: each listening client whose own Nix
+    /// can build the key, if `local`, is declined (its reader sends the log
+    /// so far, then `events`, and ends its stream); the others listen on.
+    /// No client joins after (`join`) unless `keep` and others listen: a
+    /// later one starts a build of its own. With none left, `events` are
+    /// published as the build's own. How many were declined, how many
+    /// still listen.
+    pub(in crate::hub) async fn decide(
+        &self,
+        events: Vec<attach_event::Event>,
+        local: bool,
+        keep: bool,
+        decided: impl FnOnce(&[sem::Client], usize),
+    ) -> (usize, usize) {
+        let mut inner = self.shared.inner.lock().await;
+        let builds_it = |s: &&Sub| local && s.can_local;
+        let waiting = inner
+            .subs
+            .iter()
+            .filter(|s| s.waits())
+            .filter(|s| !builds_it(s));
+        let waiting = waiting.count();
+        let declined = inner.subs.iter().filter(|s| s.waits()).filter(builds_it);
+        let declined: Vec<_> = declined.map(|s| s.client).collect();
+        // Who was declined, and how many wait, before any client is told.
+        decided(&declined, waiting);
+        let declined = declined.len();
+        inner.closed = !(keep && waiting > 0);
+        if waiting == 0 {
+            drop(inner);
+            for ev in events {
+                self.publish(ev).await;
+            }
+            return (declined, 0);
+        }
+        let events: Vec<_> = (events.into_iter())
+            .map(|e| AttachEvent { event: Some(e) })
+            .collect();
+        let (at, events) = (inner.base + inner.events.len(), Arc::new(events));
+        for sub in &mut inner.subs {
+            if sub.waits() && local && sub.can_local {
+                sub.declined = Some((at, events.clone()));
+            }
+        }
+        drop(inner);
+        self.shared.grew.notify_waiters();
+        (declined, waiting)
     }
 
     /// Tell the clients the build waits for `wait`, once until it is
@@ -515,6 +513,34 @@ impl Replay {
         self.publish(attach_event::Event::Log(note.into_bytes()))
             .await;
         true
+    }
+
+    /// Close all subscriber streams, each after the rest of the log.
+    pub(in crate::hub) async fn finish(&self) {
+        let mut inner = self.shared.inner.lock().await;
+        inner.ended.get_or_insert_with(Instant::now);
+        if let Some(kept) = &inner.delivery {
+            tokio::spawn(delivery::unpin_after(Arc::downgrade(kept)));
+        }
+        drop(inner);
+        self.shared.grew.notify_waiters();
+    }
+
+    /// Any attach client still listening? Subscribers whose stream was
+    /// dropped, or that were declined, count as gone even before their
+    /// reader leaves.
+    pub(in crate::hub) async fn has_subscribers(&self) -> bool {
+        let inner = self.shared.inner.lock().await;
+        inner.subs.iter().any(Sub::waits)
+    }
+
+    /// The clients still listening, each name once; those whose request
+    /// named none are one client, None.
+    pub(in crate::hub) async fn owners(&self) -> Vec<Option<Arc<str>>> {
+        let inner = self.shared.inner.lock().await;
+        let open = inner.subs.iter().filter(|s| s.waits());
+        let names: BTreeSet<_> = open.map(|s| s.owner.clone()).collect();
+        names.into_iter().collect()
     }
 
     /// Note whether the build has a client at the check at `now`: it has
@@ -543,45 +569,18 @@ impl Replay {
             _ => *h.run.insert(now),
         }
     }
+}
 
-    /// Keep the outputs a delivery is about to send, for subscribers
-    /// that miss them.
-    pub(in crate::hub) async fn keep_outputs(&self, outputs: KeptOutputs) {
-        self.inner.lock().await.outputs = Some(Arc::new(outputs));
-    }
-
-    /// A requeue restarted the latest delivery's outputs (every chunk sent
-    /// so far is superseded), and the next attempt delivers its own: leave
-    /// their chunks to the cache.
-    pub(in crate::hub) async fn unpin_outputs(&self) {
-        self.inner.lock().await.outputs = None;
-    }
-
-    /// The build ended: a client still reading gets the rest, then the
-    /// verdict, or its stream ends without one.
-    pub(in crate::hub) async fn finish(&self) {
-        let mut inner = self.inner.lock().await;
-        inner.ended = Some(Instant::now());
-        if let Some(kept) = &inner.outputs {
-            tokio::spawn(unpin_after(Arc::downgrade(kept)));
-        }
-        drop(inner);
-        self.grew.notify_waiters();
-    }
-
-    /// Any attach client still listening? Subscribers whose stream was
-    /// dropped count as gone even before their readers prune them.
-    pub(in crate::hub) async fn has_subscribers(&self) -> bool {
-        let inner = self.inner.lock().await;
-        inner.subs.iter().any(|tx| !tx.is_closed())
+impl Drop for Replay {
+    fn drop(&mut self) {
+        self.shared.dropped.store(true, Ordering::Relaxed);
+        self.shared.grew.notify_waiters();
     }
 }
 
-#[path = "replay/kept.rs"]
-mod kept;
-#[path = "replay/listener.rs"]
-mod listener;
-
+#[cfg(test)]
+#[path = "replay/hold.rs"]
+mod hold;
 #[cfg(test)]
 #[path = "replay/tests.rs"]
 mod tests;

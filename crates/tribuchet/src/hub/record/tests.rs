@@ -1,501 +1,595 @@
-//! The record's open, writer and close.
-
-use std::fs;
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::thread;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::time::Duration;
 
-use rusqlite::config::DbConfig;
+use tempfile::TempDir;
+use tokio::time::Instant;
 
 use super::*;
+use crate::hub::testlog;
 
-use crate::hub::metrics;
-use crate::hub::producer::drv_path_row;
-use crate::hub::tests::{H, job};
-use crate::testlog::Captured;
+mod carry;
+mod drv_path;
+mod sources;
+mod writer;
 
-/// A reader of the record at `path`, as another process would open it,
-/// that never waits for a lock.
-fn reader(path: &Path) -> Connection {
-    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-    db.busy_timeout(Duration::ZERO).unwrap();
-    db
+/// A request for a build named `name`, with its one output.
+fn named(name: &str) -> BuildRequest {
+    let out = format!("/nix/store/00000000000000000000000000000000-{name}");
+    BuildRequest {
+        system: "x86_64-linux".into(),
+        outputs: [("out".to_owned(), out)].into(),
+        ..Default::default()
+    }
 }
 
-fn rows(path: &Path, table: &str) -> i64 {
-    let sql = format!("SELECT count(*) FROM {table}");
-    reader(path).query_row(&sql, [], |r| r.get(0)).unwrap()
-}
-
-/// Close an opened record as the hub does at SIGTERM.
-fn shut(opened: Opened) {
-    let state = HubState::for_test(Duration::from_secs(30));
-    let writer = opened.install(&state);
-    close(&state, writer);
-}
-
-/// A run of foo-1 received at `at_ms`, as build `id`.
-fn result(id: &str, at_ms: i64) -> Row {
-    let build = Build {
-        system: "x86_64-linux",
-        name: Some("foo-1"),
-        declared: false,
-        sources: None,
-    };
-    let usage = BuildUsage {
+/// What a worker measured of a run at `milli` milli-cores for a second.
+fn ran(milli: u64) -> BuildUsage {
+    BuildUsage {
         wall_ms: 1000,
-        cpu_usec: 1_000_000,
-        peak_memory_bytes: 1 << 30,
-        ..BuildUsage::default()
-    };
-    let rest = Rest {
-        placed: Teaching::default(),
-        at_ms,
-        id: id.into(),
-        key: None,
-        out_path: None,
-        worker: None,
-    };
-    result_row(&build, 0, &usage, rest)
-}
-
-/// Wait until `record`'s writer has committed what it was handed.
-fn committed(record: &Recorder) {
-    for _ in 0..1000 {
-        if record.tally.uncommitted.load(Ordering::Relaxed) == 0 {
-            return;
-        }
-        thread::sleep(Duration::from_millis(10));
+        cpu_usec: milli * 1000,
+        peak_memory_bytes: 7 << 20,
+        oom_killed: milli == 64_000,
+        frozen_ms: 0,
+        profile: None,
     }
-    panic!("rows not committed in 10 s");
 }
 
-/// Another process writing `path` past the hub's lock, here holding the
-/// write lock until COMMIT.
-fn hold_write_lock(path: &Path) -> Connection {
-    let db = Connection::open(path).unwrap();
-    db.execute_batch("BEGIN IMMEDIATE").unwrap();
-    db
+/// A result of `req` on worker `w`, its dispatch not quiet, of no
+/// build named.
+fn put(record: &Record, used: &Used, req: &BuildRequest, exit_code: i32, usage: &BuildUsage) {
+    record.result(used, req, exit_code, usage, &Of::default(), ("w", false));
 }
 
-/// The rows queued to the writer as the hub stops are committed before
-/// close returns: here the writer waits for another process's write lock
-/// until after close is called.
-#[test]
-fn rows_queued_at_close_are_committed() {
+/// Where a record goes in a directory of its own, not yet made.
+fn nowhere() -> (TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("record.sqlite");
-    let state = HubState::for_test(Duration::from_secs(30));
-    let writer = open(&path).install(&state);
-    let blocker = hold_write_lock(&path);
-    for n in 0..1000 {
-        state
-            .placement
-            .lock()
-            .unwrap()
-            .append(vec![result(&n.to_string(), n)]);
-    }
-    let release = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(300));
-        blocker.execute_batch("COMMIT").unwrap();
-    });
-    close(&state, writer);
-    assert_eq!(
-        rows(&path, "result"),
-        1000,
-        "close returned before the commit"
-    );
-    release.join().unwrap();
-    assert_eq!(fold(&reader(&path)).unwrap().1, 1000, "rows the fold read");
+    let path = dir.path().join("state/tribuchet/record.sqlite");
+    (dir, path)
 }
 
-/// A batch whose commit fails, here by another process's trigger, is
-/// kept and committed with the next rows, and the failure counted: the
-/// record stays the history's fold.
-#[test]
-fn a_failed_commit_is_kept_for_the_next() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("record.sqlite");
-    let state = HubState::for_test(Duration::from_secs(30));
-    let writer = open(&path).install(&state);
-    let record = state.placement.lock().unwrap().record.clone().unwrap();
-    let other = Connection::open(&path).unwrap();
-    other
-        .execute_batch(
-            "CREATE TABLE ctl (fail INTEGER); INSERT INTO ctl VALUES (1);
-             CREATE TRIGGER t BEFORE INSERT ON result WHEN (SELECT fail FROM ctl)
-             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
-        )
-        .unwrap();
-    for n in 0..100 {
-        record.send(result(&n.to_string(), n));
-    }
-    for _ in 0..1000 {
-        if record.tally.failed.load(Ordering::Relaxed) > 0 {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert!(
-        record.tally.failed.load(Ordering::Relaxed) > 0,
-        "no commit failed"
-    );
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let shown = rt.block_on(metrics::render(&state));
-    let value = |name: &str| -> u64 {
-        let line = shown.lines().find(|l| l.starts_with(&format!("{name} ")));
-        line.and_then(|l| l.split(' ').nth(1)?.parse().ok())
-            .unwrap()
-    };
-    assert_eq!(value("tribuchet_hub_record_writing"), 1);
-    assert_eq!(value("tribuchet_hub_record_uncommitted_rows"), 100);
-    assert!(value("tribuchet_hub_record_failed_commits_total") > 0);
-    other.execute_batch("UPDATE ctl SET fail = 0").unwrap();
-    for n in 100..200 {
-        record.send(result(&n.to_string(), n));
-    }
-    committed(&record);
-    drop(record);
-    close(&state, writer);
-    let db = reader(&path);
-    let mut ids = db.prepare("SELECT id FROM result ORDER BY rowid").unwrap();
-    let ids: Vec<String> = ids
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    let sent: Vec<String> = (0..200).map(|n: i32| n.to_string()).collect();
-    assert_eq!(ids, sent, "the failed batch dropped or reordered");
+/// A hub's record and what it learned, as its start opens `path`.
+fn opened(path: &Path) -> (Record, Used) {
+    let (record, used) = (Record::default(), Used::default());
+    record.open(path, &used);
+    (record, used)
 }
 
-/// The hub's record is in WAL mode (in its header), with every commit
-/// synced.
-#[test]
-fn the_record_is_wal_and_synchronous() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("record.sqlite");
-    let (conn, _lock, _) = take(&path).unwrap().unwrap();
-    let synchronous: i64 = conn
-        .pragma_query_value(None, "synchronous", |r| r.get(0))
-        .unwrap();
-    assert_eq!(synchronous, 2, "not FULL");
-    drop(conn);
-    assert_eq!(fs::read(&path).unwrap()[18..20], [2, 2], "not WAL");
+fn writes(record: &Record) -> bool {
+    record.writer.lock().unwrap().is_some()
 }
 
-/// A second hub opening the record folds what it reads, records nothing
-/// and says so, and the first records on; another process reads each
-/// commit while the hub writes.
-#[test]
-fn a_record_another_hub_writes_is_read_not_written() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("record.sqlite");
-    let first = open(&path);
-    let record = first.record.clone().unwrap();
-    record.send(result("a", 1));
-    committed(&record);
-    let log = Captured::default();
-    let _guard = log.install();
-    let second = open(&path);
-    assert!(
-        second.record.is_none() && second.writer.is_none(),
-        "a second writer"
-    );
-    assert_eq!(second.history.len(), (1, 3), "not folded");
-    assert!(log.has(&["not written by this hub", "rows=1"]));
-    record.send(result("b", 2));
-    committed(&record);
-    assert_eq!(rows(&path, "result"), 2, "not read while the hub writes");
-    drop(record);
-    shut(first);
-}
-
-/// A result row with no system (an imported build queued before the
-/// journal began) is read and teaches nothing.
-#[test]
-fn a_result_with_no_system_teaches_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("record.sqlite");
-    let opened = open(&path);
-    let record = opened.record.clone().unwrap();
-    let mut unknown = result("a", 1);
-    unknown.values[3] = Value::Null; // the system column
-    record.send(unknown);
-    record.send(result("b", 2));
-    drop(record);
-    shut(opened);
-    let (history, read) = fold(&reader(&path)).unwrap();
-    assert_eq!((read, history.len()), (2, (1, 3)));
-}
-
-/// A file that is not a SQLite database, a database of another
-/// user_version, one of other tables, one of user_version 1 without the
-/// record's tables or with other columns in them, or a WAL database with
-/// frames not yet checkpointed, is left byte for byte as it is (its WAL
-/// too), with an empty history and nothing recorded.
-#[test]
-fn a_record_not_ours_is_never_written() {
-    let dir = tempfile::tempdir().unwrap();
-    let garbage = dir.path().join("garbage");
-    fs::write(&garbage, [b'x'; 4096]).unwrap();
-    let mut files = vec![garbage];
-    for (name, sql) in [
-        (
-            "future",
-            "PRAGMA user_version = 2; CREATE TABLE result (a);",
-        ),
-        (
-            "other",
-            "CREATE TABLE other (a); INSERT INTO other VALUES (1);",
-        ),
-        ("v1", "PRAGMA user_version = 1; CREATE TABLE other (a);"),
-        (
-            "columns",
-            "PRAGMA user_version = 1; CREATE TABLE result (a); CREATE TABLE dispatch (a);",
-        ),
-        (
-            "wal",
-            "PRAGMA journal_mode = WAL; PRAGMA user_version = 7; CREATE TABLE other (a);",
-        ),
-    ] {
-        let path = dir.path().join(name);
-        let db = Connection::open(&path).unwrap();
-        db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-            .unwrap();
-        db.execute_batch(sql).unwrap();
-        files.push(path);
-    }
-    let wal = dir.path().join("wal-wal");
-    assert!(fs::metadata(&wal).unwrap().len() > 0, "no WAL frames left");
-    let wal_before = fs::read(&wal).unwrap();
-    for path in files {
-        let before = fs::read(&path).unwrap();
-        let opened = open(&path);
-        assert!(opened.record.is_none(), "{}: recording", path.display());
-        assert_eq!(opened.history.len(), (0, 0));
-        shut(opened);
-        let after = fs::read(&path).unwrap();
-        assert!(after == before, "{} written", path.display());
-    }
-    assert!(fs::read(&wal).unwrap() == wal_before, "the WAL written");
-}
-
-/// A record written before profiles (user_version 1, no profile table)
-/// is opened, folded and written as before, and gains the table: the
-/// deployed record needs no migration, and a hub that predates profiles
-/// still knows the record (known() names only result and dispatch).
-#[test]
-fn a_record_from_before_profiles_gains_their_table() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("record.sqlite");
-    Connection::open(&path)
-        .unwrap()
-        .execute_batch(SCHEMA)
-        .unwrap();
-    {
-        let db = Connection::open(&path).unwrap();
-        insert(&db, &result("a", 1)).unwrap();
-    }
-    let opened = open(&path);
-    assert_eq!(opened.history.len().0, 1, "the old rows are folded");
-    let tables: i64 = reader(&path)
-        .query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE type = 'table' AND name = 'profile'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(tables, 1, "no profile table once opened");
-    let record = opened.record.clone().expect("written by this hub");
-    let p = BuildProfile {
-        running_usec: vec![200_000],
-        cpu_usec: vec![100_000],
-        runnable_milli: vec![500],
-        memory_bytes: vec![9],
-    };
-    record.send(profile_row(1, "a", &p));
-    committed(&record);
-    drop(record);
-    shut(opened);
-    assert_eq!(rows(&path, "profile"), 1);
-    assert!(known(&reader(&path)).unwrap());
-}
-
-/// R1: a producer's drvPath row is recorded in a new record and in one
-/// made before the drv_path table was (its schema alone).
-#[test]
-fn a_drv_path_row_is_recorded_in_a_record_of_either_age() {
-    for old in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("record.sqlite");
-        if old {
-            Connection::open(&path)
-                .unwrap()
-                .execute_batch(SCHEMA)
-                .unwrap();
-        }
-        let state = HubState::for_test(Duration::from_secs(30));
-        let writer = open(&path).install(&state);
-        let mut j = job(1, Arc::default());
-        j.req.drv_path = Some(format!("/nix/store/{H}-p.drv"));
-        let row = drv_path_row(&j).expect("no row");
-        let placement = state.placement.lock().unwrap();
-        placement.record.as_ref().expect("not recording").send(row);
-        drop(placement);
-        close(&state, writer);
-        let sql = "SELECT count(*) FROM drv_path";
-        let n = reader(&path).query_row(sql, [], |r| r.get::<_, i64>(0));
-        assert_eq!(n.ok(), Some(1), "old {old}: the drv_path rows");
+/// Close `record` and wait for its writer, which ends as its channel
+/// does: no bound is needed, and none is read.
+fn closed(record: &Record) {
+    if let Some(written) = record.close() {
+        drop(written.blocking_recv());
     }
 }
 
-/// A record from before the `taught` table is read with no run taught
-/// (keys learned, no speed), and gains it as a hub takes it: each result
-/// taught if the dispatch it answered, its id's last by at_ms at or
-/// before it, was quiet and not resumed.
-#[test]
-fn a_record_from_before_taught_gains_it_by_the_dispatches() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("record.sqlite");
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(SCHEMA).unwrap();
-    // A dispatch's at_ms, resumed and load cores; each result at 20.
-    type Dispatch = (i64, i64, Option<f64>);
-    let builds: [(&str, &str, &[Dispatch]); 6] = [
-        ("quiet", "wa", &[(10, 0, Some(2.0))]),
-        ("loud", "wa", &[(10, 0, Some(3.5))]),
-        ("resumed", "wa", &[(10, 1, Some(1.0))]),
-        ("none", "wa", &[]),
-        ("held", "wb", &[(10, 0, Some(1.0)), (30, 0, Some(4.0))]),
-        ("journal", "wb", &[(10, 0, None)]),
+/// What a hub that opens `path` now takes a build of `name` to use.
+fn expected(path: &Path, name: &str) -> u64 {
+    let (record, used) = opened(path);
+    closed(&record);
+    used.expect(&named(name))
+}
+
+/// A row but for its time.
+type Fields = (String, String, i32, i64, i64, i64, bool);
+
+fn fields(r: &rusqlite::Row<'_>) -> rusqlite::Result<Fields> {
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+    ))
+}
+
+/// The rows of the record at `path`, in the order they were written.
+fn rows(path: &Path) -> Vec<Fields> {
+    let conn = Connection::open(path).unwrap();
+    let sql = "SELECT system, name, exit_code, wall_ms, cpu_usec, peak_memory_bytes, oom_killed \
+               FROM result WHERE at_ms > 0 ORDER BY id";
+    let mut rows = conn.prepare(sql).unwrap();
+    let rows = rows.query_map([], fields).unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+/// Run `sql` on the file at `path` as another program would.
+fn run(path: &Path, sql: &str) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(sql).unwrap();
+}
+
+/// A setting of `conn`, or of its file.
+fn pragma<T: rusqlite::types::FromSql>(conn: &Connection, name: &str) -> T {
+    conn.pragma_query_value(None, name, |r| r.get(0)).unwrap()
+}
+
+fn names(path: &Path) -> Vec<String> {
+    rows(path).into_iter().map(|row| row.1).collect()
+}
+
+/// A row as the writer's channel carries it.
+fn row(name: &str) -> Row {
+    let text = |s: &str| Value::Text(s.to_owned());
+    let int = Value::Integer;
+    let values = vec![
+        int(1),
+        text("x86_64-linux"),
+        text(name),
+        int(0),
+        int(1000),
+        int(3_000_000),
+        int(7 << 20),
+        int(0),
+        text("b"),
+        text("k"),
+        int(0),
+        Value::Null,
+        text("w"),
+        int(0),
+        Value::Null,
     ];
-    for (id, worker, dispatches) in builds {
-        for &(d_at, resumed, load) in dispatches {
-            db.execute(
-                "INSERT INTO dispatch (at_ms, id, worker, resumed, capacity, expect_cores, \
-                 load_cores, cores) VALUES (?1, ?2, ?3, ?4, 1, 1.0, ?5, 4.0)",
-                rusqlite::params![d_at, id, worker, resumed, load],
-            )
-            .unwrap();
-        }
-        let mut row = result(id, 20);
-        row.values[7] = worker.to_owned().into();
-        insert(&db, &row).unwrap();
+    Row {
+        sql: INSERT_RESULT,
+        values,
     }
-    drop(db);
-    let (old, _) = read(&path).unwrap();
-    assert!(old.len().0 > 0 && old.speeds().iter().all(|s| s.2 == 0.0));
-    let opened = open(&path);
-    shut(opened);
-    assert_eq!(taught(&path), ["held", "quiet"]);
-    assert_eq!(rows(&path, "taught"), 6);
-    let (new, _) = read(&path).unwrap();
-    assert!(new.speeds().iter().any(|s| s.2 > 0.0), "nothing compared");
 }
 
-/// The ids of the results `path`'s record says teach speed.
-fn taught(path: &Path) -> Vec<String> {
-    reader(path)
-        .prepare("SELECT r.id FROM taught t JOIN result r ON r.rowid = t.result WHERE t.quiet ORDER BY 1")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap()
+/// Hand `names` to `write` as one batch, the channel then closed.
+fn batch(conn: &Connection, tally: &Tally, names: &[&str]) {
+    let (tx, rx) = mpsc::channel();
+    for name in names {
+        tally.uncommitted.fetch_add(1, Ordering::Relaxed);
+        tx.send(vec![row(name)]).unwrap();
+    }
+    drop(tx);
+    write(conn, &rx, tally);
 }
 
-/// A quiet dispatch of build `id` on worker `worker` at `at_ms`, and its
-/// result at `at_ms` + 10, inserted as a hub before the `taught` table
-/// would.
-fn quiet_run(db: &Connection, id: &str, worker: &str, at_ms: i64) {
-    db.execute(
-        "INSERT INTO dispatch (at_ms, id, worker, resumed, capacity, expect_cores, load_cores, \
-         cores) VALUES (?1, ?2, ?3, 0, 1, 1.0, 1.0, 4.0)",
-        rusqlite::params![at_ms, id, worker],
-    )
-    .unwrap();
-    let mut row = result(id, at_ms + 10);
-    row.values[7] = worker.to_owned().into();
-    insert(db, &row).unwrap();
-}
-
-/// Results a hub before the `taught` table writes after another took the
-/// record (a rollback) gain their rows as a hub takes it again, the rows
-/// already there kept: no result is left untaught.
+/// A hub's stop commits the rows queued, and the hub that opens the
+/// record next expects what the first learned: the fold of the rows
+/// is what `Used::learn` took from the results as they came. A run
+/// that failed is a row too and teaches no cores. The file was there
+/// and empty, in a directory there too.
 #[test]
-fn results_written_by_an_older_hub_are_taught_at_the_next_take() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("record.sqlite");
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(SCHEMA).unwrap();
-    quiet_run(&db, "first", "wa", 10);
-    drop(db);
-    shut(open(&path));
-    let db = Connection::open(&path).unwrap();
-    db.execute("UPDATE taught SET quiet = 0", []).unwrap();
-    quiet_run(&db, "older", "wa", 30);
-    drop(db);
-    shut(open(&path));
-    assert_eq!(taught(&path), ["older"]);
-    assert_eq!(rows(&path, "taught"), rows(&path, "result"));
+fn rows_queued_at_close_are_committed_and_the_next_open_folds_them() {
+    let (_dir, path) = nowhere();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    File::create(&path).unwrap();
+    let (record, used) = opened(&path);
+    assert_eq!(used.expect(&named("hello-2.12")), 1000);
+    for milli in [2000, 4000, 9000] {
+        put(&record, &used, &named("hello-2.12"), 0, &ran(milli));
+    }
+    put(&record, &used, &named("hello-2.12"), 137, &ran(64_000));
+    closed(&record);
+    assert_eq!(record.tally.uncommitted.load(Ordering::Relaxed), 0);
+    assert_eq!(used.expect(&named("hello-2.13")), 4000);
+    assert_eq!(expected(&path, "hello-2.13"), 4000);
+    let run_of = |(exit_code, milli): (i32, i64)| -> Fields {
+        let name = ("x86_64-linux".to_owned(), "hello-2.12".to_owned());
+        let oom = exit_code == 137;
+        (name.0, name.1, exit_code, 1000, milli * 1000, 7 << 20, oom)
+    };
+    let all = [(0, 2000), (0, 4000), (0, 9000), (137, 64_000)];
+    let all: Vec<Fields> = all.into_iter().map(run_of).collect();
+    assert_eq!(rows(&path), all);
+    let mode: String = pragma(&Connection::open(&path).unwrap(), "journal_mode");
+    assert_eq!(mode, "wal");
 }
 
-/// The record refuses a delete or an update of a result, so a VACUUM,
-/// which renumbers rowids only past a deleted row, keeps each `taught`
-/// row naming its result.
+/// A record of `user_version` 2 gains the columns and the dispatch
+/// table of 4, its rows kept with their ids, and is written on; its
+/// older rows fold cores only.
 #[test]
-fn a_vacuum_keeps_the_taught_rows_on_their_results() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("record.sqlite");
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(SCHEMA).unwrap();
-    quiet_run(&db, "a", "wa", 10);
-    db.execute("INSERT INTO dispatch (at_ms, id) VALUES (20, 'b')", [])
-        .unwrap();
-    insert(&db, &result("b", 30)).unwrap();
-    quiet_run(&db, "c", "wa", 40);
-    drop(db);
-    shut(open(&path));
-    let db = Connection::open(&path).unwrap();
-    let deleted = db.execute("DELETE FROM result WHERE id = 'b'", []);
-    let updated = db.execute("UPDATE result SET id = 'd' WHERE id = 'b'", []);
+fn a_record_of_version_2_is_widened_and_keeps_its_rows() {
+    let (_dir, path) = nowhere();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let v2 = format!(
+        "{TABLE}; PRAGMA user_version = 2; INSERT INTO result \
+         VALUES (7, 1, 'x86_64-linux', 'hello-2.12', 0, 1000, 9000000, 7340032, 0);"
+    );
+    run(&path, &v2);
+    let (record, used) = opened(&path);
+    assert!(writes(&record), "not written");
+    let hello = named("hello-2.12");
+    assert_eq!((used.expect(&hello), used.secs(&hello)), (9000, None));
+    let of = Of {
+        build: "b",
+        key: "k",
+        ..Of::default()
+    };
+    record.result(&used, &hello, 0, &ran(4000), &of, ("a", true));
+    closed(&record);
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(pragma::<i64>(&conn, "user_version"), VERSION);
+    let sql = "SELECT id, build, key FROM result ORDER BY id";
+    let mut ids = conn.prepare(sql).unwrap();
+    let id = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
+    let ids: Vec<(i64, Option<String>, Option<String>)> =
+        ids.query_map([], id).unwrap().map(Result::unwrap).collect();
+    let b = (Some("b".to_owned()), Some("k".to_owned()));
+    assert_eq!(ids, [(7, None, None), (8, b.0, b.1)]);
+    let (next, folded) = opened(&path);
+    closed(&next);
+    assert_eq!(folded.expect(&hello), 6500);
+    assert_eq!(folded.secs(&hello), Some(1.0));
+}
+
+/// A record of `user_version` 3 as either earlier hub wrote it, one
+/// with the workers' columns and one with the build's and `dispatch`,
+/// gains what it lacks of 4 and folds what it holds.
+#[test]
+fn a_record_of_either_version_3_gains_what_it_lacks() {
+    let workers = format!("{TABLE}; {WORKERS} PRAGMA user_version = 3;");
+    let widened = format!("{TABLE}; {WIDEN} {DISPATCH_TABLE}; PRAGMA user_version = 3;");
+    let into = "INSERT INTO result (at_ms, system, name, exit_code, wall_ms, cpu_usec, \
+                peak_memory_bytes, oom_killed";
+    // A peak measured: a run without one teaches nothing.
+    let row = "1, 'x86_64-linux', 'hello-2.12', 0, 2000, 8000000, 1, 0";
+    let cases = [
+        (
+            workers,
+            format!("{into}, worker, quiet) VALUES ({row}, 'a', 1)"),
+            Some(2.0),
+        ),
+        (widened, format!("{into}) VALUES ({row})"), None),
+    ];
+    for (n, (schema, insert, secs)) in cases.into_iter().enumerate() {
+        let (_dir, path) = nowhere();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        run(&path, &schema);
+        run(&path, &insert);
+        let (record, used) = opened(&path);
+        assert!(writes(&record), "case {n} not written");
+        let hello = named("hello-2.12");
+        let read = (used.expect(&hello), used.secs(&hello));
+        assert_eq!(read, (4000, secs), "case {n}");
+        put(&record, &used, &hello, 0, &ran(4000));
+        closed(&record);
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(pragma::<i64>(&conn, "user_version"), VERSION, "case {n}");
+        assert_eq!(expected(&path, "hello-2.12"), 4000, "case {n}");
+    }
+}
+
+/// A record whose directory is not there is made with it, and every
+/// commit of its writer is synced.
+#[test]
+fn a_record_that_is_missing_is_made_and_its_commits_are_synced() {
+    let (_dir, path) = nowhere();
+    let (conn, lock, _used) = take(&path, &Arc::default()).unwrap().unwrap();
+    assert_eq!(pragma::<i64>(&conn, "synchronous"), 2, "FULL");
+    batch(&conn, &Tally::default(), &["hello-2.12"]);
+    release(conn, lock);
+    assert_eq!(names(&path), ["hello-2.12"]);
+    assert_eq!(expected(&path, "hello-2.13"), 3000);
+}
+
+/// A file SQLite keeps in another journal mode is refused, not
+/// recorded to: an in-memory one stays "memory".
+#[test]
+fn a_file_sqlite_will_not_switch_to_wal_is_refused() {
+    let conn = Connection::open_in_memory().unwrap();
+    let refused = wal(&conn).unwrap_err().to_string();
     assert!(
-        deleted.is_err() && updated.is_err(),
-        "{deleted:?} {updated:?}"
+        refused.contains("journal_mode memory, not WAL"),
+        "{refused}"
     );
-    db.execute_batch("VACUUM").unwrap();
-    drop(db);
-    assert_eq!(taught(&path), ["a", "c"]);
 }
 
-/// A record whose missing `taught` rows cannot be given (here a trigger
-/// refuses them) is still folded and written: those results untaught
-/// until a hub takes it again, nothing else lost.
+/// A count that SQLite's integer cannot hold is stored as the largest
+/// it can.
 #[test]
-fn a_failed_migration_still_folds_and_records() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("record.sqlite");
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(SCHEMA).unwrap();
-    db.execute_batch(TAUGHT).unwrap();
-    quiet_run(&db, "a", "wa", 10);
-    db.execute_batch(
-        "CREATE TRIGGER refuse BEFORE INSERT ON taught WHEN NEW.result = 1 \
-         BEGIN SELECT RAISE(ABORT, 'refused'); END",
-    )
-    .unwrap();
-    drop(db);
-    let opened = open(&path);
-    assert!(opened.history.len().0 > 0, "nothing folded");
-    let record = opened.record.clone().expect("written by this hub");
-    record.send_all(vec![result("b", 30), taught_row(true)]);
-    drop(record);
-    shut(opened);
-    assert_eq!(
-        (rows(&path, "result"), taught(&path)),
-        (2, vec!["b".to_owned()])
+fn a_count_past_sqlites_integer_is_stored_as_the_largest() {
+    let (_dir, path) = nowhere();
+    let (record, used) = opened(&path);
+    let usage = BuildUsage {
+        wall_ms: u64::MAX,
+        cpu_usec: u64::MAX,
+        peak_memory_bytes: u64::MAX,
+        oom_killed: false,
+        frozen_ms: 0,
+        profile: None,
+    };
+    put(&record, &used, &named("hello-2.12"), 1, &usage);
+    closed(&record);
+    let row = rows(&path).remove(0);
+    assert_eq!((row.3, row.4, row.5), (i64::MAX, i64::MAX, i64::MAX));
+}
+
+/// A file that is not this hub's record is left byte for byte, and
+/// the hub starts from nothing learned and records nothing: a file
+/// that is no database, a database with another table, the record's
+/// table under another `user_version`, a `result` table with the
+/// record's columns and one more, and a file of `user_version` 1 that
+/// is neither record of 1 (carry).
+#[test]
+fn a_file_of_another_schema_is_left_byte_for_byte() {
+    let wider = TABLE.replace("oom_killed INTEGER NOT NULL", "oom_killed, worker");
+    let others = [
+        "",
+        "CREATE TABLE other (x);",
+        &format!("{TABLE}; PRAGMA user_version = {};", VERSION + 1),
+        &format!("{wider}; PRAGMA user_version = {VERSION};"),
+        &format!("{PLAIN_1}; CREATE TABLE other (x); PRAGMA user_version = 1;"),
+    ];
+    for (n, other) in others.into_iter().enumerate() {
+        let (_dir, path) = nowhere();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if n == 0 {
+            fs::write(&path, "not a database\n").unwrap();
+        } else {
+            run(&path, other);
+        }
+        let before = fs::read(&path).unwrap();
+        let (record, used) = opened(&path);
+        assert!(!writes(&record), "case {n} is written");
+        assert_eq!(used.expect(&named("hello-2.12")), 1000, "case {n}");
+        put(&record, &used, &named("hello-2.12"), 0, &ran(4000));
+        closed(&record);
+        assert_eq!(used.expect(&named("hello-2.12")), 4000, "case {n}");
+        assert_eq!(fs::read(&path).unwrap(), before, "case {n} changed");
+    }
+}
+
+/// A record with a row that does not read (a time that is no number, a
+/// count below zero) teaches nothing, not what the rows before it
+/// would, and is not written.
+#[test]
+fn a_record_with_a_row_that_does_not_read_teaches_nothing() {
+    for wall_ms in ["'soon'", "-1"] {
+        let (_dir, path) = nowhere();
+        let (record, used) = opened(&path);
+        put(&record, &used, &named("hello-2.12"), 0, &ran(4000));
+        closed(&record);
+        assert_eq!(expected(&path, "hello-2.12"), 4000);
+        let odd = "INSERT INTO result (at_ms, system, name, exit_code, wall_ms, cpu_usec, \
+                   peak_memory_bytes, oom_killed) VALUES (1, 'x86_64-linux', 'hello-2.12', 0, ";
+        run(&path, &format!("{odd}{wall_ms}, 4000000, 0, 0)"));
+        let before = fs::read(&path).unwrap();
+        let (record, used) = opened(&path);
+        assert!(!writes(&record), "{wall_ms} is read");
+        assert_eq!(used.expect(&named("hello-2.12")), 1000, "{wall_ms}");
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+}
+
+/// The fold learns the rows in the order they were written: of nine
+/// runs of a name, the last eight.
+#[test]
+fn the_fold_learns_the_last_eight_runs_of_a_name_in_order() {
+    let (_dir, path) = nowhere();
+    let (record, used) = opened(&path);
+    for milli in (1..=9).map(|n| n * 1000) {
+        put(&record, &used, &named("hello-2.12"), 0, &ran(milli));
+    }
+    closed(&record);
+    assert_eq!(used.expect(&named("hello-2.12")), 5500);
+    assert_eq!(expected(&path, "hello-2.12"), 5500, "not in order");
+}
+
+/// The fold of a record counts its reading, which the hub's start
+/// reads to ask for more time while it moves (sd::extending_start):
+/// 500 rows take SQLite well past a thousand steps.
+#[test]
+fn the_fold_counts_its_progress() {
+    let (_dir, path) = nowhere();
+    let (record, used) = opened(&path);
+    assert_eq!(record.progress.load(Ordering::Relaxed), 0, "nothing read");
+    for _ in 0..500 {
+        put(&record, &used, &named("hello-2.12"), 0, &ran(4000));
+    }
+    closed(&record);
+    let (next, _used) = opened(&path);
+    closed(&next);
+    assert!(next.progress.load(Ordering::Relaxed) > 0);
+}
+
+/// A run of `ms` milliseconds at one core.
+fn took(ms: u64) -> BuildUsage {
+    BuildUsage {
+        wall_ms: ms,
+        cpu_usec: ms * 1000,
+        ..BuildUsage::default()
+    }
+}
+
+/// The next hub reads each worker's speed and a name's seconds as the
+/// first learned them: from the runs that succeeded, by the worker
+/// each ran on, compared only where its dispatch was quiet.
+#[test]
+fn the_next_open_folds_the_speeds_the_hub_learned() {
+    let (_dir, path) = nowhere();
+    let (record, used) = opened(&path);
+    let hello = named("hello-2.12");
+    let runs = [
+        ("a", 2000, true),
+        ("b", 4000, true),
+        ("b", 40_000, false),
+        ("a", 2000, true),
+        ("b", 4000, true),
+        ("a", 30_000, false),
+    ];
+    for (on, ms, quiet) in runs {
+        record.result(&used, &hello, 0, &took(ms), &Of::default(), (on, quiet));
+    }
+    record.result(&used, &hello, 1, &took(9000), &Of::default(), ("a", true));
+    closed(&record);
+    let learned = (used.speed("a"), used.speed("b"), used.secs(&hello));
+    assert!(learned.0.unwrap() > learned.1.unwrap(), "{learned:?}");
+    let (next, folded) = opened(&path);
+    closed(&next);
+    let read = (folded.speed("a"), folded.speed("b"), folded.secs(&hello));
+    assert_eq!(read, learned);
+}
+
+/// The next hub expects what this one learned: from every result, its
+/// peak too, one frozen, one killed for memory, one failed and one
+/// declaring big-parallel.
+#[test]
+fn the_fold_learns_what_the_hub_learned_live() {
+    let (_dir, path) = nowhere();
+    let (record, used) = opened(&path);
+    let big = BuildRequest {
+        required_features: vec!["big-parallel".into()],
+        ..named("big-1.0")
+    };
+    let killed = BuildUsage {
+        peak_memory_bytes: 9 << 30,
+        ..ran(64_000)
+    };
+    let frozen = BuildUsage {
+        frozen_ms: 500,
+        ..ran(4000)
+    };
+    let results = [
+        (named("hello-2.12"), 0, frozen),
+        (named("hello-2.12"), 137, killed),
+        (named("other-1.0"), 1, ran(2000)),
+        (big.clone(), 0, ran(9000)),
+    ];
+    for (req, exit_code, usage) in &results {
+        put(&record, &used, req, *exit_code, usage);
+    }
+    closed(&record);
+    let (again, folded) = opened(&path);
+    closed(&again);
+    let asked = [
+        named("hello-2.13"),
+        named("hello-x-1"),
+        named("other-1.0"),
+        big,
+    ];
+    for req in &asked {
+        assert_eq!(folded.expected(req), used.expected(req));
+    }
+    assert_eq!(folded.peak(&named("hello-2.13")), 9 << 30);
+    let failed = folded.expected(&named("other-1.0"));
+    assert_eq!(failed.level.name(), "key", "a failed run's peak");
+}
+
+/// A result whose name cannot be read is a row, its name '', and the
+/// next hub learns from it what this one did: its class, and no name.
+#[test]
+fn a_result_without_a_name_is_a_row_and_the_next_hub_learns_its_class() {
+    let (_dir, path) = nowhere();
+    let (record, used) = opened(&path);
+    let nameless = BuildRequest {
+        system: "x86_64-linux".into(),
+        ..Default::default()
+    };
+    put(&record, &used, &nameless, 0, &ran(4000));
+    closed(&record);
+    assert_eq!(names(&path), [""]);
+    let (again, folded) = opened(&path);
+    closed(&again);
+    assert_eq!(folded.expect(&named("hello-2.12")), 4000);
+    assert_eq!((folded.keys(), used.keys()), (0, 0));
+}
+
+/// While one hub writes a record, another that opens it folds what it
+/// reads and records nothing, and says so; the writer says what it
+/// folded.
+#[test]
+fn a_second_opener_folds_and_records_nothing() {
+    let (_dir, path) = nowhere();
+    let (earlier, learned) = opened(&path);
+    put(&earlier, &learned, &named("hello-2.12"), 0, &ran(4000));
+    closed(&earlier);
+    testlog::capture();
+    let (first, _learned) = opened(&path);
+    let folded = testlog::line("build record folded");
+    assert!(folded.contains("rows=1 keys=1"), "{folded}");
+    let (second, used) = opened(&path);
+    assert!(writes(&first) && !writes(&second));
+    assert_eq!(used.expect(&named("hello-2.12")), 4000, "not folded");
+    let line = testlog::line("not written by this hub");
+    assert!(line.contains("rows=1"), "{line}");
+    put(&second, &used, &named("other-1.0"), 0, &ran(4000));
+    closed(&second);
+    closed(&first);
+    assert_eq!(second.tally.uncommitted.load(Ordering::Relaxed), 0);
+    assert_eq!(names(&path), ["hello-2.12"]);
+    let (third, _used) = opened(&path);
+    assert!(writes(&third), "the lock outlived its writer");
+    closed(&third);
+}
+
+/// A released record can be taken again while a copy of its lock's
+/// descriptor lives on, as in a child forked meanwhile.
+#[test]
+fn a_released_record_is_free_while_a_copy_of_its_lock_lives() {
+    let (_dir, path) = nowhere();
+    let (conn, lock, _used) = take(&path, &Arc::default()).unwrap().unwrap();
+    let copy = lock.try_clone().unwrap();
+    release(conn, lock);
+    let free = take(&path, &Arc::default()).unwrap().is_some();
+    assert!(free, "the copy holds the lock");
+    drop(copy);
+}
+
+/// A lock file left as another user's, which this one cannot write,
+/// still locks the record and is taken.
+#[test]
+fn a_lock_file_this_user_cannot_write_still_locks() {
+    let (_dir, path) = nowhere();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let lock = path.with_extension("sqlite.lock");
+    File::create(&lock).unwrap();
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+    let (first, _used) = opened(&path);
+    assert!(writes(&first), "a lock file it cannot write refused");
+    let (second, _used) = opened(&path);
+    assert!(!writes(&second), "not locked");
+    closed(&second);
+    closed(&first);
+}
+
+/// A result whose usage has a profile gets a `profile` row, by its
+/// result row's at_ms and build id, each list a JSON array; one without
+/// gets none. A record written before the table is folded as before and
+/// gains it as this hub opens it.
+#[test]
+fn a_profile_is_a_row_by_its_results_at_ms_and_id_and_an_older_record_gains_its_table() {
+    let (_dir, path) = nowhere();
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    run(&path, &format!("{TABLE}; PRAGMA user_version = 2;"));
+    run(
+        &path,
+        "INSERT INTO result VALUES (7, 1, 'x86_64-linux', 'hello-2.12', 0, 1000, 2000000, 1, 0)",
     );
+    let (record, used) = opened(&path);
+    assert_eq!(used.expect(&named("hello-2.12")), 2000, "the old row folds");
+    let mut usage = ran(3000);
+    usage.profile = Some(BuildProfile {
+        running_usec: vec![200_000, 61_000],
+        cpu_usec: vec![400_000, 1_921_500],
+        runnable_milli: vec![1000, 31_500],
+        memory_bytes: vec![1 << 30, 7],
+    });
+    put(&record, &used, &named("hello-2.12"), 0, &ran(1000));
+    put(&record, &used, &named("hello-2.12"), 0, &usage);
+    closed(&record);
+    let uncommitted = record.tally.uncommitted.load(Ordering::Relaxed);
+    assert_eq!(uncommitted, 0, "rows not committed");
+    let conn = Connection::open(&path).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM profile", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1, "profile rows");
+    let sql = "SELECT p.at_ms = r.at_ms AND p.id = r.build, p.running_usec || ' ' || \
+               p.cpu_usec || ' ' || p.runnable || ' ' || p.memory \
+               FROM profile p, result r WHERE r.id = 9 AND r.cpu_usec = 3000000";
+    let got: (bool, String) = conn
+        .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap();
+    let lists = "[200000,61000] [400000,1921500] [1000,31500] [1073741824,7]";
+    assert_eq!(got, (true, lists.to_owned()));
 }

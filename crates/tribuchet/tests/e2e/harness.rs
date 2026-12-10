@@ -1,5 +1,4 @@
 use std::env as std_env;
-use std::fs;
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::Once;
@@ -277,19 +276,25 @@ pub fn wait_journal(node: Node, unit: &str, pattern: &str, secs: u64) {
     }
 }
 
+/// `frozen_ms` and `wall_ms` of the hub's last usage line of build `id`,
+/// the id its `build-<id>` cgroup is named by; -1 for one the line lacks.
+pub fn build_usage(id: &str) -> (i64, i64) {
+    let last = format!("grep 'build usage' | grep -F '{id}' | tail -n 1");
+    let line = succeed(
+        Node::Hub,
+        &format!("journalctl -u tribuchet-hub | {last} || true"),
+    );
+    let n = |key: &str| {
+        let v = line.split_whitespace().find_map(|w| w.strip_prefix(key));
+        v.and_then(|v| v.parse().ok()).unwrap_or(-1)
+    };
+    (n("frozen_ms="), n("wall_ms="))
+}
+
 pub fn write_file(node: Node, path: &str, content: &str) {
     // Quoted heredoc: content is written verbatim, no shell expansion or
     // quoting to worry about (no test payload contains the TTEOF sentinel).
     succeed(node, &format!("cat > {path} <<'TTEOF'\n{content}\nTTEOF"));
-}
-
-/// The file at `path` on `node`, through the VMs' /tmp/shared, the
-/// driver's TT_SHARED: `cat` over ssh of the arbiter phase's monitor rows
-/// (428 KB in a run that fetched them) ended in exit 255 with no output.
-pub fn fetch(node: Node, path: &str) -> String {
-    let name = path.rsplit('/').next().unwrap();
-    succeed(node, &format!("cp '{path}' /tmp/shared/{name}"));
-    fs::read_to_string(format!("{}/{name}", env("TT_SHARED"))).unwrap()
 }
 
 /// Runs `cmd` on the hub in the background as the unit `unit`: its output
@@ -310,6 +315,33 @@ pub fn ended(unit: &str, secs: u64) -> String {
     succeed(Node::Hub, &format!("cat /tmp/{unit}.rc"))
         .trim()
         .to_owned()
+}
+
+/// `submit`, then the worker that took the build, by hostname, once it
+/// holds it: the client's "building on" line names it, and its journal
+/// then has a "build assigned" more than before. The hub counts a build
+/// against its worker before it sends the assignment, so a build
+/// submitted after this returns is placed with this one counted. The
+/// workers are the worker VM's and the one a phase runs on the hub VM.
+pub fn submit_placed(unit: &str, cmd: &str) -> String {
+    let node = |worker: &str| {
+        if worker == "hub" {
+            Node::Hub
+        } else {
+            Node::Worker
+        }
+    };
+    let assigned = |worker: &str| count(node(worker), "tribuchet-worker", "build assigned");
+    let before = [("hub", assigned("hub")), ("worker", assigned("worker"))];
+    submit(unit, cmd);
+    let on = format!("grep -o 'tribuchet: building on [a-z]*' /tmp/{unit}.out");
+    wait_until_succeeds(Node::Hub, &on, 120);
+    let line = succeed(Node::Hub, &on);
+    let worker = line.lines().last().unwrap().rsplit(' ').next().unwrap();
+    let (_, n) = before.iter().find(|(w, _)| *w == worker).expect(&line);
+    let more = more_than("tribuchet-worker", "build assigned", *n);
+    wait_until_succeeds(node(worker), &more, 60);
+    worker.to_owned()
 }
 
 pub fn build_grep(nixfile: &str, needle: &str) {

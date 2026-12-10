@@ -1,16 +1,20 @@
-//! The lookup against a store of maps, shaped as blob-deps' per-file
-//! observation is (per-file.nix): the program's bytes a fixed output,
-//! the observer and stdenv input-addressed, two input sources.
+//! The lookup against a store of maps, shaped as a build that reads one
+//! program file of many: the file a fixed output, the reader and stdenv
+//! input-addressed, two input sources.
 
 use std::collections::{HashMap, HashSet};
-use std::thread;
+use std::future;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio_stream::StreamExt as _;
+
 use super::*;
-use crate::hub::state::WorkerCaps;
-use crate::hub::tests::fake_daemon::{Daemon as Fake, hub_with};
-use crate::hub::tests::submit;
-use crate::testlog::Captured;
+use crate::hub::relay::daemon::fake::{Daemon as Fake, hub_with};
+use crate::hub::shadow::Attached;
+use crate::hub::state::{HubState, WorkerCaps};
+use crate::hub::submit::AttachSvc;
+use crate::hub::testlog;
 
 const H: &str = "00000000000000000000000000000000";
 
@@ -28,25 +32,25 @@ struct Maps {
 }
 
 impl Store for Maps {
-    async fn derivers(&mut self, path: &str) -> Option<Vec<String>> {
-        self.derivers.get(path).cloned()
+    fn derivers(&mut self, path: &str) -> impl Future<Output = Option<Vec<String>>> {
+        future::ready(self.derivers.get(path).cloned())
     }
-    async fn info(&mut self, path: &str) -> Option<(Vec<String>, bool)> {
-        self.infos.get(path).cloned()
+    fn info(&mut self, path: &str) -> impl Future<Output = Option<(Vec<String>, bool)>> {
+        future::ready(self.infos.get(path).cloned())
     }
-    async fn outputs(&mut self, drv: &str) -> Option<Vec<String>> {
-        self.outputs.get(drv).cloned()
+    fn outputs(&mut self, drv: &str) -> impl Future<Output = Option<Vec<String>>> {
+        future::ready(self.outputs.get(drv).cloned())
     }
 }
 
-/// An observation of program `file` by observer `obs`: its derivation
+/// A build that reads program `file` with `reader`: its derivation
 /// references two sources, bash (as `builtins.storePath` gives it), and
 /// the derivations of the file (a fixed output), of stdenv and of the
-/// observer, which also has a `doc` output the build does not consume
-/// and the store does not have.
-fn observation(file: &str, obs: &str) -> (Maps, BuildRequest) {
-    let drv = p(&format!("{file}-{obs}-program-observation.json.drv"));
-    let out = p(&format!("{file}-{obs}-program-observation.json"));
+/// reader, which also has a `doc` output the build does not consume and
+/// the store does not have.
+fn reading(file: &str, reader: &str) -> (Maps, BuildRequest) {
+    let drv = p(&format!("{file}-{reader}-report.drv"));
+    let out = p(&format!("{file}-{reader}-report"));
     let mut m = Maps::default();
     m.derivers.insert(out.clone(), vec![drv.clone()]);
     let refs = [
@@ -55,11 +59,9 @@ fn observation(file: &str, obs: &str) -> (Maps, BuildRequest) {
         p("bash"),
         p(&format!("{file}.drv")),
         p("stdenv.drv"),
-        p(&format!("{obs}.drv")),
+        p(&format!("{reader}.drv")),
     ];
     m.infos.insert(drv, (refs.to_vec(), false));
-    // Two sources, and bash, input-addressed, which `builtins.storePath`
-    // made a source.
     for (src, ca) in [
         ("source-stdenv.sh", true),
         ("default-builder.sh", true),
@@ -71,8 +73,8 @@ fn observation(file: &str, obs: &str) -> (Maps, BuildRequest) {
         (format!("{file}.drv"), vec![p(file)], true),
         ("stdenv.drv".to_owned(), vec![p("stdenv")], false),
         (
-            format!("{obs}.drv"),
-            vec![p(obs), p(&format!("{obs}-doc"))],
+            format!("{reader}.drv"),
+            vec![p(reader), p(&format!("{reader}-doc"))],
             false,
         ),
     ] {
@@ -87,7 +89,7 @@ fn observation(file: &str, obs: &str) -> (Maps, BuildRequest) {
             p("bash"),
             p(file),
             p("stdenv"),
-            p(obs),
+            p(reader),
         ]
         .into(),
         ..Default::default()
@@ -112,21 +114,21 @@ fn run<T>(f: impl Future<Output = T>) -> T {
 /// the input-addressed inputs, nor an output it does not consume.
 #[test]
 fn the_sources_are_the_content_addressed_direct_inputs() {
-    let (mut m, req) = observation("file-a", "observer-1");
+    let (mut m, req) = reading("file-a", "reader-1");
     let want = digest(&[p("source-stdenv.sh"), p("default-builder.sh"), p("file-a")]);
     assert_eq!(run(sources(&mut m, &req)), Some(want));
 }
 
-/// The same program read by another observer has the same sources;
-/// another program, others.
+/// The same file read by another reader has the same sources; another
+/// file, others.
 #[test]
-fn the_same_bytes_under_another_observer_are_the_same_sources() {
-    let of = |file, obs| {
-        let (mut m, req) = observation(file, obs);
+fn the_same_bytes_under_another_reader_are_the_same_sources() {
+    let of = |file, reader| {
+        let (mut m, req) = reading(file, reader);
         run(sources(&mut m, &req))
     };
-    assert_eq!(of("file-a", "observer-1"), of("file-a", "observer-2"));
-    assert_ne!(of("file-a", "observer-1"), of("file-b", "observer-1"));
+    assert_eq!(of("file-a", "reader-1"), of("file-a", "reader-2"));
+    assert_ne!(of("file-a", "reader-1"), of("file-b", "reader-1"));
 }
 
 /// No deriver of its output (one already valid gets a scratch path), and
@@ -134,41 +136,52 @@ fn the_same_bytes_under_another_observer_are_the_same_sources() {
 /// not answer for an input it consumes.
 #[test]
 fn none_where_the_store_knows_none() {
-    let (mut m, req) = observation("file-a", "observer-1");
+    let (mut m, req) = reading("file-a", "reader-1");
     m.derivers.clear();
     assert_eq!(run(sources(&mut m, &req)), None, "no deriver");
-    let (mut m, req) = observation("file-a", "observer-1");
+    let (mut m, req) = reading("file-a", "reader-1");
     let drv = m.derivers.values().next().unwrap()[0].clone();
     m.infos.insert(drv, (vec![p("stdenv.drv")], false));
-    assert_eq!(
-        run(sources(&mut m, &req)),
-        None,
-        "nothing content-addressed"
-    );
-    let (mut m, req) = observation("file-a", "observer-1");
+    let none = run(sources(&mut m, &req));
+    assert_eq!(none, None, "nothing content-addressed");
+    let (mut m, req) = reading("file-a", "reader-1");
     m.infos.remove(&p("file-a"));
     assert_eq!(run(sources(&mut m, &req)), None, "a consumed input unknown");
 }
 
 /// A daemon that takes no connection, or never answers, holds no build:
-/// the lookup gives none and says why, in ANSWER at most.
+/// the lookup gives none and says why, in ANSWER at most. The guard is
+/// ANSWER, begun at the lookup's own instant: at that deadline tokio's
+/// Timeout polls the lookup before its own timer, so a lookup bounded
+/// by ANSWER answers within it, and one with no bound does not.
 #[tokio::test(start_paused = true)]
 async fn a_daemon_that_does_not_answer_gives_none() {
-    let log = Captured::default();
-    let _guard = log.install();
-    let (_, req) = observation("file-a", "observer-1");
+    testlog::capture();
+    let (_, req) = reading("file-a", "reader-1");
     for (daemon, why) in [
-        (Fake::Closes, "connecting to the daemon"),
         (Fake::Silent, "the daemon did not answer"),
+        (Fake::Closes, "connecting to the daemon"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let state = hub_with(dir.path(), daemon, 1);
-        let began = tokio::time::Instant::now();
-        let got = tokio::time::timeout(2 * ANSWER, of(&state.daemon_pool, &req)).await;
+        let got = tokio::time::timeout(ANSWER, of(&state.daemon_pool, &req)).await;
         assert_eq!(got, Ok(None), "{why}");
-        assert!(began.elapsed() <= ANSWER, "{why}: {:?}", began.elapsed());
-        assert!(log.has(&["no content-addressed inputs read", why]), "{why}");
+        assert!(testlog::line(why).contains("no content-addressed inputs read"));
     }
+}
+
+/// A hub whose nix-daemon behaves as `daemon`, with a worker that
+/// serves x86_64-linux.
+fn served(dir: &Path, daemon: Fake) -> Arc<HubState> {
+    let state = hub_with(dir, daemon, 1);
+    let caps = WorkerCaps {
+        name: "w".into(),
+        connected_at: Instant::now(),
+        systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
+        max_jobs: 1,
+    };
+    state.worker_caps.lock().unwrap().insert(1, caps);
+    Arc::new(state)
 }
 
 /// A request the hub validates and queues.
@@ -183,58 +196,49 @@ fn request() -> BuildRequest {
     }
 }
 
-/// A submission that joins a build in flight looks no sources up:
-/// with a daemon that never answers, the first waits out its lookup,
-/// and the second joins it at once.
+/// `req` submitted to `state`'s attach service: its client's events.
+async fn submit(state: &Arc<HubState>, req: BuildRequest) -> Attached {
+    let svc = AttachSvc {
+        state: state.clone(),
+    };
+    svc.admit(req, Vec::new()).await.unwrap().into_inner()
+}
+
+/// A submission that joins a build in flight looks no sources up: with
+/// a daemon that never answers, the second joins the first at once. The
+/// first's lookup began at 0 and ends at ANSWER (`of`), and the push
+/// follows it with no wait: at 1 s plus ANSWER its build is queued.
 #[tokio::test(start_paused = true)]
 async fn a_resubmission_looks_no_sources_up() {
     let dir = tempfile::tempdir().unwrap();
-    let state = hub_with(dir.path(), Fake::Silent, 1);
-    let caps = WorkerCaps {
-        name: "w".into(),
-        connected_at: Instant::now(),
-        systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
-        max_jobs: 1,
-    };
-    state.worker_caps.lock().unwrap().insert(1, caps);
-    let first = tokio::spawn({
-        let state = state.clone();
-        async move { submit(&state, request()).await }
-    });
+    let state = served(dir.path(), Fake::Silent);
+    let _first = submit(&state, request()).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let second = tokio::time::timeout(Duration::from_secs(10), submit(&state, request())).await;
-    assert!(second.is_ok(), "the resubmission waited for a lookup");
-    drop(first.await.unwrap());
-    // The first's lookup ends, and its build is queued, in a task.
-    tokio::time::sleep(2 * ANSWER).await;
+    let began = tokio::time::Instant::now();
+    let _second = submit(&state, request()).await;
+    assert_eq!(began.elapsed(), Duration::ZERO, "the resubmission waited");
+    tokio::time::sleep(ANSWER).await;
     assert_eq!(state.queue.lock().await.len(), 1, "not queued once");
 }
 
-/// A first submission cancelled during its lookup, after a second
-/// joined it, still queues the build: the second waits on it (the
-/// review's probe found it unlisted and never queued).
+/// A first submission whose client goes during its lookup, after a
+/// second joined it, still queues the build: the second waits on it.
+/// The lookup ends at ANSWER, before the check at 1 s plus ANSWER.
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_first_submission_still_queues_for_its_joiner() {
     let dir = tempfile::tempdir().unwrap();
-    let state = hub_with(dir.path(), Fake::Silent, 1);
-    let caps = WorkerCaps {
-        name: "w".into(),
-        connected_at: Instant::now(),
-        systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
-        max_jobs: 1,
-    };
-    state.worker_caps.lock().unwrap().insert(1, caps);
+    let state = served(dir.path(), Fake::Silent);
     let first = tokio::spawn({
         let state = state.clone();
         async move { submit(&state, request()).await }
     });
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let second = tokio::time::timeout(Duration::from_secs(10), submit(&state, request()))
-        .await
-        .expect("the second joins at once");
+    let began = tokio::time::Instant::now();
+    let second = submit(&state, request()).await;
+    assert_eq!(began.elapsed(), Duration::ZERO, "the second waited");
     first.abort();
     let _ = first.await;
-    tokio::time::sleep(2 * ANSWER).await;
+    tokio::time::sleep(ANSWER).await;
     let listed = state.inflight.lock().unwrap().by_key.len();
     let queued = state.queue.lock().await.len();
     assert_eq!((listed, queued), (1, 1), "listed, queued");
@@ -242,28 +246,21 @@ async fn a_cancelled_first_submission_still_queues_for_its_joiner() {
 }
 
 /// A listed build whose queueing task ends before the push (here at a
-/// poisoned placement lock) ends: its client's stream ends rather than
-/// waiting on a build no queue holds.
+/// poisoned lock) ends: its client's stream ends rather than waiting on
+/// a build no queue holds, though another holds its replay, as a
+/// submission joining it does. The task's one wait before that is the
+/// lookup, which a daemon that closes ends at its handshake, before any
+/// timer: the guard, ANSWER, is the latest the lookup could end.
 #[tokio::test(start_paused = true)]
 async fn a_build_never_queued_ends_its_stream() {
     let dir = tempfile::tempdir().unwrap();
-    let state = hub_with(dir.path(), Fake::Closes, 1);
-    let caps = WorkerCaps {
-        name: "w".into(),
-        connected_at: Instant::now(),
-        systems: [("x86_64-linux".to_owned(), HashSet::new())].into(),
-        max_jobs: 1,
-    };
-    state.worker_caps.lock().unwrap().insert(1, caps);
-    let poison = state.clone();
-    let poisoned = thread::spawn(move || {
-        let _held = poison.placement.lock().unwrap();
-        panic!("poisoning the placement lock");
-    });
-    assert!(poisoned.join().is_err());
+    let state = served(dir.path(), Fake::Closes);
+    state.used.poison();
     let mut stream = submit(&state, request()).await;
-    let ended = tokio::time::timeout(2 * ANSWER, async {
-        while let Ok(Some(_)) = stream.message().await {}
+    let listed = state.inflight.lock().unwrap().by_key.clone();
+    assert_eq!(listed.len(), 1, "not listed");
+    let ended = tokio::time::timeout(ANSWER, async {
+        while let Some(Ok(_)) = stream.next().await {}
     })
     .await;
     assert!(ended.is_ok(), "the client waits on a build never queued");

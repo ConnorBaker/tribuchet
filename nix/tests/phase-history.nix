@@ -1,12 +1,12 @@
 # The history phase's additions to nix/test.nix's nodes
 # (crates/tribuchet/tests/e2e/history.rs): a second worker, on the hub
 # VM, started by the test; three agents on two cores on either worker;
-# a build record of its own on the hub; and on the hub, builds that declare no system feature, each running
-# `secs` seconds: /etc/tt/hot.nix keeps both cores busy, /etc/tt/nap.nix
-# sleeps on none, and /etc/tt/src.nix sleeps too, reading `input` as
-# blob-deps' observations read a program: the output of a fixed-output
-# input derivation at the path of the bytes themselves (blob-deps'
-# per-file.nix), valid as evaluation copies them, so never built.
+# a build record of its own on the hub; and on the hub, builds that
+# declare no system feature, each running `secs` seconds:
+# /etc/tt/hot.nix keeps both cores busy, /etc/tt/nap.nix sleeps on none,
+# and /etc/tt/src.nix sleeps too, reading `input` as the output of a
+# fixed-output input derivation at the path of the bytes themselves,
+# valid as evaluation copies them, so never built.
 {
   pkgs,
   lib,
@@ -27,8 +27,6 @@ in
     virtualisation.cores = 2;
     # a record of its own, so that the test sees the setting used
     services.tribuchet-hub.settings.placement.record = "/var/lib/tt-history/record.sqlite";
-    # the test reads the record's profile rows
-    environment.systemPackages = [ pkgs.sqlite ];
     environment.etc."tt/hot.nix".text = ''
       { name, secs }:
       derivation {

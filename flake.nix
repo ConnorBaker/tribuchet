@@ -124,31 +124,6 @@
             }) (builtins.removeAttrs inputs [ "self" ])
           );
         }
-        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") (
-          # nix/test.nix's phases
-          nixpkgs.lib.listToAttrs (
-            map
-              (phase: nixpkgs.lib.nameValuePair "nixos-test-${phase}" (vmTest ./nix/test.nix { inherit phase; }))
-              [
-                "builds"
-                "nspawn"
-                "lifecycle"
-                "arbiter"
-                "pairs"
-                "daemon"
-                "held"
-                "spread"
-                "history"
-              ]
-          )
-        )
-        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
-          # nix/test.nix's dyndrv phase, on the farm's Nix (nix-dyndrv)
-          nixos-test-dyndrv = vmTest ./nix/test.nix {
-            phase = "dyndrv";
-            nixDyndrv = inputs.nix-dyndrv.packages.x86_64-linux.nix;
-          };
-        }
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") {
           # Inductive proofs of the Quint models. Linux only: Apalache
           # binds a fixed port, which unsandboxed darwin builds share.
@@ -156,11 +131,29 @@
           spec-protocol = specCheck "protocol";
           spec-refute-hubBlock = specRefute "hubBlock";
           spec-refute-hubDrop = specRefute "hubDrop";
+          nixos-test-builds = vmTest ./nix/test.nix { phase = "builds"; };
+          nixos-test-spread = vmTest ./nix/test.nix { phase = "spread"; };
+          nixos-test-nspawn = vmTest ./nix/test.nix { phase = "nspawn"; };
+          nixos-test-lifecycle = vmTest ./nix/test.nix { phase = "lifecycle"; };
+          nixos-test-held = vmTest ./nix/test.nix { phase = "held"; };
+          nixos-test-pairs = vmTest ./nix/test.nix { phase = "pairs"; };
+          nixos-test-history = vmTest ./nix/test.nix { phase = "history"; };
+          nixos-test-daemon = vmTest ./nix/test.nix { phase = "daemon"; };
+          # nix/test.nix's dyndrv phase, on the farm's Nix (nix-dyndrv)
+          nixos-test-dyndrv = vmTest ./nix/test.nix {
+            phase = "dyndrv";
+            nixDyndrv = inputs.nix-dyndrv.packages.x86_64-linux.nix;
+          };
           nixos-test-container = vmTest ./nix/container-test.nix {
             workerImage = self.packages.x86_64-linux.worker-image;
             seccompProfile = self.packages.x86_64-linux.seccomp-profile;
           };
           nixos-test-tailscale = vmTest ./nix/test-tailscale.nix { };
+
+          nixos-module-handoff = import ./nix/tests/handoff-module.nix {
+            inherit pkgs nixpkgs;
+            nixosModule = self.nixosModules.default;
+          };
 
           # Evaluation-only check of the darwin module (the launchd plist
           # and activation script); building a darwin system needs a mac.
@@ -196,6 +189,38 @@
                 }
               )
             );
+
+          # Evaluation-only check that the NixOS module hands farmPath to the
+          # hub's nix-config; no VM test runs the hub in dynamic mode.
+          nixos-module-farm-path =
+            let
+              eval = nixpkgs.lib.nixosSystem {
+                modules = [
+                  self.nixosModules.default
+                  {
+                    nixpkgs.hostPlatform = "x86_64-linux";
+                    boot.isContainer = true;
+                    system.stateVersion = nixpkgs.lib.trivial.release;
+                    services.tribuchet-hub = {
+                      enable = true;
+                      externalBuilders = {
+                        enable = true;
+                        dynamic = true;
+                        farmPath = "/run/tribuchet/farm.json";
+                      };
+                    };
+                  }
+                ];
+              };
+              got = eval.config.services.tribuchet-hub.settings.nix-config.farm-path or "none";
+            in
+            pkgs.runCommand "nixos-module-farm-path" { } ''
+              if [ ${nixpkgs.lib.escapeShellArg got} != /run/tribuchet/farm.json ]; then
+                echo "farm-path in the hub's nix-config: ${got}" >&2
+                exit 1
+              fi
+              touch $out
+            '';
         }
       );
 

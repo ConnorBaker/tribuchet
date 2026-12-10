@@ -32,17 +32,21 @@ use rustix::net::{
 use rustix::process::getuid;
 use rustix::process::{Gid, Pid, PidfdFlags, Uid, pidfd_open};
 use rustix::thread::{
-    LinkNameSpaceType, move_into_link_name_space, set_thread_gid, set_thread_uid,
+    CapabilitySet, LinkNameSpaceType, move_into_link_name_space, set_thread_gid, set_thread_uid,
 };
 use sandbox_proto::agent::StartRequest;
 
 use super::{Build, Options, cgroup, make_readable, msg, rpc, spawn_plain, stage_scratch};
 use crate::errors::{Error, Result, chain, err_ctx};
-use crate::fsutil::{io_ctx, stat_field};
+use crate::fsutil::io_ctx;
+use crate::netpolicy::{NetPolicy, own_addresses};
+use crate::sd;
 use crate::worker::sandbox::{self, SandboxSpec};
 use crate::worker::userns::{self, UsernsHolder};
-use crate::{netpolicy, sd};
 use sandbox_proto::framing;
+
+#[cfg(test)]
+mod linux_tests;
 
 /// Argv[1] marker of the re-exec'd userns filesystem helper.
 pub const FS_HELPER_ARG: &str = "__agent_fs";
@@ -111,10 +115,7 @@ pub(super) fn stage_tmp_dir(
         .map_err(io_ctx("setting permissions on", scratch_root))?;
     let exe = env::current_exe()?;
     let (_ns_fd, ns_path) = userns::inherited_ns(&userns.fd)?;
-    let status = Command::new(exe)
-        .arg(FS_HELPER_ARG)
-        .arg(ns_path)
-        .arg("unpack")
+    let status = fs_helper(&exe, &ns_path, "unpack")
         .arg(build_dir)
         .stdin(Stdio::from(fs::File::from(pack)))
         .status()?;
@@ -131,12 +132,12 @@ pub(super) fn rpc_listener(
     confinement: &Confinement,
     build_dir: &Path,
     name: &str,
-) -> Result<OwnedFd> {
+) -> io::Result<OwnedFd> {
     let Some(userns) = &confinement.userns else {
         return rpc::listen(build_dir, name);
     };
     let (ours, theirs) = UnixStream::pair()?;
-    let (_ns_fd, ns_path) = userns::inherited_ns(&userns.fd)?;
+    let (_ns_fd, ns_path) = userns::inherited_ns(&userns.fd).map_err(io::Error::other)?;
     let status = Command::new(env::current_exe()?)
         .args([
             FS_HELPER_ARG.as_ref(),
@@ -147,11 +148,12 @@ pub(super) fn rpc_listener(
         .stdout(Stdio::from(OwnedFd::from(theirs)))
         .status()?;
     if !status.success() {
-        return Err(msg(format!("userns listen helper exited with {status}")));
+        let e = format!("userns listen helper exited with {status}");
+        return Err(io::Error::other(e));
     }
-    let (_, mut fds) = framing::recv_reply(&ours)?;
+    let (_, mut fds) = framing::recv_reply(&ours).map_err(io::Error::other)?;
     fds.pop()
-        .ok_or_else(|| msg("the userns helper sent no listener"))
+        .ok_or_else(|| io::Error::other("the userns helper sent no listener"))
 }
 
 /// Spawn the build inside the pre-mapped user namespace. Only a
@@ -192,9 +194,7 @@ pub(super) fn spawn_builder(
     sandbox::prepare_root(&mut spec).map_err(err_ctx("creating the sandbox root skeleton"))?;
     // Isolated network builds hand their tap fd back over this
     // socketpair to the forwarder thread spawned below.
-    let net_fwd = if spec.network {
-        // Decided per build where the datapath's host sockets live.
-        spec.net_ipv6 = presto_pasta::netdev::host_has_ipv6_default_route();
+    let net_fwd = if spec.net_isolation && spec.network {
         let (ours, theirs) = socketpair(
             AddressFamily::UNIX,
             SocketType::DGRAM,
@@ -212,16 +212,9 @@ pub(super) fn spawn_builder(
     let (child, spec_w) = sandbox::spawn(&spec, log)?;
     if let Some((ours, theirs)) = net_fwd {
         drop(theirs);
-        let net = presto_pasta::Config {
-            allow_flow: Some(
-                spec.net_policy
-                    .clone()
-                    .flow_filter(netpolicy::own_addresses),
-            ),
-            ..sandbox::net_config(&spec)
-        };
+        let policy = spec.net_policy.clone();
         let build_pid = child.id();
-        thread::spawn(move || net_forward(&ours, net, build_pid));
+        thread::spawn(move || net_forward(&ours, policy, build_pid));
     }
     // The setup stage waits for the spec on stdin; move it into the
     // build cgroup first so its cgroup namespace is rooted there.
@@ -241,13 +234,14 @@ pub(super) fn freeze_handle(
     build_id: &str,
     lease: &UnixStream,
 ) -> Option<fs::File> {
-    cgroup::freeze_handle(confinement.cgroup_base.as_ref()?, build_id, lease)
+    let base = confinement.cgroup_base.as_ref()?;
+    Some(cgroup::freeze_handle(base, build_id, lease)?.0)
 }
 
 /// Per-build network forwarder: receive the tap fd the setup stage
 /// created inside its netns, run the presto-pasta datapath on it and
 /// stop it (letting the netns go away) once the build process dies.
-fn net_forward(sock: &OwnedFd, net: presto_pasta::Config, build_pid: u32) {
+fn net_forward(sock: &OwnedFd, policy: NetPolicy, build_pid: u32) {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(1))];
     let mut cmsg = RecvAncillaryBuffer::new(&mut space);
     let mut buf = [0u8; 8];
@@ -260,6 +254,10 @@ fn net_forward(sock: &OwnedFd, net: presto_pasta::Config, build_pid: u32) {
         return;
     };
     let Some(tap) = fds.next() else { return };
+    let net = presto_pasta::Config {
+        allow_flow: Some(policy.flow_filter(own_addresses)),
+        ..presto_pasta::Config::default()
+    };
     let mut presto = presto_pasta::Presto::new(net, tap);
     // A pidfd stops the datapath (closing the tap fd and with it the
     // build netns) once the build process dies.
@@ -357,16 +355,21 @@ fn run_in_userns(confinement: &Confinement, op: &str, paths: &[PathBuf]) -> Resu
         .ok_or_else(|| msg("no pre-mapped user namespace"))?;
     let exe = env::current_exe()?;
     let (_ns_fd, ns_path) = userns::inherited_ns(&userns.fd)?;
-    let status = Command::new(exe)
-        .arg(FS_HELPER_ARG)
-        .arg(ns_path)
-        .arg(op)
-        .args(paths)
-        .status()?;
+    let status = fs_helper(&exe, &ns_path, op).args(paths).status()?;
     if !status.success() {
         return Err(msg(format!("userns fs helper exited with {status}")));
     }
     Ok(())
+}
+
+/// The command of the re-exec'd helper. Its memory follows the files
+/// of a build (one queued path per directory entry of the outputs), so
+/// it gives up the agent's OOM protection as a builder does.
+fn fs_helper(exe: &Path, ns_path: &Path, op: &str) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.arg(FS_HELPER_ARG).arg(ns_path).arg(op);
+    sandbox::unprotect_from_oom(&mut cmd);
+    cmd
 }
 
 /// Entry point of the re-exec'd helper: joins the agent's user
@@ -479,8 +482,7 @@ fn drop_caps() -> Result<()> {
     let granted = rustix::thread::capabilities(None)
         .map_err(err_ctx("reading the capability sets"))?
         .permitted;
-    let keep = rustix::thread::CapabilitySet::CHOWN
-        | (granted & rustix::thread::CapabilitySet::SYS_RESOURCE);
+    let keep = kept_caps(granted);
     rustix::thread::set_capabilities(
         None,
         rustix::thread::CapabilitySets {
@@ -491,6 +493,13 @@ fn drop_caps() -> Result<()> {
     )
     .map_err(err_ctx("reducing the capability sets"))?;
     Ok(())
+}
+
+/// What the agent keeps of the capabilities it was started with. An
+/// agent the worker spawned has no CAP_SYS_RESOURCE (agent_spawn.rs),
+/// and asking for a capability that was not granted fails.
+fn kept_caps(granted: CapabilitySet) -> CapabilitySet {
+    CapabilitySet::CHOWN | (granted & CapabilitySet::SYS_RESOURCE)
 }
 
 /// systemd-activated listener (the socket unit's fd), or None when not
@@ -518,7 +527,7 @@ pub(super) fn sample_memory() -> impl FnOnce() -> u64 {
 /// CPU microseconds, peak memory bytes and frozen microseconds of the
 /// build. The cgroup covers every process of the build. Only namespace
 /// builds have one, so a direct-exec build, or a host without a delegated
-/// cgroup, falls back to the reaped builder's rusage, and was never frozen.
+/// cgroup, falls back to the reaped builder's rusage and no frozen time.
 pub(super) fn usage(
     confinement: &Confinement,
     build_id: &str,
@@ -544,7 +553,13 @@ pub(super) fn oom_killed(confinement: &Confinement, build_id: &str) -> bool {
     let Some(base) = &confinement.cgroup_base else {
         return false;
     };
-    cgroup::oom_killed(&base.join(format!("build-{build_id}")))
+    fs::read_to_string(base.join(format!("build-{build_id}")).join("memory.events")).is_ok_and(
+        |events| {
+            events
+                .lines()
+                .any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n.trim() != "0"))
+        },
+    )
 }
 
 /// Pids whose real uid is this uid, from /proc.
@@ -563,33 +578,12 @@ pub(super) fn own_uid_pids() -> Vec<i32> {
             if field("State:")?.trim_start().starts_with('Z') {
                 return None;
             }
-            (stat_field(&status, "Uid:")? == u64::from(uid)).then_some(pid)
+            let real: u32 = field("Uid:")?.split_whitespace().next()?.parse().ok()?;
+            (real == uid).then_some(pid)
         })
         .collect()
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn confined_agent_refuses_an_unsandboxed_start() -> Result<()> {
-        let Ok((_holder, fd)) = UsernsHolder::new() else {
-            eprintln!("skipping: cannot create a user namespace here");
-            return Ok(());
-        };
-        let confinement = Confinement {
-            userns: Some(Userns {
-                fd,
-                uid_base: 65536,
-            }),
-            cgroup_base: None,
-        };
-        let dir = tempfile::tempdir()?;
-        let log = fs::File::create(dir.path().join("log"))?;
-        let req = StartRequest::default();
-        let err = spawn_builder(&confinement, &req, dir.path(), dir.path(), &log).unwrap_err();
-        assert!(err.to_string().contains("refusing an unsandboxed build"));
-        Ok(())
-    }
-}
+#[path = "linux/tests.rs"]
+mod tests;
