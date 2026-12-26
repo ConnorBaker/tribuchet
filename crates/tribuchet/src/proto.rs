@@ -39,7 +39,7 @@ pub const MAX_NAR_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
 /// The feature of a worker that gives a build with network a network of
 /// its own, which every such build requires. Not a Nix system feature:
-/// the hub adds it to a fixed-output build's required features, and the
+/// the hub adds it to such a build's required features, and the
 /// prefix keeps it apart from those a derivation names for itself.
 pub const NETWORK: &str = "tribuchet-network";
 

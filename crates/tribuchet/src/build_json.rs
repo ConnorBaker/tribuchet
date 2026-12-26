@@ -70,6 +70,10 @@ pub struct BuildJson {
     /// (nix/patches/external-builders-can-build-locally.patch).
     #[serde(default)]
     pub can_build_locally: Option<bool>,
+    /// Whether the derivation's type is sandboxed, as Nix states it; absent
+    /// from a Nix that does not say (nix/patches/external-builders-sandboxed.patch).
+    #[serde(default)]
+    pub sandboxed: Option<bool>,
     /// Who asked for the build, where the Nix that wrote this says.
     #[serde(default)]
     pub client: Option<String>,
@@ -112,13 +116,15 @@ impl BuildJson {
         read_attrs(&self.top_tmp_dir.join("build"), has)
     }
 
-    /// Whether the build is told fixed-output, and so gets network, if it
-    /// declares a content hash (fixed_output). An `__impure` one gets none: Nix
-    /// takes that attr at evaluation, so it never reaches build.json, and one
-    /// there was set by hand.
-    pub fn fixed_output(&self, attrs: Option<&serde_json::Value>) -> Option<bool> {
+    /// Whether the build gets network: Some(true) where Nix says it is not
+    /// sandboxed, None where Nix says it is. From a Nix that does not say,
+    /// as its output path tells it (fixed_output), which can say Some(false).
+    pub fn network(&self, attrs: Option<&serde_json::Value>) -> Option<bool> {
         let env = |name: &str| self.env.get(name).map(String::as_str);
-        fixed_output(&self.store_dir, &self.outputs, env, attrs)
+        match self.sandboxed {
+            Some(sandboxed) => (!sandboxed).then_some(true),
+            None => fixed_output(&self.store_dir, &self.outputs, env, attrs),
+        }
     }
 }
 
@@ -329,11 +335,12 @@ pub(crate) mod tests {
     fn network(env: &serde_json::Value, out: &str) -> Option<bool> {
         let mut doc = doc(env);
         doc.outputs = BTreeMap::from([("out".to_owned(), out.to_owned())]);
-        doc.fixed_output(None)
+        doc.network(None)
     }
 
-    /// Network is the derivation's being fixed-output, which its output
-    /// path proves; what its env says does not.
+    /// From a Nix that does not say whether it is sandboxed, network is the
+    /// derivation's being fixed-output, which its output path proves; what
+    /// its env says does not.
     #[test]
     fn a_build_has_network_iff_its_output_is_fixed_by_its_hash() {
         let net = |env, out| network(&env, out) == Some(true);
@@ -367,10 +374,10 @@ pub(crate) mod tests {
         let mut doc = doc(&serde_json::json!({}));
         doc.outputs = BTreeMap::from([("out".to_owned(), NAR.to_owned())]);
         let attrs = serde_json::json!({"outputHash": HASH, "outputHashMode": "nar"});
-        assert_eq!(doc.fixed_output(Some(&attrs)), Some(true));
+        assert_eq!(doc.network(Some(&attrs)), Some(true));
         doc.outputs = BTreeMap::from([("out".to_owned(), INPUT_ADDRESSED.to_owned())]);
         let impure = serde_json::json!({"__impure": true});
-        assert_ne!(doc.fixed_output(Some(&impure)), Some(true));
+        assert_ne!(doc.network(Some(&impure)), Some(true));
     }
 
     /// The build's timeouts are read under the keys a patched Nix writes

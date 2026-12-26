@@ -190,7 +190,7 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   get the emulator bound into the sandbox and registered in a per-userns
   binfmt_misc instance (kernel 6.7+); a nested user namespace drops the
   registration-time root back to uid 1000 for the build. On root
-  workers with `/dev/net/tun`, fixed-output builds get a private
+  workers with `/dev/net/tun`, builds with network get a private
   network namespace with user-mode NAT (the embedded
   [presto-pasta](https://github.com/Mic92/presto-pasta) datapath, run
   by a helper process that drops to an unprivileged uid) instead of
@@ -218,18 +218,22 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   agent, but not with the worker or other builds. Since the agent, not
   the worker, owns the builder process, running builds survive worker
   restarts and are re-adopted.
-* A gap, fixable: a fixed-output derivation that passes `outputHash`
-  as a file (`passAsFile`) is not told fixed-output by the rule below.
+* A gap, fixable: from a Nix that does not say `sandboxed`, a
+  fixed-output derivation that passes `outputHash` as a file
+  (`passAsFile`) is not told fixed-output by the rule below.
   Its builder gets `outputHashPath`, a file in the build's tmp dir,
   which attach does not read yet, so it sees no declared hash: the
   build gets no network and no log line, and may be declined like any
   other. attach could read the hash from that file under
   `top_tmp_dir/build`.
-* A build has network iff it is fixed-output, told from the path Nix
+* A build has network iff Nix says in build.json that it is not
+  `sandboxed` (fixed-output or impure;
+  `nix/patches/external-builders-sandboxed.patch`). From a Nix that does
+  not say, iff it is fixed-output, told from the path Nix
   chose for its one output, `out`, never from the environment it sets
   for itself (`build_json.rs`): fixed-output where that path is the
   store path of the content hash the derivation declares. An `__impure`
-  one gets none. Such a build gets network access (user-mode NAT into
+  one then gets none. Such a build gets network access (user-mode NAT into
   its own namespace, never the host's network); a worker tells it
   again from the assignment, not by the hub's word. A worker gives it
   a network of its own only on Linux with `/dev/net/tun`; any other
@@ -610,8 +614,8 @@ A dispatched build lost with its worker's session is requeued. A loss
 the worker resumes costs the build nothing; the fourth genuine loss (a
 run that started, its worker back without it) or the
 thirteenth loss in transport (every other loss) gives the build up:
-it is handed back to its clients' Nix, or, if fixed-output (it has
-network), it fails (`hub/losses.rs`, `give_up` in `hub.rs`).
+it is handed back to its clients' Nix, or, if it has network
+(fixed-output or impure), it fails (`hub/losses.rs`, `give_up` in `hub.rs`).
 
 Worker redeploys are plain unit restarts: builds run under the
 per-uid agent services, which hold the log and exit status until a
@@ -810,7 +814,7 @@ keeps a finished result only for a later dispatch of its key, a while.
 * A freeze still counts against wall-clock timers the worker does not
   own. A build's own (test drivers, watchdogs): one whose tests time
   out by the wall clock fails if it is frozen longer than their slack.
-  A frozen fixed-output build's connections: the remote side's send or
+  A frozen build's connections: the remote side's send or
   idle timeout. A Nix client's `timeout` and `max-silent-time` where
   Nix is not patched to leave them to the external builder: such a
   client counts both by the wall clock, and a frozen build writes no
@@ -825,8 +829,8 @@ keeps a finished result only for a later dispatch of its key, a while.
 * The Linux builder keeps the worker's kernel uid (remapped in the user
   namespace); there is no dedicated unprivileged build user yet.
 * Attach declines every build in a diverted store (`realStoreDir`
-  other than `storeDir`) before submitting it to the hub, fixed-output
-  ones included: a client Nix that can build locally then builds it in
+  other than `storeDir`) before submitting it to the hub, ones with
+  network included: a client Nix that can build locally then builds it in
   its host's network.
 * Input chunks are verified against the hub's manifest and the daemon
   checks the NAR hash the hub declared, but both come from the hub: the
@@ -841,15 +845,15 @@ keeps a finished result only for a later dispatch of its key, a while.
   (Placement). A new worker gets a factor once one of its quiet runs
   and another worker's of the same key reach 1 s in their mean, in ln;
   until then each build it could take is placed by fullness alone.
-* A build's network is told from its output path, which build.json
-  does not say the type of: a fixed-output build Nix runs at another
+* From a Nix that does not say `sandboxed`, a build's network is told
+  from its output path: a fixed-output build Nix runs at another
   path (`--check`, `--rebuild` or `--repair` of a valid output) or
   under git hashing is not told fixed-output, and gets none; attach
   says so in its log, where Nix reports the fetch or hash mismatch.
 * With `externalBuilders.dynamic`, the hub's nix.conf fragment lists
   only the systems a known worker serves, and nix.conf lists none of
   its own: for a system no known worker serves, Nix never asks the
-  hub, and the hub host's own nix-daemon builds a fixed-output build
+  hub, and the hub host's own nix-daemon builds a build with network
   for it, in the host's network. A known system stays listed while its
   workers are away, so its builds go to the hub, which declines them
   once no worker is expected back within `worker-grace-secs`. No VM
@@ -905,11 +909,11 @@ socket to the client's.
   RelayReady only if it was published before the client joined: one
   published after it joined goes to it as published, even one a fresh
   start replaced before the client's reader got to it.
-* A loss of a fixed-output producer's run once the run reached the
-  client fails the build, told why (DD1b): the hub declines no client
-  of a fixed-output build at a loss, since its Nix would build it in its
-  host's network, and attach tells the hub that its client's Nix cannot
-  build any build declaring a content hash (OQ1). At such a loss another
+* A loss of the run of a producer with network once the run reached
+  the client fails the build, told why (DD1b): the hub declines no
+  client of a build with network at a loss, since its Nix would build it
+  in its host's network, and attach tells the hub that its client's Nix
+  cannot build any build with network (OQ1). At such a loss another
   producer's client whose Nix said it can build it is declined, and
   that Nix rebuilds it (DD8a).
 * RelayStarted: each dispatch of a producer gets a handoff token, 16
@@ -927,7 +931,7 @@ socket to the client's.
   and its Nix rebuilds the
   producer in a fresh builder; every other client, one whose Nix does
   not say included, fails, told why, as does every client of a
-  fixed-output producer. This is Tribuchet's rule, not Nix's. The
+  producer with network. This is Tribuchet's rule, not Nix's. The
   acknowledgement and every loss take one lock (the relay's): an
   acknowledgement first, and the loss settles the build so; a loss
   first (or a requeue), and the lost run's tokens are acknowledged no

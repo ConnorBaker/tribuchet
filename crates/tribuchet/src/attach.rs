@@ -84,7 +84,7 @@ async fn run_async(build: BuildJson, socket: PathBuf, handoff: Option<PathBuf>) 
         return Ok(DECLINE_EXIT_CODE);
     }
     let attrs = build.attrs();
-    let told = build.fixed_output(attrs.as_ref());
+    let told = build.network(attrs.as_ref());
     let fixed_output = sends_fixed_output(told);
     let required_features = required_system_features(&build.env, attrs.as_ref());
     let ControlFlow::Continue(mut relay) = relay::of(&build, handoff).map_err(err_msg)? else {
@@ -194,22 +194,22 @@ fn places(
     Ok((places, moved.then_some(HostOutputs { paths: landing })))
 }
 
-/// Whether attach sends a build build_json `told` of as fixed-output:
-/// only one at the path of the hash it declares (BuildJson::fixed_output).
+/// Whether attach sends a build build_json `told` of as fixed-output, so
+/// with network: only Some(true) (BuildJson::network).
 fn sends_fixed_output(told: Option<bool>) -> bool {
     told == Some(true)
 }
 
 /// The canLocal attach sends for a build build_json `told` of, whose Nix
-/// wrote `nix`: false for any declaring a content hash, at its path or
-/// not, which the client's Nix would build in its host's network; for
-/// any other, what Nix wrote.
+/// wrote `nix`: false for any with network or, from a Nix that does not
+/// say, declaring a content hash, which the client's Nix would build in
+/// its host's network; for any other, what Nix wrote.
 fn sends_can_local(told: Option<bool>, nix: Option<bool>) -> Option<bool> {
     told.map_or(nix, |_| Some(false))
 }
 
 /// The line for the log of a build that ended with `code`, as
-/// fixed_output `told` it: one declaring a hash it is not at gets no
+/// BuildJson::network `told` it: one declaring a hash it is not at gets no
 /// network (DESIGN.md, Known limitations), whether its builder ran or a
 /// worker failed first. Nix checks its output's hash only after attach
 /// exits, so whatever its code, but a decline, which Nix then builds.

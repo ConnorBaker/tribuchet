@@ -3,8 +3,8 @@
 use super::*;
 use crate::build_json::tests::{HASH, INPUT_ADDRESSED, SRI, doc};
 
-/// Attach sends fixed_output as build_json tells it: true only for an
-/// output at the path of the hash it declares.
+/// From a Nix that does not say `sandboxed`, attach sends fixed_output
+/// true only for an output at the path of the hash it declares.
 #[test]
 fn attach_sends_fixed_output_only_for_an_output_at_its_hash() {
     let hash = serde_json::json!({"outputHash": HASH});
@@ -17,13 +17,14 @@ fn attach_sends_fixed_output_only_for_an_output_at_its_hash() {
     let sent = cases.map(|(env, out)| {
         let mut build = doc(env);
         build.outputs = [("out".to_owned(), out.to_owned())].into();
-        sends_fixed_output(build.fixed_output(None))
+        sends_fixed_output(build.network(None))
     });
     assert_eq!(sent, [true, false, false]);
 }
 
-/// Attach sends canLocal false for any build declaring a content hash,
-/// at its path or not, whatever Nix wrote; for any other, what Nix wrote.
+/// From a Nix that does not say `sandboxed`, attach sends canLocal false
+/// for any build declaring a content hash, at its path or not, whatever Nix
+/// wrote; for any other, what Nix wrote.
 #[test]
 fn attach_sends_can_local_false_for_any_build_declaring_a_hash() {
     let told = [Some(true), Some(false), None];

@@ -180,10 +180,10 @@ Import `tribuchet.nixosModules.default` (flake input
 The hub unit is socket-activated. The worker unit reloads instead of
 restarting on package or settings changes, so running builds survive
 deploys. Upgrade workers before or with the hub: a hub sends a
-fixed-output build only to a worker advertising `tribuchet-network`,
-which older workers never do, even with `/dev/net/tun`, so until an
-upgraded worker with `/dev/net/tun` registers every fixed-output build
-is declined to the client's Nix. A hub also sends a build whose outputs
+build with network (fixed-output or impure) only to a worker advertising
+`tribuchet-network`, which older workers never do, even with
+`/dev/net/tun`, so until an upgraded worker with `/dev/net/tun`
+registers every such build is declined to the client's Nix. A hub also sends a build whose outputs
 land elsewhere than its scratch paths (a floating content-addressed
 derivation under build.json version 2) only to a worker advertising
 `tribuchet-root`, which older workers never do, nor any macOS worker.
@@ -284,13 +284,14 @@ agent it reaches, at most its max-jobs; 0 when it reaches none) and
 
 ## Fixed-output network policy
 
-On Linux workers with `/dev/net/tun`, fixed-output builds run in a
+On Linux workers with `/dev/net/tun`, builds with network (those Nix
+calls not sandboxed: fixed-output or impure) run in a
 private network namespace and reach the outside through the embedded
 [presto-pasta] user-mode NAT; a Linux worker without it refuses them
 rather than run them in the host's network. Only a worker with it
 advertises `tribuchet-network`, which the hub requires for them, so a
 Linux worker without it and every macOS worker are sent none: with no
-worker that advertises it, the hub declines a fixed-output build to the
+worker that advertises it, the hub declines such a build to the
 client's Nix, as it declines any build no worker serves.
 The worker's loopback services, its
 abstract sockets and the addresses of its own interfaces are never
