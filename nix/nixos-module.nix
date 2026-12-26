@@ -171,7 +171,8 @@ in
           build waits for a worker counts against them. And so build.json
           says whether Nix would build a declined build itself
           (`canBuildLocally`): the hub declines a lost build only to the
-          clients whose Nix says so.
+          clients whose Nix says so. And so it says whether the derivation
+          is sandboxed (`sandboxed`): a build has a network iff it is not.
         '';
       };
     };
@@ -267,6 +268,7 @@ in
             ./patches/external-builders-decline-fallback.patch
             ./patches/external-builders-timeouts.patch
             ./patches/external-builders-can-build-locally.patch
+            ./patches/external-builders-sandboxed.patch
           ];
         in
         if patches == [ ] then

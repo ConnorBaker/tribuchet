@@ -1,0 +1,20 @@
+From: Tribuchet contributors
+Subject: [PATCH] external builders: say whether the derivation is sandboxed
+
+Nix's sandbox opens the network exactly for a derivation whose type is
+not sandboxed (fixed-output or impure); an external builder was not
+told, and had to guess it from the environment or the output path.
+build.json now says it.
+
+diff --git a/src/libstore/unix/build/external-derivation-builder.cc b/src/libstore/unix/build/external-derivation-builder.cc
+index 86e665b..5030650 100644
+--- a/src/libstore/unix/build/external-derivation-builder.cc
++++ b/src/libstore/unix/build/external-derivation-builder.cc
+@@ -76,6 +76,7 @@ struct ExternalDerivationBuilder : DerivationBuilderImpl
+         /* Whether Nix builds the derivation itself if this builder
+            declines it (exits with `externalBuilderDeclinedExitCode`). */
+         json.emplace("canBuildLocally", canBuildLocally);
++        json.emplace("sandboxed", derivationType.isSandboxed());
+         {
+             auto l = nlohmann::json::array();
+             for (auto & i : inputPaths)
