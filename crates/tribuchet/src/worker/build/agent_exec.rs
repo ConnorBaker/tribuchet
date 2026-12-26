@@ -50,12 +50,7 @@ impl ActiveBuild {
         // none of, reused outputs or not; Linux refuses in sandbox::prepare
         // and reuses no outputs.
         #[cfg(target_os = "macos")]
-        let reuse = sandbox::reused(
-            &self.assignment,
-            &self.dir.join("top/build"),
-            self.ctx.fod_isolation,
-            self.reuse_outputs,
-        )?;
+        let reuse = sandbox::reused(&self.assignment, self.ctx.fod_isolation, self.reuse_outputs)?;
         #[cfg(target_os = "linux")]
         let reuse = self.reuse_outputs;
         #[cfg(target_os = "macos")]

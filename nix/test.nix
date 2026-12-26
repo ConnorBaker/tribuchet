@@ -194,6 +194,12 @@ in
             hubIp = "${nodes.hub.networking.primaryIPAddress}";
           }
         '';
+        environment.etc."tt/fod-spoof.nix".text = ''
+          import ${./tests/fod-spoof.nix} {
+            bash = "${pkgs.bash}";
+            hubIp = "${nodes.hub.networking.primaryIPAddress}";
+          }
+        '';
         environment.etc."tt/fod-policy.nix".text = ''
           import ${./tests/fod-policy.nix} {
             bash = "${pkgs.bash}";

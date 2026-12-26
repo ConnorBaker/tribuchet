@@ -130,7 +130,7 @@ impl BuildJson {
 
 /// The structured attrs Nix wrote in the build's tmp dir `build_dir`, if
 /// it `has` them (NIX_ATTRS_JSON_FILE in its env).
-pub fn read_attrs(build_dir: &Path, has: bool) -> Option<serde_json::Value> {
+fn read_attrs(build_dir: &Path, has: bool) -> Option<serde_json::Value> {
     let data = fs::read(build_dir.join(".attrs.json"))
         .ok()
         .filter(|_| has)?;
@@ -143,7 +143,7 @@ pub fn read_attrs(build_dir: &Path, has: bool) -> Option<serde_json::Value> {
 /// path (by outputHashAlgo, outputHashMode). No other derivation's output
 /// lands there, whatever its env says; one at another path, or hashed with
 /// git, is not told (Some(false)).
-pub fn fixed_output<'a>(
+fn fixed_output<'a>(
     store_dir: &str,
     outputs: impl IntoIterator<Item = (&'a String, &'a String)>,
     env: impl Fn(&str) -> Option<&'a str>,

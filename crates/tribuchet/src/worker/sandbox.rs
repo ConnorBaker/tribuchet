@@ -1,6 +1,6 @@
 //! Build sandbox.
 //!
-//! Linux: user/mount/ipc/uts (and, unless fixed-output, net) namespaces;
+//! Linux: user/mount/ipc/uts/net namespaces (NAT for a build with network);
 //! input paths bind-mounted read-only at their store paths inside a
 //! private root, scratch outputs created in a writable store dir, the
 //! shipped tmp dir mounted at /build, minimal /dev, fresh /proc, chroot.
@@ -20,6 +20,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
@@ -40,7 +41,6 @@ use rustix::pipe::{PipeFlags, pipe_with};
 
 #[cfg(target_os = "linux")]
 use super::binfmt;
-use crate::build_json;
 #[cfg(target_os = "linux")]
 use crate::fsutil::io_ctx;
 use crate::netpolicy::NetPolicy;
@@ -89,7 +89,7 @@ pub struct SandboxSpec {
     /// Uids mapped in that namespace at in-ns 0 (1 or 65536).
     #[serde(default)]
     pub leased_uid_count: Option<u32>,
-    /// Fixed-output build: private netns with the presto-pasta
+    /// A build with network: private netns with the presto-pasta
     /// user-mode NAT; host abstract sockets and loopback services
     /// stay unreachable.
     #[serde(default)]
@@ -147,28 +147,18 @@ pub struct PrepareOpts<'a> {
     /// Uids the build needs mapped (1 or 65536).
     pub leased_uid_count: Option<u32>,
     pub emulator: Option<&'a Path>,
-    /// Fixed-output builds get a private netns with user-mode NAT.
+    /// Builds with network get a private netns with user-mode NAT.
     pub net_isolation: bool,
     /// Flow policy applied to that network.
     pub net_policy: NetPolicy,
 }
 
-/// Whether the build `a` gets network: its derivation is fixed-output by
-/// its own env, structured attrs (in `build_dir`) and output path, as
-/// attach tells it (build_json::fixed_output); not by the assignment's
-/// `fixed_output`, which any peer of the hub's socket can set.
-pub fn network(a: &BuildAssignment, build_dir: &Path) -> bool {
-    let env = |name: &str| a.env.get(name).map(String::as_str);
-    let attrs = build_json::read_attrs(build_dir, a.env.contains_key("NIX_ATTRS_JSON_FILE"));
-    build_json::fixed_output(&a.store_dir, &a.outputs, env, attrs.as_ref()) == Some(true)
-}
-
-/// Whether the build `a` has network ([`network`]), refused where the
-/// worker cannot give it a network of its own (`isolates`): on Linux
-/// without /dev/net/tun it would run in the host's, and a macOS worker
-/// has none to give.
-pub fn network_of(a: &BuildAssignment, build_dir: &Path, isolates: bool) -> Result<bool, Error> {
-    let network = network(a, build_dir);
+/// Whether the build `a` has network, as attach told it (the assignment's
+/// `fixed_output`), refused where the worker cannot give it a network of
+/// its own (`isolates`): on Linux without /dev/net/tun it would run in the
+/// host's, and a macOS worker has none to give.
+pub fn network_of(a: &BuildAssignment, isolates: bool) -> Result<bool, Error> {
+    let network = a.fixed_output;
     if network && !isolates {
         return Err(Error::NoOwnNetwork);
     }
@@ -179,13 +169,8 @@ pub fn network_of(a: &BuildAssignment, build_dir: &Path, isolates: bool) -> Resu
 /// instead of running it, once it takes the build at all
 /// ([`network_of`]): reused outputs are no way past the refusal.
 #[cfg(any(target_os = "macos", test))]
-pub fn reused(
-    a: &BuildAssignment,
-    build_dir: &Path,
-    isolates: bool,
-    reuse: bool,
-) -> Result<bool, Error> {
-    network_of(a, build_dir, isolates)?;
+pub fn reused(a: &BuildAssignment, isolates: bool, reuse: bool) -> Result<bool, Error> {
+    network_of(a, isolates)?;
     Ok(reuse)
 }
 
@@ -227,7 +212,7 @@ pub fn prepare(
 ) -> Result<SandboxSpec, Error> {
     let build_dir = dir.join("top").join("build");
     fs::create_dir_all(&build_dir).map_err(io_ctx("creating", &build_dir))?;
-    let network = network_of(a, &build_dir, opts.net_isolation)?;
+    let network = network_of(a, opts.net_isolation)?;
     let mut spec = SandboxSpec {
         builder: a.builder.clone(),
         system: a.system.clone(),
@@ -390,7 +375,6 @@ mod platform;
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::build_json::tests::{HASH, INPUT_ADDRESSED, SRI};
     use std::collections::BTreeMap;
     use std::{error, result};
     type Result<T> = result::Result<T, Box<dyn error::Error>>;
@@ -414,41 +398,6 @@ mod tests {
         }
     }
 
-    /// A fixed-output build, from its env or structured attrs and its
-    /// output path, gets network; the hub's word that a build is
-    /// fixed-output gives none, nor does its absence take it.
-    #[test]
-    fn a_build_has_network_by_its_derivation_not_the_hubs_word() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let build = |hub: bool, out: &str, env: &[(&str, &str)]| BuildAssignment {
-            fixed_output: hub,
-            outputs: [("out".to_owned(), out.to_owned())].into(),
-            env: env
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
-            ..min_assignment()
-        };
-        let opts = PrepareOpts {
-            net_isolation: true,
-            ..PrepareOpts::default()
-        };
-        let network = |a: &BuildAssignment| -> Result<(bool, bool)> {
-            let spec = prepare(a, dir.path(), &[], &opts)?;
-            Ok((spec.network, spec.net_isolation))
-        };
-        let fod = build(false, SRI, &[("outputHash", HASH)]);
-        assert_eq!(network(&fod)?, (true, true));
-        let claimed = build(true, INPUT_ADDRESSED, &[("outputHash", HASH)]);
-        assert_eq!(network(&claimed)?, (false, false));
-        let attrs = build(false, SRI, &[("NIX_ATTRS_JSON_FILE", "/build/.attrs.json")]);
-        assert_eq!(network(&attrs)?, (false, false));
-        let file = dir.path().join("top/build/.attrs.json");
-        fs::write(file, format!(r#"{{"outputHash": "{HASH}"}}"#))?;
-        assert_eq!(network(&attrs)?, (true, true));
-        Ok(())
-    }
-
     /// A build with network is refused, named, where the worker cannot
     /// give it a network of its own (no /dev/net/tun): not run in the
     /// host's network. A build without network is not.
@@ -456,8 +405,7 @@ mod tests {
     fn a_build_with_network_is_refused_where_it_cannot_be_isolated() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let fod = BuildAssignment {
-            outputs: [("out".to_owned(), SRI.to_owned())].into(),
-            env: [("outputHash".to_owned(), HASH.to_owned())].into(),
+            fixed_output: true,
             ..min_assignment()
         };
         let opts = PrepareOpts::default();
@@ -476,27 +424,23 @@ mod tests {
     }
 
     /// A worker that cannot give a build a network of its own (every
-    /// macOS one) refuses a fixed-output build, its outputs reused or
-    /// not, and takes one the hub only calls so.
+    /// macOS one) refuses a build with network, its outputs reused or
+    /// not, and takes one without.
     #[test]
-    fn a_build_with_network_is_refused_without_one_of_its_own() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let build = |hub: bool, out: &str| BuildAssignment {
-            fixed_output: hub,
-            outputs: [("out".to_owned(), out.to_owned())].into(),
-            env: [("outputHash".to_owned(), HASH.to_owned())].into(),
+    fn a_build_with_network_is_refused_without_one_of_its_own() {
+        let fod = BuildAssignment {
+            fixed_output: true,
             ..min_assignment()
         };
-        let (fod, claimed) = (build(false, SRI), build(true, INPUT_ADDRESSED));
+        let plain = min_assignment();
         let refused =
             "refusing a build with network: this worker cannot give it a network of its own";
         for reuse in [false, true] {
-            let got = reused(&fod, dir.path(), false, reuse).map_err(|e| e.to_string());
+            let got = reused(&fod, false, reuse).map_err(|e| e.to_string());
             assert_eq!(got, Err(refused.to_owned()), "reuse {reuse}");
-            assert_eq!(reused(&fod, dir.path(), true, reuse).ok(), Some(reuse));
-            assert_eq!(reused(&claimed, dir.path(), false, reuse).ok(), Some(reuse));
+            assert_eq!(reused(&fod, true, reuse).ok(), Some(reuse));
+            assert_eq!(reused(&plain, false, reuse).ok(), Some(reuse));
         }
-        Ok(())
     }
 
     /// Common fields for a /bin/sh test build rooted in `dir`;

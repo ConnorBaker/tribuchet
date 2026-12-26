@@ -234,8 +234,8 @@ Reference implementations: `nix/src/libstore/unix/build/` and
   for itself (`build_json.rs`): fixed-output where that path is the
   store path of the content hash the derivation declares. An `__impure`
   one then gets none. Such a build gets network access (user-mode NAT into
-  its own namespace, never the host's network); a worker tells it
-  again from the assignment, not by the hub's word. A worker gives it
+  its own namespace, never the host's network); a worker takes it from
+  the assignment. A worker gives it
   a network of its own only on Linux with `/dev/net/tun`; any other
   worker (Linux without it, every macOS one) refuses such a build, its
   outputs reused or not, rather than run it in the host's network. Only a worker with it advertises the

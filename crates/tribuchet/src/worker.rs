@@ -97,7 +97,7 @@ struct WorkerCtx {
     lost: Mutex<Vec<RunId>>,
     /// system -> static emulator binary, from the emulate setting.
     emulators: HashMap<String, PathBuf>,
-    /// Fixed-output builds get a private netns with the presto-pasta
+    /// Builds with network get a private netns with the presto-pasta
     /// user-mode NAT (Linux workers with /dev/net/tun).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fod_isolation: bool,
