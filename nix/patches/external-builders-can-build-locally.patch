@@ -1,8 +1,5 @@
-From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: Connor Baker <ConnorBaker01@gmail.com>
-Date: Fri, 13 Nov 2026 08:40:19 -0800
-Subject: [PATCH] libstore: tell an external builder whether Nix would build
- locally
+From: Tribuchet contributors
+Subject: [PATCH] external builders: say whether Nix would build locally
 
 Carried for Tribuchet. An external builder may decline a build by
 exiting with status 222, and Nix then builds the derivation itself if
@@ -22,17 +19,6 @@ because each connection runs in its own worker process.
 
 An external build takes a local build slot, so with max-jobs 0 the
 external builder never runs at all; the new test pins that down too.
-
-Assisted-by: Claude Code (Claude Opus 5.5)
----
- .../build/derivation-building-goal.cc         | 46 ++++++-----
- .../nix/store/build/derivation-builder.hh     |  6 +-
- .../store/build/derivation-building-goal.hh   | 10 +++
- .../unix/build/external-derivation-builder.cc | 15 +++-
- tests/functional/external-builders-decline.sh | 82 +++++++++++++++++++
- tests/functional/meson.build                  |  1 +
- 6 files changed, 136 insertions(+), 24 deletions(-)
- create mode 100644 tests/functional/external-builders-decline.sh
 
 diff --git a/src/libstore/build/derivation-building-goal.cc b/src/libstore/build/derivation-building-goal.cc
 index 8aab043..709e828 100644
